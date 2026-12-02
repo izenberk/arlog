@@ -1,0 +1,33 @@
+# AGENTS.md — arlog 1.0
+
+Repository configuration and non-negotiable boundaries for **arlog** (Rust Edition).
+Follow the installed global skills (`req-analyzer` -> `jit-spec` -> `spec-implement` -> `redteam-review`, plus `session-handoff`) for process rules and Rust guardrails, and treat `docs/BLUEPRINT.md` as the architecture & ADR reference.
+
+## Repository Metadata
+
+| Key | Value |
+| :--- | :--- |
+| **Stacks** | `rust` |
+| **Architecture Doc** | `docs/BLUEPRINT.md` |
+| **Briefs Directory** | `docs/briefs/` |
+| **Specs Directory** | `docs/specs/` |
+| **ADR Directory** | `docs/adr/` |
+| **Handoff Path** | `docs/HANDOFF.md` |
+| **Shared Contract Paths** | `src/core/domain/`, `src/core/ports/`, `src/error.rs` |
+| **Quality Gate Command** | `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets` |
+
+## Ownership & Write Boundaries
+
+| Path | Mode | Rule |
+| :--- | :--- | :--- |
+| `src/`, `tests/` | `agent-delegated` | Implement only from a `LOCKED` spec in `docs/specs/`. |
+| `docs/briefs/`, `docs/specs/`, `docs/adr/`, `docs/HANDOFF.md` | `agent-delegated` | Authored via the corresponding skill; specs require human sign-off to move `DRAFT` -> `LOCKED`. |
+| `Cargo.toml` | `spec-gated` | Only add crates from the ADR-001 allowlist in `docs/BLUEPRINT.md` or explicitly approved in a `LOCKED` spec / ADR. |
+| `docs/BLUEPRINT.md`, `AGENTS.md` | `human-owned` | Read-only unless explicitly asked to edit. |
+
+## Repo-Specific Hard Boundaries
+
+1. **Hexagonal purity:** `src/core/` MUST NOT import `crate::adapters`, `std::fs`, `std::process`, `std::net`, or OS syscall crates. Wire services with static dispatch over `core::ports` traits.
+2. **Local-first & sync v1.0:** No networking/remote sync and no async runtime (`tokio`) in v1.0 (ADR-002).
+3. **Zero `unsafe` & RAII unwind:** Enforce `#![forbid(unsafe_code)]` and `panic = "unwind"` in `[profile.release]` (ADR-003) so lock and zeroize drop guards always execute.
+4. **MCP stdio purity:** In `arlog mcp`, `stdout` is strictly reserved for JSON-RPC 2.0 frames (diagnostics go to `stderr` only).

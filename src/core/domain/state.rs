@@ -1,0 +1,386 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::core::domain::bounds::{
+    GENESIS_HASH, LOCK_TIMEOUT_SECS, LOG_ROTATION_BYTES, MAX_ALLOWLIST_RULES,
+    MAX_ARG_PREFIXES_PER_RULE, MAX_ID_BYTES, MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES,
+    MAX_PROOF_TIMEOUT_SECS, MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW, SAE_WINDOW_SECS,
+    SCHEMA_VERSION_V1, validate_branch_name, validate_identifier,
+};
+use crate::core::domain::event::{
+    A2HIntent, AuthorityTier, CompletionEvidence, ProofStage, SecurityViolation, TaskStatus,
+};
+use crate::error::ArlogError;
+
+const FORBIDDEN_SHELL_WRAPPERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "env",
+    "xargs",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub schema_version: u16,
+    pub session_id: String,
+    pub branch: String,
+    pub parent_branch: Option<String>,
+    pub fork_seq: Option<u64>,
+    pub anchor_hash: String,
+    pub last_seq: u64,
+    pub last_hash: String,
+    pub current_goal: Option<String>,
+    pub tasks: BTreeMap<String, TaskRecord>,
+    pub pending_gates: BTreeMap<String, PendingHumanGate>,
+    pub decisions: BTreeMap<u64, RecordedDecision>,
+    pub sae_windows: BTreeMap<SecurityViolation, SaeRateWindow>,
+    pub halted: bool,
+    pub halt_reason: Option<String>,
+}
+
+impl SessionState {
+    pub fn new_root(session_id: impl Into<String>, branch: impl Into<String>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION_V1,
+            session_id: session_id.into(),
+            branch: branch.into(),
+            parent_branch: None,
+            fork_seq: None,
+            anchor_hash: GENESIS_HASH.to_owned(),
+            last_seq: 0,
+            last_hash: GENESIS_HASH.to_owned(),
+            current_goal: None,
+            tasks: BTreeMap::new(),
+            pending_gates: BTreeMap::new(),
+            decisions: BTreeMap::new(),
+            sae_windows: BTreeMap::new(),
+            halted: false,
+            halt_reason: None,
+        }
+    }
+
+    pub fn from_fork(meta: &BranchMeta, base_state: &Self) -> Result<Self, ArlogError> {
+        validate_identifier("session_id", &meta.session_id)?;
+        validate_branch_name(&meta.branch)?;
+        validate_identifier("anchor_hash", &meta.anchor_hash)?;
+        let fork_seq = meta.fork_seq.ok_or(ArlogError::InvalidInput {
+            field: "fork_seq",
+            reason: "fork metadata must specify fork_seq >= 1",
+        })?;
+        if fork_seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "fork_seq",
+                reason: "must be >= 1",
+            });
+        }
+        if base_state.last_seq != fork_seq {
+            return Err(ArlogError::InvalidInput {
+                field: "fork_seq",
+                reason: "base_state last_seq must equal fork_seq",
+            });
+        }
+
+        Ok(Self {
+            schema_version: SCHEMA_VERSION_V1,
+            session_id: meta.session_id.clone(),
+            branch: meta.branch.clone(),
+            parent_branch: meta.parent_branch.clone(),
+            fork_seq: Some(fork_seq),
+            anchor_hash: meta.anchor_hash.clone(),
+            last_seq: fork_seq,
+            last_hash: meta.anchor_hash.clone(),
+            current_goal: base_state.current_goal.clone(),
+            tasks: base_state.tasks.clone(),
+            pending_gates: base_state.pending_gates.clone(),
+            decisions: base_state.decisions.clone(),
+            sae_windows: BTreeMap::new(),
+            halted: false,
+            halt_reason: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub status: TaskStatus,
+    pub latest_proof_seq: Option<u64>,
+    pub latest_proof_stage: Option<ProofStage>,
+    pub latest_proof_verified: bool,
+    pub latest_rationale_seq: Option<u64>,
+    pub modified_files: Vec<String>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub completion_evidence: Option<CompletionEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingHumanGate {
+    pub request_id: String,
+    pub task: String,
+    pub intent: A2HIntent,
+    pub question: String,
+    pub options: Vec<String>,
+    pub blocking: bool,
+    pub requested_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedDecision {
+    pub seq: u64,
+    pub request_id: Option<String>,
+    pub task: Option<String>,
+    pub authority_tier: AuthorityTier,
+    pub session_id: String,
+    pub is_proof_waiver: bool,
+    pub superseded_by: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SaeRateWindow {
+    pub window_start_secs: u64,
+    pub count: u64,
+    pub suppressed_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaeDecision {
+    Allow { flushed_suppressed: u64 },
+    Suppress { suppressed_count: u64 },
+}
+
+impl SaeRateWindow {
+    pub fn record_violation(&mut self, now_secs: u64) -> SaeDecision {
+        if self.count == 0 || now_secs.saturating_sub(self.window_start_secs) >= SAE_WINDOW_SECS {
+            let flushed_suppressed = self.suppressed_count;
+            self.window_start_secs = now_secs;
+            self.count = 1;
+            self.suppressed_count = 0;
+            return SaeDecision::Allow { flushed_suppressed };
+        }
+
+        if self.count < SAE_MAX_EVENTS_PER_WINDOW {
+            self.count = self.count.saturating_add(1);
+            SaeDecision::Allow {
+                flushed_suppressed: 0,
+            }
+        } else {
+            self.suppressed_count = self.suppressed_count.saturating_add(1);
+            SaeDecision::Suppress {
+                suppressed_count: self.suppressed_count,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchMeta {
+    pub session_id: String,
+    pub branch: String,
+    pub parent_branch: Option<String>,
+    pub fork_seq: Option<u64>,
+    pub anchor_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistRule {
+    pub program: String,
+    #[serde(default)]
+    pub allowed_arg_prefixes: Vec<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub schema_version: u16,
+    #[serde(default)]
+    pub allowlist: Vec<AllowlistRule>,
+    #[serde(default)]
+    pub custom_redact_patterns: Vec<String>,
+    pub lock_timeout_secs: u64,
+    pub log_rotation_bytes: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION_V1,
+            allowlist: Vec::new(),
+            custom_redact_patterns: Vec::new(),
+            lock_timeout_secs: LOCK_TIMEOUT_SECS,
+            log_rotation_bytes: LOG_ROTATION_BYTES,
+        }
+    }
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        if self.schema_version != SCHEMA_VERSION_V1 {
+            return Err(ArlogError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                expected: SCHEMA_VERSION_V1,
+            });
+        }
+        if self.allowlist.len() > MAX_ALLOWLIST_RULES {
+            return Err(ArlogError::InvalidInput {
+                field: "allowlist",
+                reason: "exceeds maximum of 128 allowlist rules",
+            });
+        }
+        if self.custom_redact_patterns.len() > MAX_REDACT_PATTERNS {
+            return Err(ArlogError::InvalidInput {
+                field: "custom_redact_patterns",
+                reason: "exceeds maximum of 64 custom redaction patterns",
+            });
+        }
+        for pattern in &self.custom_redact_patterns {
+            if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
+                return Err(ArlogError::InvalidInput {
+                    field: "custom_redact_patterns",
+                    reason: "pattern must be non-empty and <= 256 bytes",
+                });
+            }
+        }
+        if !(1..=60).contains(&self.lock_timeout_secs) {
+            return Err(ArlogError::InvalidInput {
+                field: "lock_timeout_secs",
+                reason: "must be between 1 and 60 seconds",
+            });
+        }
+        if !(1..=MAX_LOG_ROTATION_BYTES).contains(&self.log_rotation_bytes) {
+            return Err(ArlogError::InvalidInput {
+                field: "log_rotation_bytes",
+                reason: "must be between 1 byte and 100 MB",
+            });
+        }
+        for rule in &self.allowlist {
+            validate_allowlist_rule(rule)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_allowlist_rule(rule: &AllowlistRule) -> Result<(), ArlogError> {
+    if rule.program.is_empty()
+        || rule.program.len() > MAX_ID_BYTES
+        || rule.program.contains("..")
+        || rule.program.ends_with('/')
+        || rule.program.ends_with('\\')
+        || rule
+            .program
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            reason: "program must be <= 128 bytes without whitespace, control chars, '..', or trailing separator",
+        });
+    }
+    let basename = rule
+        .program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if basename.is_empty() || FORBIDDEN_SHELL_WRAPPERS.contains(&basename.as_str()) {
+        return Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            reason: "shell and command wrappers are forbidden in proof allowlist",
+        });
+    }
+    if rule.allowed_arg_prefixes.len() > MAX_ARG_PREFIXES_PER_RULE {
+        return Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            reason: "exceeds maximum of 32 allowed_arg_prefixes per rule",
+        });
+    }
+    for prefix in &rule.allowed_arg_prefixes {
+        if prefix.is_empty() || prefix.len() > MAX_ID_BYTES || prefix.chars().any(char::is_control)
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "allowlist",
+                reason: "arg prefix must be non-empty, <= 128 bytes, without control characters",
+            });
+        }
+    }
+    if let Some(timeout) = rule.timeout_secs
+        && !(1..=MAX_PROOF_TIMEOUT_SECS).contains(&timeout)
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            reason: "timeout_secs must be between 1 and 3600 seconds",
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofExecutionResult {
+    pub exit_code: i32,
+    pub output_snippet: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[derive(Clone)]
+pub struct HumanRequestInput {
+    pub request_id: String,
+    pub task: String,
+    pub intent: A2HIntent,
+    pub question: Zeroizing<String>,
+    pub options: Vec<Zeroizing<String>>,
+    pub blocking: bool,
+}
+
+impl fmt::Debug for HumanRequestInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HumanRequestInput")
+            .field("request_id", &self.request_id)
+            .field("task", &self.task)
+            .field("intent", &self.intent)
+            .field("question", &"[REDACTED_INPUT]")
+            .field("options_len", &self.options.len())
+            .field("blocking", &self.blocking)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct HumanDecisionInput {
+    pub request_id: Option<String>,
+    pub task: Option<String>,
+    pub decision: Zeroizing<String>,
+    pub rationale: Zeroizing<String>,
+    pub authority_tier: AuthorityTier,
+    pub supersedes_seq: Option<u64>,
+    pub is_proof_waiver: bool,
+}
+
+impl fmt::Debug for HumanDecisionInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HumanDecisionInput")
+            .field("request_id", &self.request_id)
+            .field("task", &self.task)
+            .field("decision", &"[REDACTED_INPUT]")
+            .field("rationale", &"[REDACTED_INPUT]")
+            .field("authority_tier", &self.authority_tier)
+            .field("supersedes_seq", &self.supersedes_seq)
+            .field("is_proof_waiver", &self.is_proof_waiver)
+            .finish()
+    }
+}

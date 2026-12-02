@@ -1,0 +1,377 @@
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+use crate::core::domain::bounds::{
+    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, SCHEMA_VERSION_V1,
+    validate_branch_name, validate_identifier,
+};
+use crate::error::ArlogError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub schema_version: u16,
+    pub id: String,
+    pub seq: u64,
+    pub ts: String,
+    pub session: String,
+    pub branch: String,
+    pub actor: String,
+    pub prev_hash: String,
+    pub hash: String,
+    #[serde(flatten)]
+    pub detail: EventDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum EventDetail {
+    Intent {
+        goal: String,
+    },
+    Rationale {
+        decision: String,
+        reason: String,
+    },
+    ToolCall {
+        tool: String,
+        target: Option<String>,
+        cmd: Option<String>,
+        exit_code: Option<i32>,
+        summary: String,
+        err: Option<String>,
+    },
+    FileDiff {
+        path: String,
+        added: u32,
+        removed: u32,
+        summary: String,
+    },
+    Proof {
+        task: String,
+        cmd: String,
+        exit_code: i32,
+        stage: ProofStage,
+        output_snippet: String,
+        verified_by_os: bool,
+    },
+    StateUpdate {
+        task: String,
+        status: TaskStatus,
+        evidence: Option<CompletionEvidence>,
+        note: Option<String>,
+    },
+    HumanRequest {
+        request_id: String,
+        task: String,
+        intent: A2HIntent,
+        question: String,
+        options: Vec<String>,
+        blocking: bool,
+    },
+    HumanDecision {
+        request_id: Option<String>,
+        task: Option<String>,
+        decision: String,
+        rationale: String,
+        authority_tier: AuthorityTier,
+        session_id: String,
+        supersedes_seq: Option<u64>,
+        #[serde(default)]
+        is_proof_waiver: bool,
+    },
+    SecurityAudit {
+        violation_type: SecurityViolation,
+        attempted_action: String,
+        reason: String,
+        suppressed_count: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum A2HIntent {
+    Inform,
+    Collect,
+    Authorize,
+    Escalate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AuthorityTier {
+    AgentRecorded,
+    HumanCli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SecurityViolation {
+    AllowlistDenied,
+    ProofTimeout,
+    ProofFailed,
+    UnauthorizedHardGate,
+    HumanDecisionOverrideAttempt,
+    PayloadLimitExceeded,
+    TornTailRecovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProofStage {
+    Red,
+    Green,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Blocked,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompletionEvidence {
+    Proof { seq: u64 },
+    HumanWaiver { decision_seq: u64 },
+}
+
+impl CompletionEvidence {
+    pub fn referenced_seq(self) -> u64 {
+        match self {
+            Self::Proof { seq } => seq,
+            Self::HumanWaiver { decision_seq } => decision_seq,
+        }
+    }
+}
+
+impl Event {
+    pub fn validate_envelope(&self) -> Result<(), ArlogError> {
+        if self.schema_version != SCHEMA_VERSION_V1 {
+            return Err(ArlogError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                expected: SCHEMA_VERSION_V1,
+            });
+        }
+        if self.seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "must be >= 1",
+            });
+        }
+        validate_identifier("id", &self.id)?;
+        validate_identifier("ts", &self.ts)?;
+        validate_identifier("session", &self.session)?;
+        validate_branch_name(&self.branch)?;
+        validate_identifier("actor", &self.actor)?;
+        validate_identifier("prev_hash", &self.prev_hash)?;
+        if self.hash.len() > MAX_ID_BYTES || self.hash.chars().any(char::is_control) {
+            return Err(ArlogError::InvalidInput {
+                field: "hash",
+                reason: "must be <= 128 bytes without control characters",
+            });
+        }
+        self.detail.validate()?;
+        if let EventDetail::StateUpdate {
+            task,
+            evidence: Some(ev),
+            ..
+        } = &self.detail
+            && ev.referenced_seq() >= self.seq
+        {
+            return Err(ArlogError::InvalidCompletionEvidence {
+                task: task.clone(),
+                reason: "completion evidence must reference a prior event seq",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl EventDetail {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        match self {
+            Self::Intent { .. } | Self::Rationale { .. } | Self::SecurityAudit { .. } => Ok(()),
+            Self::ToolCall { tool, .. } => validate_identifier("tool", tool),
+            Self::FileDiff { path, .. } => {
+                if path.is_empty() || path.chars().any(char::is_control) {
+                    return Err(ArlogError::InvalidInput {
+                        field: "path",
+                        reason: "must be non-empty without control characters",
+                    });
+                }
+                Ok(())
+            }
+            Self::Proof {
+                task,
+                output_snippet,
+                ..
+            } => {
+                validate_identifier("task", task)?;
+                if output_snippet.len() > MAX_PROOF_OUTPUT_BYTES {
+                    return Err(ArlogError::InvalidInput {
+                        field: "output_snippet",
+                        reason: "exceeds maximum proof output size of 16384 bytes",
+                    });
+                }
+                Ok(())
+            }
+            Self::StateUpdate {
+                task,
+                status,
+                evidence,
+                ..
+            } => {
+                validate_identifier("task", task)?;
+                match (*status == TaskStatus::Completed, evidence) {
+                    (true, None) => {
+                        Err(ArlogError::MissingVerificationProof { task: task.clone() })
+                    }
+                    (false, Some(_)) => Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.clone(),
+                        reason: "completion evidence is only valid when status is COMPLETED",
+                    }),
+                    (true, Some(ev)) if ev.referenced_seq() == 0 => {
+                        Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.clone(),
+                            reason: "completion evidence seq must be >= 1",
+                        })
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Self::HumanRequest {
+                request_id,
+                task,
+                intent,
+                options,
+                blocking,
+                ..
+            } => {
+                validate_identifier("request_id", request_id)?;
+                validate_identifier("task", task)?;
+                if options.len() > MAX_HUMAN_OPTIONS {
+                    return Err(ArlogError::InvalidInput {
+                        field: "options",
+                        reason: "exceeds maximum of 16 options",
+                    });
+                }
+                if matches!(intent, A2HIntent::Authorize | A2HIntent::Escalate) && !blocking {
+                    return Err(ArlogError::InvalidInput {
+                        field: "blocking",
+                        reason: "AUTHORIZE and ESCALATE requests must be blocking",
+                    });
+                }
+                Ok(())
+            }
+            Self::HumanDecision {
+                request_id,
+                task,
+                authority_tier,
+                session_id,
+                is_proof_waiver,
+                ..
+            } => {
+                if let Some(req_id) = request_id {
+                    validate_identifier("request_id", req_id)?;
+                }
+                if let Some(task_name) = task {
+                    validate_identifier("task", task_name)?;
+                }
+                validate_identifier("session_id", session_id)?;
+                if *is_proof_waiver {
+                    if *authority_tier != AuthorityTier::HumanCli {
+                        return Err(ArlogError::UnauthorizedAuthority {
+                            required: AuthorityTier::HumanCli,
+                            actual: *authority_tier,
+                        });
+                    }
+                    if task.is_none() {
+                        return Err(ArlogError::InvalidInput {
+                            field: "task",
+                            reason: "proof waiver must specify a target task",
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn zeroize_sensitive(&mut self) {
+        match self {
+            Self::Intent { goal } => goal.zeroize(),
+            Self::Rationale { decision, reason } => {
+                decision.zeroize();
+                reason.zeroize();
+            }
+            Self::ToolCall {
+                tool,
+                target,
+                cmd,
+                summary,
+                err,
+                ..
+            } => {
+                tool.zeroize();
+                if let Some(v) = target {
+                    v.zeroize();
+                }
+                if let Some(v) = cmd {
+                    v.zeroize();
+                }
+                summary.zeroize();
+                if let Some(v) = err {
+                    v.zeroize();
+                }
+            }
+            Self::FileDiff { path, summary, .. } => {
+                path.zeroize();
+                summary.zeroize();
+            }
+            Self::Proof {
+                task,
+                cmd,
+                output_snippet,
+                ..
+            } => {
+                task.zeroize();
+                cmd.zeroize();
+                output_snippet.zeroize();
+            }
+            Self::StateUpdate { task, note, .. } => {
+                task.zeroize();
+                if let Some(v) = note {
+                    v.zeroize();
+                }
+            }
+            Self::HumanRequest {
+                question, options, ..
+            } => {
+                question.zeroize();
+                for opt in options {
+                    opt.zeroize();
+                }
+            }
+            Self::HumanDecision {
+                decision,
+                rationale,
+                ..
+            } => {
+                decision.zeroize();
+                rationale.zeroize();
+            }
+            Self::SecurityAudit {
+                attempted_action,
+                reason,
+                ..
+            } => {
+                attempted_action.zeroize();
+                reason.zeroize();
+            }
+        }
+    }
+}

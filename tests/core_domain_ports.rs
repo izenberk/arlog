@@ -1,0 +1,1160 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use arlog::ArlogError;
+use arlog::core::domain::{
+    A2HIntent, AllowlistRule, AuthorityTier, BranchMeta, CompletionEvidence, Config,
+    DEFAULT_BRANCH, Event, EventDetail, GENESIS_HASH, HumanDecisionInput, HumanRequestInput,
+    MAX_ALLOWLIST_RULES, MAX_ARG_PREFIXES_PER_RULE, MAX_BRANCH_NAME_BYTES, MAX_EVENT_BYTES,
+    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES,
+    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS, MAX_REDACT_PATTERNS, PendingHumanGate,
+    ProofExecutionResult, ProofStage, RecordedDecision, SCHEMA_VERSION_V1, SaeDecision,
+    SaeRateWindow, SecurityViolation, SessionState, TaskRecord, TaskStatus, validate_branch_name,
+    validate_serialized_event_size,
+};
+use arlog::core::ports::{
+    Clock, Hasher, LedgerStore, LedgerWriteTx, Projector, ProofRunner, Redactor,
+};
+use zeroize::Zeroizing;
+
+fn make_event(seq: u64, detail: EventDetail) -> Event {
+    Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+        seq,
+        ts: "2026-10-21T14:20:15Z".to_owned(),
+        session: "2026-10-21-001".to_owned(),
+        branch: DEFAULT_BRANCH.to_owned(),
+        actor: "dev".to_owned(),
+        prev_hash: GENESIS_HASH.to_owned(),
+        hash: "deadbeef".to_owned(),
+        detail,
+    }
+}
+
+#[test]
+fn o1_event_jsonl_round_trip_all_variants() {
+    let details = vec![
+        EventDetail::Intent {
+            goal: "Refactor auth module".to_owned(),
+        },
+        EventDetail::Rationale {
+            decision: "Use mock fallback".to_owned(),
+            reason: "Avoid flaky external redis".to_owned(),
+        },
+        EventDetail::ToolCall {
+            tool: "cargo".to_owned(),
+            target: Some("src/worker.rs".to_owned()),
+            cmd: Some("cargo check".to_owned()),
+            exit_code: Some(0),
+            summary: "Compiled cleanly".to_owned(),
+            err: None,
+        },
+        EventDetail::FileDiff {
+            path: "src/worker.rs".to_owned(),
+            added: 12,
+            removed: 3,
+            summary: "Added retry backoff".to_owned(),
+        },
+        EventDetail::Proof {
+            task: "Fix Redis Timeout".to_owned(),
+            cmd: "cargo test worker_retry".to_owned(),
+            exit_code: 0,
+            stage: ProofStage::Green,
+            output_snippet: "test result: ok. 4 passed; 0 failed".to_owned(),
+            verified_by_os: true,
+        },
+        EventDetail::StateUpdate {
+            task: "Fix Redis Timeout".to_owned(),
+            status: TaskStatus::Completed,
+            evidence: Some(CompletionEvidence::Proof { seq: 104 }),
+            note: Some("Verified fix".to_owned()),
+        },
+        EventDetail::StateUpdate {
+            task: "Write Architecture Doc".to_owned(),
+            status: TaskStatus::Completed,
+            evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 108 }),
+            note: None,
+        },
+        EventDetail::HumanRequest {
+            request_id: "REQ-01".to_owned(),
+            task: "Deploy Prod".to_owned(),
+            intent: A2HIntent::Authorize,
+            question: "Proceed with migration?".to_owned(),
+            options: vec!["Approve".to_owned(), "Reject".to_owned()],
+            blocking: true,
+        },
+        EventDetail::HumanDecision {
+            request_id: Some("REQ-01".to_owned()),
+            task: Some("Deploy Prod".to_owned()),
+            decision: "Approve".to_owned(),
+            rationale: "Reviewed backup plan".to_owned(),
+            authority_tier: AuthorityTier::HumanCli,
+            session_id: "2026-10-21-001".to_owned(),
+            supersedes_seq: None,
+            is_proof_waiver: true,
+        },
+        EventDetail::SecurityAudit {
+            violation_type: SecurityViolation::AllowlistDenied,
+            attempted_action: "sh -c whoami".to_owned(),
+            reason: "shell wrapper forbidden".to_owned(),
+            suppressed_count: Some(2),
+        },
+    ];
+
+    for (idx, detail) in details.into_iter().enumerate() {
+        let event = make_event((idx + 200) as u64, detail);
+        event
+            .validate_envelope()
+            .expect("valid event should pass envelope check");
+
+        let json_str = serde_json::to_string(&event).expect("serialize event");
+        let value: serde_json::Value = serde_json::from_str(&json_str).expect("parse json value");
+        assert_eq!(value["schema_version"], 1);
+        assert!(value.get("type").is_some());
+        assert!(value.get("payload").is_some());
+
+        let decoded: Event = serde_json::from_str(&json_str).expect("deserialize event");
+        assert_eq!(decoded, event);
+    }
+
+    // Verify `is_proof_waiver` defaults to false when omitted in JSON.
+    let decision_json = r#"{"schema_version":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","seq":2,"ts":"2026-10-21T14:20:15Z","session":"s1","branch":"main","actor":"dev","prev_hash":"GENESIS","hash":"abc","type":"human_decision","payload":{"request_id":null,"task":"doc","decision":"ok","rationale":"fine","authority_tier":"HUMAN_CLI","session_id":"s1","supersedes_seq":null}}"#;
+    let decoded: Event = serde_json::from_str(decision_json).expect("deserialize default waiver");
+    assert!(matches!(
+        decoded.detail,
+        EventDetail::HumanDecision {
+            is_proof_waiver: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn o2_branch_name_path_traversal_rejection() {
+    assert!(validate_branch_name("main").is_ok());
+    assert!(validate_branch_name("fix-retry_1.2").is_ok());
+    let exact_max = "a".repeat(MAX_BRANCH_NAME_BYTES);
+    assert!(validate_branch_name(&exact_max).is_ok());
+
+    let over_max = "a".repeat(MAX_BRANCH_NAME_BYTES + 1);
+    let invalid_names = [
+        "",
+        "../evil",
+        "a/b",
+        "a\\b",
+        ".dot",
+        "-dash",
+        "main.",
+        "CON",
+        "nul.txt",
+        "com1",
+        "foo..bar",
+        "a\0b",
+        "has space",
+        over_max.as_str(),
+    ];
+
+    for bad in invalid_names {
+        let err = validate_branch_name(bad).expect_err("invalid branch name must fail");
+        assert!(
+            matches!(
+                err,
+                ArlogError::InvalidInput {
+                    field: "branch",
+                    ..
+                }
+            ),
+            "unexpected error for `{bad}`: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn o3_state_update_completion_evidence_invariant() {
+    let valid_proof = EventDetail::StateUpdate {
+        task: "Fix bug".to_owned(),
+        status: TaskStatus::Completed,
+        evidence: Some(CompletionEvidence::Proof { seq: 10 }),
+        note: None,
+    };
+    assert!(valid_proof.validate().is_ok());
+
+    let valid_waiver = EventDetail::StateUpdate {
+        task: "Update README".to_owned(),
+        status: TaskStatus::Completed,
+        evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 11 }),
+        note: None,
+    };
+    assert!(valid_waiver.validate().is_ok());
+
+    let missing_proof = EventDetail::StateUpdate {
+        task: "Fix bug".to_owned(),
+        status: TaskStatus::Completed,
+        evidence: None,
+        note: None,
+    };
+    assert!(matches!(
+        missing_proof.validate(),
+        Err(ArlogError::MissingVerificationProof { .. })
+    ));
+
+    for status in [
+        TaskStatus::Pending,
+        TaskStatus::InProgress,
+        TaskStatus::Blocked,
+        TaskStatus::Failed,
+    ] {
+        let valid_non_completed = EventDetail::StateUpdate {
+            task: "Fix bug".to_owned(),
+            status,
+            evidence: None,
+            note: None,
+        };
+        assert!(valid_non_completed.validate().is_ok());
+
+        let illegal_evidence = EventDetail::StateUpdate {
+            task: "Fix bug".to_owned(),
+            status,
+            evidence: Some(CompletionEvidence::Proof { seq: 10 }),
+            note: None,
+        };
+        assert!(matches!(
+            illegal_evidence.validate(),
+            Err(ArlogError::InvalidCompletionEvidence { .. })
+        ));
+    }
+}
+
+#[test]
+fn o4_bounds_and_schema_version_enforcement() {
+    let mut bad_schema = make_event(
+        1,
+        EventDetail::Intent {
+            goal: "Test".to_owned(),
+        },
+    );
+    bad_schema.schema_version = 2;
+    assert!(matches!(
+        bad_schema.validate_envelope(),
+        Err(ArlogError::UnsupportedSchemaVersion {
+            found: 2,
+            expected: 1
+        })
+    ));
+
+    let zero_seq = make_event(
+        0,
+        EventDetail::Intent {
+            goal: "Test".to_owned(),
+        },
+    );
+    assert!(matches!(
+        zero_seq.validate_envelope(),
+        Err(ArlogError::InvalidInput { field: "seq", .. })
+    ));
+
+    let exact_snippet = EventDetail::Proof {
+        task: "t1".to_owned(),
+        cmd: "cargo test".to_owned(),
+        exit_code: 0,
+        stage: ProofStage::Green,
+        output_snippet: "x".repeat(MAX_PROOF_OUTPUT_BYTES),
+        verified_by_os: true,
+    };
+    assert!(exact_snippet.validate().is_ok());
+
+    let oversize_snippet = EventDetail::Proof {
+        task: "t1".to_owned(),
+        cmd: "cargo test".to_owned(),
+        exit_code: 0,
+        stage: ProofStage::Green,
+        output_snippet: "x".repeat(MAX_PROOF_OUTPUT_BYTES + 1),
+        verified_by_os: true,
+    };
+    assert!(matches!(
+        oversize_snippet.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "output_snippet",
+            ..
+        })
+    ));
+
+    let exact_options = EventDetail::HumanRequest {
+        request_id: "REQ-1".to_owned(),
+        task: "t1".to_owned(),
+        intent: A2HIntent::Collect,
+        question: "Pick one".to_owned(),
+        options: vec!["opt".to_owned(); MAX_HUMAN_OPTIONS],
+        blocking: false,
+    };
+    assert!(exact_options.validate().is_ok());
+
+    let too_many_options = EventDetail::HumanRequest {
+        request_id: "REQ-1".to_owned(),
+        task: "t1".to_owned(),
+        intent: A2HIntent::Collect,
+        question: "Pick one".to_owned(),
+        options: vec!["opt".to_owned(); MAX_HUMAN_OPTIONS + 1],
+        blocking: false,
+    };
+    assert!(matches!(
+        too_many_options.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "options",
+            ..
+        })
+    ));
+
+    let exact_bytes = vec![b'a'; MAX_EVENT_BYTES];
+    assert!(validate_serialized_event_size(&exact_bytes).is_ok());
+
+    let oversize_bytes = vec![b'a'; MAX_EVENT_BYTES + 1];
+    assert!(matches!(
+        validate_serialized_event_size(&oversize_bytes),
+        Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: 65_537,
+            max_bytes: 65_536
+        })
+    ));
+}
+
+#[test]
+fn o5_config_validation_rejects_shells_and_bounds() {
+    let mut valid = Config::default();
+    valid.allowlist.push(AllowlistRule {
+        program: "cargo".to_owned(),
+        allowed_arg_prefixes: vec!["test".to_owned()],
+        timeout_secs: Some(300),
+    });
+    assert!(valid.validate().is_ok());
+
+    for forbidden_shell in ["sh", "/bin/sh", "/bin/bash", "cmd", "CMD.EXE", "pwsh"] {
+        let mut cfg = Config::default();
+        cfg.allowlist.push(AllowlistRule {
+            program: forbidden_shell.to_owned(),
+            allowed_arg_prefixes: vec![],
+            timeout_secs: None,
+        });
+        assert!(
+            matches!(
+                cfg.validate(),
+                Err(ArlogError::InvalidInput {
+                    field: "allowlist",
+                    ..
+                })
+            ),
+            "shell `{forbidden_shell}` must be rejected"
+        );
+    }
+
+    let mut bad_timeout = Config::default();
+    bad_timeout.allowlist.push(AllowlistRule {
+        program: "cargo".to_owned(),
+        allowed_arg_prefixes: vec![],
+        timeout_secs: Some(MAX_PROOF_TIMEOUT_SECS + 1),
+    });
+    assert!(matches!(
+        bad_timeout.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            ..
+        })
+    ));
+
+    let too_many_rules = Config {
+        allowlist: vec![
+            AllowlistRule {
+                program: "cargo".to_owned(),
+                allowed_arg_prefixes: vec![],
+                timeout_secs: None,
+            };
+            MAX_ALLOWLIST_RULES + 1
+        ],
+        ..Default::default()
+    };
+    assert!(matches!(
+        too_many_rules.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            ..
+        })
+    ));
+
+    let too_many_patterns = Config {
+        custom_redact_patterns: vec!["secret".to_owned(); MAX_REDACT_PATTERNS + 1],
+        ..Default::default()
+    };
+    assert!(matches!(
+        too_many_patterns.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "custom_redact_patterns",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn o6_sae_rate_guard_window_suppression_and_clock_regression() {
+    let mut win = SaeRateWindow::default();
+    let t0 = 1_000;
+
+    for i in 0..10 {
+        let decision = win.record_violation(t0 + i * 5);
+        assert_eq!(
+            decision,
+            SaeDecision::Allow {
+                flushed_suppressed: 0
+            }
+        );
+    }
+
+    for expected_suppressed in 1..=3 {
+        let decision = win.record_violation(t0 + 55);
+        assert_eq!(
+            decision,
+            SaeDecision::Suppress {
+                suppressed_count: expected_suppressed
+            }
+        );
+    }
+
+    // Regressed clock must never panic and stays safely suppressed inside active window.
+    assert_eq!(
+        win.record_violation(t0 - 100),
+        SaeDecision::Suppress {
+            suppressed_count: 4
+        }
+    );
+
+    // At t0 + 60s the window resets and flushes the suppressed count.
+    assert_eq!(
+        win.record_violation(t0 + 60),
+        SaeDecision::Allow {
+            flushed_suppressed: 4
+        }
+    );
+    assert_eq!(win.window_start_secs, t0 + 60);
+    assert_eq!(win.count, 1);
+    assert_eq!(win.suppressed_count, 0);
+
+    // Saturation check near u64::MAX must never overflow.
+    let mut max_win = SaeRateWindow {
+        window_start_secs: u64::MAX,
+        count: u64::MAX,
+        suppressed_count: u64::MAX,
+    };
+    assert_eq!(
+        max_win.record_violation(u64::MAX),
+        SaeDecision::Suppress {
+            suppressed_count: u64::MAX
+        }
+    );
+}
+
+#[test]
+fn o7_root_and_fork_state_initialization() {
+    let mut root = SessionState::new_root("2026-10-21-001", DEFAULT_BRANCH);
+    assert_eq!(root.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(root.last_seq, 0);
+    assert_eq!(root.last_hash, GENESIS_HASH);
+    assert_eq!(root.anchor_hash, GENESIS_HASH);
+    assert!(!root.halted);
+
+    root.current_goal = Some("Fix Redis".to_owned());
+    root.tasks.insert(
+        "Fix Redis".to_owned(),
+        TaskRecord {
+            status: TaskStatus::InProgress,
+            latest_proof_seq: Some(10),
+            latest_proof_stage: Some(ProofStage::Red),
+            latest_proof_verified: true,
+            latest_rationale_seq: Some(9),
+            modified_files: vec!["src/worker.rs".to_owned()],
+            attempts: 1,
+            last_error: Some("timeout".to_owned()),
+            completion_evidence: None,
+        },
+    );
+    root.pending_gates.insert(
+        "REQ-1".to_owned(),
+        PendingHumanGate {
+            request_id: "REQ-1".to_owned(),
+            task: "Deploy".to_owned(),
+            intent: A2HIntent::Authorize,
+            question: "OK?".to_owned(),
+            options: vec!["yes".to_owned()],
+            blocking: true,
+            requested_seq: 12,
+        },
+    );
+    root.decisions.insert(
+        13,
+        RecordedDecision {
+            seq: 13,
+            request_id: None,
+            task: Some("Docs".to_owned()),
+            authority_tier: AuthorityTier::HumanCli,
+            session_id: "2026-10-21-001".to_owned(),
+            is_proof_waiver: true,
+            superseded_by: None,
+        },
+    );
+    root.sae_windows.insert(
+        SecurityViolation::AllowlistDenied,
+        SaeRateWindow {
+            window_start_secs: 500,
+            count: 5,
+            suppressed_count: 1,
+        },
+    );
+    root.last_seq = 13;
+    root.halted = true;
+    root.halt_reason = Some("corrupt".to_owned());
+
+    let meta = BranchMeta {
+        session_id: "2026-10-21-001".to_owned(),
+        branch: "fix-retry".to_owned(),
+        parent_branch: Some(DEFAULT_BRANCH.to_owned()),
+        fork_seq: Some(13),
+        anchor_hash: "hash-at-13".to_owned(),
+    };
+    let forked = SessionState::from_fork(&meta, &root).expect("valid fork metadata");
+
+    assert_eq!(forked.branch, "fix-retry");
+    assert_eq!(forked.parent_branch.as_deref(), Some(DEFAULT_BRANCH));
+    assert_eq!(forked.fork_seq, Some(13));
+    assert_eq!(forked.anchor_hash, "hash-at-13");
+    assert_eq!(forked.last_seq, 13);
+    assert_eq!(forked.last_hash, "hash-at-13");
+    assert_eq!(forked.current_goal, root.current_goal);
+    assert_eq!(forked.tasks, root.tasks);
+    assert_eq!(forked.pending_gates, root.pending_gates);
+    assert_eq!(forked.decisions, root.decisions);
+    assert!(forked.sae_windows.is_empty());
+    assert!(!forked.halted);
+    assert!(forked.halt_reason.is_none());
+}
+
+struct MockTx<'a> {
+    store: &'a MockStore,
+    branch: String,
+}
+
+impl LedgerWriteTx for MockTx<'_> {
+    fn session_id(&self) -> &str {
+        "2026-10-21-001"
+    }
+
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    fn load_state(&mut self) -> Result<SessionState, ArlogError> {
+        self.store.load_state(&self.branch)
+    }
+
+    fn read_event(&mut self, seq: u64) -> Result<Option<Event>, ArlogError> {
+        let events = self.store.events.borrow();
+        Ok(events
+            .get(&self.branch)
+            .and_then(|list| list.iter().find(|e| e.seq == seq).cloned()))
+    }
+
+    fn append_event(&mut self, event: &Event, _serialized_line: &[u8]) -> Result<(), ArlogError> {
+        self.store
+            .events
+            .borrow_mut()
+            .entry(self.branch.clone())
+            .or_default()
+            .push(event.clone());
+        Ok(())
+    }
+
+    fn save_state(&mut self, state: &SessionState) -> Result<(), ArlogError> {
+        self.store
+            .states
+            .borrow_mut()
+            .insert(self.branch.clone(), state.clone());
+        Ok(())
+    }
+
+    fn create_fork(
+        &mut self,
+        meta: &BranchMeta,
+        initial_state: &SessionState,
+    ) -> Result<(), ArlogError> {
+        self.store
+            .states
+            .borrow_mut()
+            .insert(meta.branch.clone(), initial_state.clone());
+        Ok(())
+    }
+}
+
+struct MockStore {
+    states: RefCell<BTreeMap<String, SessionState>>,
+    events: RefCell<BTreeMap<String, Vec<Event>>>,
+}
+
+impl LedgerStore for MockStore {
+    type WriteTx<'a> = MockTx<'a>;
+
+    fn init(&self) -> Result<(), ArlogError> {
+        self.states.borrow_mut().insert(
+            DEFAULT_BRANCH.to_owned(),
+            SessionState::new_root("2026-10-21-001", DEFAULT_BRANCH),
+        );
+        Ok(())
+    }
+
+    fn with_write_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
+    {
+        let mut tx = MockTx {
+            store: self,
+            branch: branch.to_owned(),
+        };
+        f(&mut tx)
+    }
+
+    fn read_recent(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        let events = self.events.borrow();
+        let list = events.get(branch).cloned().unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter(|e| since_seq.is_none_or(|min_seq| e.seq > min_seq))
+            .rev()
+            .take(limit)
+            .collect())
+    }
+
+    fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        Ok(self
+            .events
+            .borrow()
+            .get(branch)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+        self.states
+            .borrow()
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            })
+    }
+
+    fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
+        Ok(self.states.borrow().keys().cloned().collect())
+    }
+
+    fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
+        Ok(("2026-10-21-001".to_owned(), DEFAULT_BRANCH.to_owned()))
+    }
+}
+
+struct MockClock;
+impl Clock for MockClock {
+    fn new_ulid(&self) -> String {
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()
+    }
+    fn utc_rfc3339(&self) -> String {
+        "2026-10-21T14:20:15Z".to_owned()
+    }
+    fn unix_secs(&self) -> u64 {
+        1_761_056_415
+    }
+}
+
+struct MockRedactor;
+impl Redactor for MockRedactor {
+    fn sanitize_text(&self, raw: Zeroizing<String>) -> String {
+        raw.replace("sk-secret", "[REDACTED:API_KEY]")
+    }
+    fn sanitize_payload(&self, _payload: &mut EventDetail) {}
+}
+
+struct MockHasher;
+impl Hasher for MockHasher {
+    fn compute_event_hash(&self, _event: &Event) -> Result<String, ArlogError> {
+        Ok("blake3-mock-hash".to_owned())
+    }
+    fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError> {
+        Ok(event.hash == "blake3-mock-hash")
+    }
+}
+
+struct MockProjector;
+impl Projector for MockProjector {
+    fn to_markdown_session(&self, state: &SessionState, _events: &[Event]) -> String {
+        format!("# Session {}", state.session_id)
+    }
+    fn to_compact_handoff(&self, state: &SessionState, _delta: &[Event]) -> String {
+        format!("branch: {}", state.branch)
+    }
+    fn to_dashboard(&self, state: &SessionState) -> String {
+        format!("dashboard: {}", state.branch)
+    }
+}
+
+struct MockRunner;
+impl ProofRunner for MockRunner {
+    fn execute_proof(
+        &self,
+        _program: &str,
+        _args: &[&str],
+        _timeout_secs: u64,
+        _max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        Ok(ProofExecutionResult {
+            exit_code: 0,
+            output_snippet: "ok".to_owned(),
+            timed_out: false,
+            truncated: false,
+        })
+    }
+}
+
+fn static_dispatch_smoke<S, C, R, H, P, V>(
+    store: &S,
+    clock: &C,
+    redactor: &R,
+    hasher: &H,
+    projector: &P,
+    runner: &V,
+) -> Result<String, ArlogError>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    P: Projector,
+    V: ProofRunner,
+{
+    store.init()?;
+    let goal = redactor.sanitize_text(Zeroizing::new("use sk-secret".to_owned()));
+    assert_eq!(goal, "use [REDACTED:API_KEY]");
+
+    let proof = runner.execute_proof("cargo", &["test"], 60, MAX_PROOF_OUTPUT_BYTES)?;
+    assert_eq!(proof.exit_code, 0);
+
+    store.with_write_tx(DEFAULT_BRANCH, |tx| {
+        let mut state = tx.load_state()?;
+        let mut ev = Event {
+            schema_version: SCHEMA_VERSION_V1,
+            id: clock.new_ulid(),
+            seq: state.last_seq + 1,
+            ts: clock.utc_rfc3339(),
+            session: tx.session_id().to_owned(),
+            branch: tx.branch().to_owned(),
+            actor: "dev".to_owned(),
+            prev_hash: state.last_hash.clone(),
+            hash: String::new(),
+            detail: EventDetail::Intent { goal },
+        };
+        ev.hash = hasher.compute_event_hash(&ev)?;
+        assert!(hasher.verify_event_hash(&ev)?);
+        let bytes = serde_json::to_vec(&ev).map_err(|source| ArlogError::Serialization {
+            context: "mock append",
+            source,
+        })?;
+        validate_serialized_event_size(&bytes)?;
+        tx.append_event(&ev, &bytes)?;
+        state.last_seq = ev.seq;
+        state.last_hash = ev.hash;
+        tx.save_state(&state)?;
+        Ok(())
+    })?;
+
+    let state = store.load_state(DEFAULT_BRANCH)?;
+    let events = store.read_all(DEFAULT_BRANCH)?;
+    assert_eq!(events.len(), 1);
+    Ok(projector.to_compact_handoff(&state, &events))
+}
+
+#[test]
+fn o8_hexagonal_purity_and_port_mock_compilation() {
+    let store = MockStore {
+        states: RefCell::new(BTreeMap::new()),
+        events: RefCell::new(BTreeMap::new()),
+    };
+    let handoff = static_dispatch_smoke(
+        &store,
+        &MockClock,
+        &MockRedactor,
+        &MockHasher,
+        &MockProjector,
+        &MockRunner,
+    )
+    .expect("static dispatch over port mocks must succeed");
+    assert_eq!(handoff, "branch: main");
+
+    // Verify src/core/ has zero forbidden OS/IO/adapter imports.
+    fn scan_core_dir(dir: &Path) {
+        let forbidden = [
+            "std::fs",
+            "std::{fs",
+            "fs::",
+            "std::process",
+            "std::{process",
+            "process::",
+            "std::net",
+            "std::{net",
+            "net::",
+            "adapters",
+        ];
+        for entry in std::fs::read_dir(dir).expect("read src/core dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                scan_core_dir(&path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let content = std::fs::read_to_string(&path).expect("read core source");
+                for banned in forbidden {
+                    assert!(
+                        !content.contains(banned),
+                        "hexagonal purity violation in {}: found `{banned}`",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    scan_core_dir(Path::new("src/core"));
+}
+
+#[test]
+fn rt_high1_allowlist_trailing_separator_wrappers_and_config_bounds() {
+    for bypass in [
+        "/bin/sh/",
+        "bash\\",
+        "env",
+        "/usr/bin/env",
+        "xargs",
+        "../cargo",
+    ] {
+        let cfg = Config {
+            allowlist: vec![AllowlistRule {
+                program: bypass.to_owned(),
+                allowed_arg_prefixes: vec![],
+                timeout_secs: None,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                cfg.validate(),
+                Err(ArlogError::InvalidInput {
+                    field: "allowlist",
+                    ..
+                })
+            ),
+            "bypass `{bypass}` must be rejected"
+        );
+    }
+
+    let too_many_prefixes = Config {
+        allowlist: vec![AllowlistRule {
+            program: "cargo".to_owned(),
+            allowed_arg_prefixes: vec!["test".to_owned(); MAX_ARG_PREFIXES_PER_RULE + 1],
+            timeout_secs: None,
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        too_many_prefixes.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "allowlist",
+            ..
+        })
+    ));
+
+    let oversize_pattern = Config {
+        custom_redact_patterns: vec!["a".repeat(MAX_PATTERN_BYTES + 1)],
+        ..Default::default()
+    };
+    assert!(matches!(
+        oversize_pattern.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "custom_redact_patterns",
+            ..
+        })
+    ));
+
+    let bad_rotation = Config {
+        log_rotation_bytes: MAX_LOG_ROTATION_BYTES + 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_rotation.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "log_rotation_bytes",
+            ..
+        })
+    ));
+
+    let bad_lock = Config {
+        lock_timeout_secs: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_lock.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "lock_timeout_secs",
+            ..
+        })
+    ));
+
+    let bad_schema = Config {
+        schema_version: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_schema.validate(),
+        Err(ArlogError::UnsupportedSchemaVersion {
+            found: 2,
+            expected: 1
+        })
+    ));
+}
+
+#[test]
+fn rt_high2_secret_debug_redaction_and_event_zeroize() {
+    let req = HumanRequestInput {
+        request_id: "REQ-9".to_owned(),
+        task: "Deploy".to_owned(),
+        intent: A2HIntent::Authorize,
+        question: Zeroizing::new("secret-token-sk-live-12345".to_owned()),
+        options: vec![Zeroizing::new("super-secret-opt".to_owned())],
+        blocking: true,
+    };
+    let req_dbg = format!("{req:?}");
+    assert!(!req_dbg.contains("sk-live-12345"));
+    assert!(!req_dbg.contains("super-secret-opt"));
+    assert!(req_dbg.contains("[REDACTED_INPUT]"));
+
+    let dec = HumanDecisionInput {
+        request_id: Some("REQ-9".to_owned()),
+        task: Some("Deploy".to_owned()),
+        decision: Zeroizing::new("approve-with-key-999".to_owned()),
+        rationale: Zeroizing::new("private-reason-888".to_owned()),
+        authority_tier: AuthorityTier::HumanCli,
+        supersedes_seq: None,
+        is_proof_waiver: false,
+    };
+    let dec_dbg = format!("{dec:?}");
+    assert!(!dec_dbg.contains("approve-with-key-999"));
+    assert!(!dec_dbg.contains("private-reason-888"));
+    assert!(dec_dbg.contains("[REDACTED_INPUT]"));
+
+    let mut detail = EventDetail::Rationale {
+        decision: "use fallback".to_owned(),
+        reason: "postgres://user:pass@db".to_owned(),
+    };
+    detail.zeroize_sensitive();
+    assert_eq!(
+        detail,
+        EventDetail::Rationale {
+            decision: String::new(),
+            reason: String::new(),
+        }
+    );
+}
+
+#[test]
+fn rt_high3_envelope_hash_and_identifier_bounds() {
+    let mut huge_prev = make_event(
+        1,
+        EventDetail::Intent {
+            goal: "ok".to_owned(),
+        },
+    );
+    huge_prev.prev_hash = "a".repeat(MAX_ID_BYTES + 1);
+    assert!(matches!(
+        huge_prev.validate_envelope(),
+        Err(ArlogError::InvalidInput {
+            field: "prev_hash",
+            ..
+        })
+    ));
+
+    let mut bad_hash = make_event(
+        1,
+        EventDetail::Intent {
+            goal: "ok".to_owned(),
+        },
+    );
+    bad_hash.hash = "abc\ndef".to_owned();
+    assert!(matches!(
+        bad_hash.validate_envelope(),
+        Err(ArlogError::InvalidInput { field: "hash", .. })
+    ));
+
+    let mut ctrl_actor = make_event(
+        1,
+        EventDetail::Intent {
+            goal: "ok".to_owned(),
+        },
+    );
+    ctrl_actor.actor = "agent\0evil".to_owned();
+    assert!(matches!(
+        ctrl_actor.validate_envelope(),
+        Err(ArlogError::InvalidInput { field: "actor", .. })
+    ));
+}
+
+#[test]
+fn rt_med1_illegal_domain_states_rejected() {
+    // Zero seq completion evidence
+    let zero_ev = EventDetail::StateUpdate {
+        task: "Fix".to_owned(),
+        status: TaskStatus::Completed,
+        evidence: Some(CompletionEvidence::Proof { seq: 0 }),
+        note: None,
+    };
+    assert!(matches!(
+        zero_ev.validate(),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Self-referential or future completion evidence
+    let self_ref = make_event(
+        10,
+        EventDetail::StateUpdate {
+            task: "Fix".to_owned(),
+            status: TaskStatus::Completed,
+            evidence: Some(CompletionEvidence::Proof { seq: 10 }),
+            note: None,
+        },
+    );
+    assert!(matches!(
+        self_ref.validate_envelope(),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // AgentRecorded cannot issue proof waiver
+    let agent_waiver = EventDetail::HumanDecision {
+        request_id: None,
+        task: Some("Docs".to_owned()),
+        decision: "waive".to_owned(),
+        rationale: "no test".to_owned(),
+        authority_tier: AuthorityTier::AgentRecorded,
+        session_id: "s1".to_owned(),
+        supersedes_seq: None,
+        is_proof_waiver: true,
+    };
+    assert!(matches!(
+        agent_waiver.validate(),
+        Err(ArlogError::UnauthorizedAuthority {
+            required: AuthorityTier::HumanCli,
+            actual: AuthorityTier::AgentRecorded
+        })
+    ));
+
+    // Waiver without target task rejected
+    let taskless_waiver = EventDetail::HumanDecision {
+        request_id: None,
+        task: None,
+        decision: "waive".to_owned(),
+        rationale: "no test".to_owned(),
+        authority_tier: AuthorityTier::HumanCli,
+        session_id: "s1".to_owned(),
+        supersedes_seq: None,
+        is_proof_waiver: true,
+    };
+    assert!(matches!(
+        taskless_waiver.validate(),
+        Err(ArlogError::InvalidInput { field: "task", .. })
+    ));
+
+    // Non-blocking AUTHORIZE / ESCALATE rejected
+    for intent in [A2HIntent::Authorize, A2HIntent::Escalate] {
+        let non_blocking = EventDetail::HumanRequest {
+            request_id: "REQ-1".to_owned(),
+            task: "Deploy".to_owned(),
+            intent,
+            question: "Proceed?".to_owned(),
+            options: vec![],
+            blocking: false,
+        };
+        assert!(matches!(
+            non_blocking.validate(),
+            Err(ArlogError::InvalidInput {
+                field: "blocking",
+                ..
+            })
+        ));
+    }
+
+    // Empty ToolCall.tool and FileDiff.path rejected
+    let empty_tool = EventDetail::ToolCall {
+        tool: String::new(),
+        target: None,
+        cmd: None,
+        exit_code: None,
+        summary: "ran".to_owned(),
+        err: None,
+    };
+    assert!(matches!(
+        empty_tool.validate(),
+        Err(ArlogError::InvalidInput { field: "tool", .. })
+    ));
+
+    let empty_path = EventDetail::FileDiff {
+        path: String::new(),
+        added: 1,
+        removed: 0,
+        summary: "edit".to_owned(),
+    };
+    assert!(matches!(
+        empty_path.validate(),
+        Err(ArlogError::InvalidInput { field: "path", .. })
+    ));
+}
+
+#[test]
+fn rt_med2_fork_validation_rejects_missing_or_mismatched_seq() {
+    let mut base = SessionState::new_root("s1", DEFAULT_BRANCH);
+    base.last_seq = 10;
+
+    let missing_seq = BranchMeta {
+        session_id: "s1".to_owned(),
+        branch: "fork-a".to_owned(),
+        parent_branch: Some(DEFAULT_BRANCH.to_owned()),
+        fork_seq: None,
+        anchor_hash: "abc".to_owned(),
+    };
+    assert!(matches!(
+        SessionState::from_fork(&missing_seq, &base),
+        Err(ArlogError::InvalidInput {
+            field: "fork_seq",
+            ..
+        })
+    ));
+
+    let mismatched_seq = BranchMeta {
+        session_id: "s1".to_owned(),
+        branch: "fork-a".to_owned(),
+        parent_branch: Some(DEFAULT_BRANCH.to_owned()),
+        fork_seq: Some(5),
+        anchor_hash: "abc".to_owned(),
+    };
+    assert!(matches!(
+        SessionState::from_fork(&mismatched_seq, &base),
+        Err(ArlogError::InvalidInput {
+            field: "fork_seq",
+            ..
+        })
+    ));
+}
