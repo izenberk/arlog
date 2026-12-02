@@ -47,6 +47,13 @@ pub trait CommandPort {
         at_seq: u64,
         new_branch: &str,
     ) -> Result<BranchMeta, ArlogError>;
+
+    fn unhalt_branch(
+        &self,
+        branch: &str,
+        actor: &str,
+        reason: Zeroizing<String>,
+    ) -> Result<Event, ArlogError>;
 }
 
 pub trait QueryPort {

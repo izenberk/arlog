@@ -772,6 +772,48 @@ where
             Ok(meta)
         })
     }
+
+    fn unhalt_branch(
+        &self,
+        branch: &str,
+        actor: &str,
+        reason: Zeroizing<String>,
+    ) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("actor", actor)?;
+        if actor == VERIFIER_ACTOR {
+            return Err(ArlogError::VerifierImpersonation {
+                actor: actor.to_owned(),
+            });
+        }
+        if reason.len() > MAX_RAW_INPUT_BYTES {
+            return Err(ArlogError::PayloadLimitExceeded {
+                size_bytes: reason.len(),
+                max_bytes: MAX_RAW_INPUT_BYTES,
+            });
+        }
+        let clean_reason = self.redactor.sanitize_text(reason);
+        if clean_reason.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "reason",
+                reason: "must not be empty",
+            });
+        }
+
+        self.store.with_unhalt_tx(branch, |tx, mut rebuilt_state| {
+            let detail = EventDetail::HumanDecision {
+                request_id: None,
+                task: None,
+                decision: "UNHALT_BRANCH".to_owned(),
+                rationale: clean_reason,
+                authority_tier: AuthorityTier::HumanCli,
+                session_id: tx.session_id().to_owned(),
+                supersedes_seq: None,
+                is_proof_waiver: false,
+            };
+            self.sign_and_persist(tx, &mut rebuilt_state, actor, detail, "unhalt_branch")
+        })
+    }
 }
 
 fn load_unhalted_state<Tx: LedgerWriteTx>(tx: &mut Tx) -> Result<SessionState, ArlogError> {

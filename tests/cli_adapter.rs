@@ -1,0 +1,697 @@
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use arlog::adapters::inbound::cli::workspace::{MCP_JSON_FILE_NAME, WorkspaceRuntime};
+use arlog::adapters::inbound::cli::{
+    EXIT_ERROR, EXIT_INTEGRITY, EXIT_OK, EXIT_USAGE, MAX_MCP_JSON_BYTES, run_cli,
+};
+use arlog::core::domain::{
+    A2HIntent, AllowlistRule, Event, HumanRequestInput, SecurityViolation, SessionState,
+};
+use arlog::core::ports::{CommandPort, LedgerStore, QueryPort};
+use serde_json::Value;
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+fn exec_cli(cwd: &Path, args: &[&str]) -> (u8, String, String) {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("arlog");
+    full_args.extend_from_slice(args);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cli(full_args, cwd, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+/// O1: `init` & safe atomic `.mcp.json` creation, merging, malformed rejection, oversized cap, and `--no-mcp-json`.
+#[test]
+fn o1_init_and_safe_mcp_json_merge() {
+    // 1. Fresh init creates .arlog/ and .mcp.json
+    let dir1 = TempDir::new().unwrap();
+    let (code, stdout, stderr) = exec_cli(dir1.path(), &["init"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Initialized arlog workspace"));
+    assert!(dir1.path().join(".arlog/HEAD").is_file());
+    let mcp1: Value =
+        serde_json::from_str(&fs::read_to_string(dir1.path().join(MCP_JSON_FILE_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(mcp1["mcpServers"]["arlog"]["command"], "arlog");
+    assert_eq!(mcp1["mcpServers"]["arlog"]["args"][0], "mcp");
+
+    // 2. Existing valid .mcp.json preserves sibling server entries
+    let dir2 = TempDir::new().unwrap();
+    let existing = r#"{"customRoot": 42, "mcpServers": {"other-tool": {"command": "other", "args": ["--stdio"]}}}"#;
+    fs::write(dir2.path().join(MCP_JSON_FILE_NAME), existing).unwrap();
+    let (code, _, stderr) = exec_cli(dir2.path(), &["init", "--mcp-bin", "/usr/local/bin/arlog"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let mcp2: Value =
+        serde_json::from_str(&fs::read_to_string(dir2.path().join(MCP_JSON_FILE_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(mcp2["customRoot"], 42);
+    assert_eq!(mcp2["mcpServers"]["other-tool"]["command"], "other");
+    assert_eq!(
+        mcp2["mcpServers"]["arlog"]["command"],
+        "/usr/local/bin/arlog"
+    );
+
+    // 3. Malformed .mcp.json fails closed without overwriting .mcp.json or creating .arlog/HEAD
+    let dir3 = TempDir::new().unwrap();
+    let broken = "{not-valid-json";
+    fs::write(dir3.path().join(MCP_JSON_FILE_NAME), broken).unwrap();
+    let (code, _, stderr) = exec_cli(dir3.path(), &["init"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(!stderr.is_empty());
+    assert_eq!(
+        fs::read_to_string(dir3.path().join(MCP_JSON_FILE_NAME)).unwrap(),
+        broken
+    );
+    assert!(!dir3.path().join(".arlog/HEAD").exists());
+
+    // 4. --no-mcp-json skips broken .mcp.json cleanly
+    let (code, _, stderr) = exec_cli(dir3.path(), &["init", "--no-mcp-json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(dir3.path().join(".arlog/HEAD").is_file());
+    assert_eq!(
+        fs::read_to_string(dir3.path().join(MCP_JSON_FILE_NAME)).unwrap(),
+        broken
+    );
+
+    // 5. Oversized .mcp.json (> 1 MB) fails closed without modifying file
+    let dir4 = TempDir::new().unwrap();
+    let huge = " ".repeat(MAX_MCP_JSON_BYTES + 16);
+    fs::write(dir4.path().join(MCP_JSON_FILE_NAME), &huge).unwrap();
+    let (code, _, _) = exec_cli(dir4.path(), &["init"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert_eq!(
+        fs::metadata(dir4.path().join(MCP_JSON_FILE_NAME))
+            .unwrap()
+            .len() as usize,
+        MAX_MCP_JSON_BYTES + 16
+    );
+}
+
+/// O2: Upward workspace discovery from nested subdir, secret redaction in `goal`,
+/// and all `status` views (dashboard, `--handoff`, `--markdown`, `--write-session-md`, `--json`).
+#[test]
+fn o2_upward_discovery_goal_redaction_and_status_views() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, stderr) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    let nested = dir.path().join("crates/core/src");
+    fs::create_dir_all(&nested).unwrap();
+
+    // Run goal from deep nested subdir with an embedded secret
+    let (code, stdout, stderr) = exec_cli(
+        &nested,
+        &[
+            "goal",
+            "Rotate key sk-proj-1234567890abcdef1234567890 cleanly",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("seq #1"));
+
+    // Dashboard view
+    let (code, dash, _) = exec_cli(&nested, &["status"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(dash.contains("=== ARLOG HUMAN CONTROL DASHBOARD ==="));
+    assert!(dash.contains("[REDACTED:API_KEY]"));
+    assert!(!dash.contains("sk-proj-1234567890abcdef1234567890"));
+
+    // Compact handoff view
+    let (code, handoff, _) = exec_cli(&nested, &["status", "--handoff", "--tail", "5"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(handoff.contains("schema_version: 1"));
+    assert!(handoff.contains("[REDACTED:API_KEY]"));
+    assert!(handoff.contains("type: \"intent\""));
+
+    // Markdown + write session.md atomically
+    let (code, md, _) = exec_cli(&nested, &["status", "--markdown", "--write-session-md"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(md.contains("# arlog Session Log"));
+    assert!(md.contains("### #1 - INTENT"));
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, branch) = rt.store.active_session_and_branch().unwrap();
+    let session_md_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches")
+        .join(&branch)
+        .join("session.md");
+    assert!(session_md_path.is_file());
+    assert_eq!(fs::read_to_string(&session_md_path).unwrap(), md);
+
+    // JSON view
+    let (code, json_out, _) = exec_cli(&nested, &["status", "--json"]);
+    assert_eq!(code, EXIT_OK);
+    let state: SessionState = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(state.last_seq, 1);
+    assert!(
+        state
+            .current_goal
+            .as_deref()
+            .unwrap()
+            .contains("[REDACTED:API_KEY]")
+    );
+}
+
+/// O3: `prove` honors workspace allowlist; exits 0 on GREEN, 3 on RED, 0 on RED with `--allow-red`,
+/// and 1 on allowlist denial.
+#[test]
+fn o3_prove_allowlist_green_red_and_allow_red_exit_codes() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+
+    // Configure allowlist for `true` and `false`
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let mut cfg = rt.store.load_config().unwrap();
+    cfg.allowlist.push(AllowlistRule {
+        program: "true".to_owned(),
+        allowed_arg_prefixes: Vec::new(),
+        timeout_secs: Some(10),
+    });
+    cfg.allowlist.push(AllowlistRule {
+        program: "false".to_owned(),
+        allowed_arg_prefixes: Vec::new(),
+        timeout_secs: Some(10),
+    });
+    rt.store.save_config(&cfg).unwrap();
+
+    // 1. Passing proof -> GREEN -> exit 0
+    let (code, stdout, stderr) = exec_cli(dir.path(), &["prove", "--task", "t1", "--", "true"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("PROOF:"));
+    assert!(stdout.contains("stage=GREEN"));
+    assert!(stdout.contains("verified=true"));
+
+    // 2. Failing proof -> RED -> exit 3
+    let (code, stdout, _) = exec_cli(dir.path(), &["prove", "--task", "t1", "--", "false"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+    assert!(stdout.contains("stage=RED"));
+
+    // 3. Failing proof with --allow-red -> RED recorded, exit 0
+    let (code, stdout, _) = exec_cli(
+        dir.path(),
+        &["prove", "--task", "t1", "--allow-red", "--", "false"],
+    );
+    assert_eq!(code, EXIT_OK);
+    assert!(stdout.contains("stage=RED"));
+
+    // 4. Denied command -> exit 1 + stderr error
+    let (code, stdout, stderr) =
+        exec_cli(dir.path(), &["prove", "--task", "t1", "--", "echo", "hi"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("allowlist"));
+}
+
+/// O4: Tier 2 governance (`approve` ambiguity fail-closed, `decide --waive-proof`, `revoke`).
+#[test]
+fn o4_tier2_governance_decide_approve_and_revoke() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+
+    // Create two blocking gates for the same task
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    for req_id in ["REQ-A", "REQ-B"] {
+        rt.command
+            .request_human(
+                "main",
+                "agent-coder",
+                HumanRequestInput {
+                    request_id: req_id.to_owned(),
+                    task: "deploy-prod".to_owned(),
+                    intent: A2HIntent::Authorize,
+                    question: Zeroizing::new(format!("Approve {req_id}?")),
+                    options: vec![Zeroizing::new("yes".to_owned())],
+                    blocking: true,
+                },
+            )
+            .unwrap();
+    }
+
+    // Ambiguous `approve --task` fails closed (exit 2) listing both IDs
+    let (code, _, stderr) = exec_cli(dir.path(), &["approve", "--task", "deploy-prod"]);
+    assert_eq!(code, EXIT_USAGE);
+    assert!(stderr.contains("REQ-A") && stderr.contains("REQ-B"));
+
+    // Explicit `approve --req REQ-A` succeeds
+    let (code, stdout, stderr) = exec_cli(dir.path(), &["approve", "--req", "REQ-A"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Approved gate `REQ-A`"));
+
+    // Now only 1 blocking gate remains -> `approve --task deploy-prod` succeeds
+    let (code, stdout, stderr) = exec_cli(dir.path(), &["approve", "--task", "deploy-prod"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Approved gate `REQ-B`"));
+
+    // `decide --waive-proof` records Tier 2 waiver
+    let (code, stdout, stderr) = exec_cli(
+        dir.path(),
+        &[
+            "decide",
+            "--task",
+            "doc-task",
+            "--decision",
+            "Manual sign-off",
+            "--rationale",
+            "Documentation only",
+            "--waive-proof",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("seq #5"));
+
+    // `revoke --seq 5` supersedes the waiver
+    let (code, stdout, stderr) = exec_cli(
+        dir.path(),
+        &[
+            "revoke",
+            "--seq",
+            "5",
+            "--reason",
+            "Require automated link check",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Revoked decision #5"));
+
+    let state = rt.query.get_state("main").unwrap();
+    assert!(state.pending_gates.is_empty());
+    assert_eq!(state.decisions[&5].superseded_by, Some(6));
+}
+
+/// Custom writer that triggers `BrokenPipe` after receiving `max_lines` newlines,
+/// allowing deterministic testing of `tail -f` and BrokenPipe exit-0 hygiene.
+struct BrokenPipeAfterLines {
+    max_lines: usize,
+    seen_lines: usize,
+    buf: Vec<u8>,
+    ready_signal: Option<Arc<AtomicBool>>,
+}
+
+impl Write for BrokenPipeAfterLines {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        self.seen_lines += data.iter().filter(|&&b| b == b'\n').count();
+        if let Some(sig) = &self.ready_signal {
+            sig.store(true, Ordering::Release);
+        }
+        if self.seen_lines >= self.max_lines {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// O5: `verify`, `replay`, `fork`, `tail --json`, live `tail -f`, and `BrokenPipe` -> exit 0.
+#[test]
+fn o5_verify_replay_fork_tail_and_broken_pipe() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal one"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal two"]);
+    assert_eq!(code, EXIT_OK);
+
+    // verify
+    let (code, stdout, _) = exec_cli(dir.path(), &["verify"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(stdout.contains("VERIFIED branch `main` (events: 2)"));
+
+    // replay at seq 1
+    let (code, json_out, _) = exec_cli(dir.path(), &["replay", "--at", "1", "--json"]);
+    assert_eq!(code, EXIT_OK);
+    let replayed: SessionState = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(replayed.last_seq, 1);
+    assert_eq!(replayed.current_goal.as_deref(), Some("Goal one"));
+
+    // fork at seq 1
+    let (code, stdout, stderr) =
+        exec_cli(dir.path(), &["fork", "--at", "1", "--name", "clean-retry"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Forked branch `clean-retry` from `main`@#1"));
+
+    let (code, fork_dash, _) = exec_cli(dir.path(), &["--branch", "clean-retry", "status"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(fork_dash.contains("Forked  : main@#1"));
+    assert!(fork_dash.contains("Goal    : Goal one"));
+
+    // tail --json emits valid JSONL
+    let (code, tail_json, _) = exec_cli(dir.path(), &["tail", "-n", "5", "--json"]);
+    assert_eq!(code, EXIT_OK);
+    let parsed_events: Vec<Event> = tail_json
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed_events.len(), 2);
+    assert_eq!(parsed_events[0].seq, 1);
+    assert_eq!(parsed_events[1].seq, 2);
+
+    // tail -f live polling picks up event #3 appended by another thread and exits 0 on BrokenPipe
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_bg = Arc::clone(&ready);
+    let root_bg = dir.path().to_path_buf();
+    let appender = thread::spawn(move || {
+        while !ready_bg.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (c, _, _) = exec_cli(&root_bg, &["goal", "Live event three"]);
+        assert_eq!(c, EXIT_OK);
+    });
+
+    let mut sink = BrokenPipeAfterLines {
+        max_lines: 3, // 2 initial + 1 live event -> BrokenPipe
+        seen_lines: 0,
+        buf: Vec::new(),
+        ready_signal: Some(ready),
+    };
+    let mut err_buf = Vec::new();
+    let code = run_cli(
+        ["arlog", "tail", "-n", "10", "-f", "--poll-ms", "50"],
+        dir.path(),
+        &mut sink,
+        &mut err_buf,
+    );
+    appender.join().unwrap();
+
+    assert_eq!(code, EXIT_OK);
+    assert!(err_buf.is_empty());
+    let captured = String::from_utf8_lossy(&sink.buf);
+    assert!(captured.contains("Live event three"));
+}
+
+/// O6: Fail-closed `unhalt` remediation — refuses while ledger is still corrupt,
+/// succeeds after valid ledger restoration, preserves `sae_windows`, and appends Tier-2 audit event.
+#[test]
+fn o6_fail_closed_unhalt_remediation_and_sae_preservation() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "First goal"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Second goal"]);
+    assert_eq!(code, EXIT_OK);
+
+    // Trigger an SAE violation so sae_windows is populated before halting
+    let (code, _, _) = exec_cli(dir.path(), &["prove", "--task", "t1", "--", "echo", "x"]);
+    assert_eq!(code, EXIT_ERROR);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let seg_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/events.jsonl");
+
+    // Save clean backup, then corrupt line 2 mid-log
+    let clean_backup = fs::read_to_string(&seg_path).unwrap();
+    let tampered = clean_backup.replacen("Second goal", "TAMPERED_GOAL", 1);
+    fs::write(&seg_path, &tampered).unwrap();
+
+    // Write attempt detects tamper and halts branch (exit 3)
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Third goal"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+
+    // Read-only `status` STILL succeeds and renders [HALTED] banner
+    let (code, dash, stderr) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(dash.contains("Status  : [HALTED]"));
+
+    // `verify` reports integrity failure (exit 3)
+    let (code, _, _) = exec_cli(dir.path(), &["verify"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+
+    // `unhalt` while still tampered MUST fail closed (exit 3) and keep branch halted
+    let (code, _, _) = exec_cli(dir.path(), &["unhalt", "--reason", "premature attempt"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+    assert!(rt.query.get_state("main").unwrap().halted);
+
+    // Restore clean verified ledger backup, then run `unhalt` -> succeeds (exit 0)
+    fs::write(&seg_path, &clean_backup).unwrap();
+    let (code, stdout, stderr) = exec_cli(
+        dir.path(),
+        &["unhalt", "--reason", "Restored verified backup segment"],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Unhalted branch `main`"));
+
+    let restored_state = rt.query.get_state("main").unwrap();
+    assert!(!restored_state.halted);
+    assert!(restored_state.halt_reason.is_none());
+    // SAE windows preserved across unhalt (no quota reset!)
+    assert!(
+        restored_state
+            .sae_windows
+            .get(&SecurityViolation::AllowlistDenied)
+            .is_some_and(|w| w.count >= 1)
+    );
+
+    // Subsequent write + verify succeed cleanly
+    let (code, _, stderr) = exec_cli(dir.path(), &["goal", "Post-recovery goal"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let (code, _, stderr) = exec_cli(dir.path(), &["verify"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    // Unhalting a non-halted branch returns EXIT_USAGE (2)
+    let (code, _, _) = exec_cli(dir.path(), &["unhalt", "--reason", "already healthy"]);
+    assert_eq!(code, EXIT_USAGE);
+}
+
+/// O7: Real compiled `arlog` binary subprocess verification + `arlog mcp` stdout purity.
+#[test]
+fn o7_real_binary_subprocess_and_mcp_stdout_purity() {
+    let bin = env!("CARGO_BIN_EXE_arlog");
+    let dir = TempDir::new().unwrap();
+
+    // --help -> exit 0
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("arlog"));
+
+    // Invalid flag -> exit 2
+    let bad = Command::new(bin).arg("--no-such-flag").output().unwrap();
+    assert_eq!(bad.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(!bad.stderr.is_empty());
+
+    // init -> goal -> status -> verify via real binary
+    let init = Command::new(bin)
+        .current_dir(dir.path())
+        .arg("init")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(i32::from(EXIT_OK)));
+
+    let goal = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["goal", "Subprocess goal"])
+        .output()
+        .unwrap();
+    assert_eq!(goal.status.code(), Some(i32::from(EXIT_OK)));
+
+    let status = Command::new(bin)
+        .current_dir(dir.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Goal    : Subprocess goal"));
+
+    let verify = Command::new(bin)
+        .current_dir(dir.path())
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert_eq!(verify.status.code(), Some(i32::from(EXIT_OK)));
+
+    // `arlog mcp` placeholder: stdout strictly empty, diagnostic on stderr, exit 1
+    let mcp = Command::new(bin)
+        .current_dir(dir.path())
+        .arg("mcp")
+        .output()
+        .unwrap();
+    assert_eq!(mcp.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(mcp.stdout.is_empty(), "arlog mcp must not write to stdout");
+    assert!(!mcp.stderr.is_empty());
+}
+
+/// RT-HIGH-1: Failing proof (`Proof(RED)`) piped into a closed `BrokenPipe` stdout MUST still exit 3
+/// (and exit 0 only when `--allow-red` is explicitly passed).
+#[test]
+fn rt_high1_prove_red_with_broken_pipe_still_exits_3() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let mut cfg = rt.store.load_config().unwrap();
+    cfg.allowlist.push(AllowlistRule {
+        program: "false".to_owned(),
+        allowed_arg_prefixes: Vec::new(),
+        timeout_secs: Some(10),
+    });
+    rt.store.save_config(&cfg).unwrap();
+
+    // Closed stdout sink on first write
+    let mut sink = BrokenPipeAfterLines {
+        max_lines: 1,
+        seen_lines: 0,
+        buf: Vec::new(),
+        ready_signal: None,
+    };
+    let mut err_buf = Vec::new();
+    let code = run_cli(
+        ["arlog", "prove", "--task", "t1", "--", "false"],
+        dir.path(),
+        &mut sink,
+        &mut err_buf,
+    );
+    assert_eq!(code, EXIT_INTEGRITY);
+    assert!(err_buf.is_empty());
+
+    // With --allow-red + BrokenPipe -> exit 0
+    let mut sink2 = BrokenPipeAfterLines {
+        max_lines: 1,
+        seen_lines: 0,
+        buf: Vec::new(),
+        ready_signal: None,
+    };
+    let mut err_buf2 = Vec::new();
+    let code2 = run_cli(
+        [
+            "arlog",
+            "prove",
+            "--task",
+            "t1",
+            "--allow-red",
+            "--",
+            "false",
+        ],
+        dir.path(),
+        &mut sink2,
+        &mut err_buf2,
+    );
+    assert_eq!(code2, EXIT_OK);
+    assert!(err_buf2.is_empty());
+}
+
+/// RT-HIGH-2: `status --handoff` (default `--tail 10`) on a halted, mid-log-corrupted branch
+/// succeeds with `halted: true`, `halt_reason`, and `delta_events: []` instead of crashing.
+#[test]
+fn rt_high2_status_handoff_on_halted_corrupt_branch_renders_halted_yaml() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal A"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal B"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let seg_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/events.jsonl");
+    let raw = fs::read_to_string(&seg_path).unwrap();
+    fs::write(&seg_path, raw.replacen("Goal B", "CORRUPT_B", 1)).unwrap();
+
+    // Trigger halt
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal C"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+
+    // `status --handoff` with default tail=10 must succeed and surface halt state cleanly
+    let (code, handoff, stderr) = exec_cli(dir.path(), &["status", "--handoff"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(handoff.contains("halted: true\n"));
+    assert!(handoff.contains("halt_reason: "));
+    assert!(handoff.contains("delta_events: []\n"));
+}
+
+/// RT-HIGH-3: `init` checks `AlreadyInitialized` before `.mcp.json` and rejects non-regular `.mcp.json`.
+#[test]
+fn rt_high3_init_already_initialized_precedence_and_nonfile_mcp_json_rejected() {
+    // 1. Already initialized with corrupt .mcp.json -> AlreadyInitialized (not JSON parse error)
+    let dir1 = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir1.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    fs::write(dir1.path().join(MCP_JSON_FILE_NAME), "{broken").unwrap();
+    let (code, _, stderr) = exec_cli(dir1.path(), &["init"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(
+        stderr.contains("already initialized"),
+        "expected AlreadyInitialized, got: {stderr}"
+    );
+
+    // 2. .mcp.json is a directory (non-regular file) -> fails closed with EXIT_USAGE (2)
+    let dir2 = TempDir::new().unwrap();
+    fs::create_dir(dir2.path().join(MCP_JSON_FILE_NAME)).unwrap();
+    let (code, _, stderr) = exec_cli(dir2.path(), &["init"]);
+    assert_eq!(code, EXIT_USAGE, "stderr: {stderr}");
+    assert!(stderr.contains("regular file"));
+    assert!(dir2.path().join(MCP_JSON_FILE_NAME).is_dir());
+    assert!(!dir2.path().join(".arlog/HEAD").exists());
+}
+
+/// RT-MED-1: Reject `--branch` on `init`, out-of-range `--poll-ms`, and mismatched `state.json` on `unhalt`.
+#[test]
+fn rt_med1_unhalt_rejects_mismatched_state_metadata_and_cli_bound_checks() {
+    let dir = TempDir::new().unwrap();
+
+    // Global --branch rejected on init
+    let (code, _, stderr) = exec_cli(dir.path(), &["--branch", "feat", "init"]);
+    assert_eq!(code, EXIT_USAGE);
+    assert!(stderr.contains("--branch"));
+    assert!(!dir.path().join(".arlog/HEAD").exists());
+
+    // Initialize properly
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+
+    // Out-of-range tail --poll-ms rejected with EXIT_USAGE (2)
+    let (code, _, _) = exec_cli(dir.path(), &["tail", "--poll-ms", "10"]);
+    assert_eq!(code, EXIT_USAGE);
+    let (code, _, _) = exec_cli(dir.path(), &["tail", "--poll-ms", "6000"]);
+    assert_eq!(code, EXIT_USAGE);
+
+    // Tamper state.json with halted=true AND mismatched branch name -> unhalt rejects with EXIT_INTEGRITY (3)
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let state_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/state.json");
+    let mut state: SessionState =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    state.halted = true;
+    state.branch = "other-branch".to_owned();
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    let (code, _, stderr) = exec_cli(dir.path(), &["unhalt", "--reason", "try unhalt"]);
+    assert_eq!(code, EXIT_INTEGRITY, "stderr: {stderr}");
+    assert!(stderr.contains("corrupt ledger"));
+}

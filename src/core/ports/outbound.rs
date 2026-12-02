@@ -36,6 +36,10 @@ pub trait LedgerStore {
     where
         F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>;
 
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>;
+
     fn read_recent(
         &self,
         branch: &str,
@@ -107,6 +111,13 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
         (**self).with_write_tx(branch, f)
     }
 
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
+    {
+        (**self).with_unhalt_tx(branch, f)
+    }
+
     fn read_recent(
         &self,
         branch: &str,
@@ -148,6 +159,13 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
         F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
     {
         (**self).with_write_tx(branch, f)
+    }
+
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
+    {
+        (**self).with_unhalt_tx(branch, f)
     }
 
     fn read_recent(

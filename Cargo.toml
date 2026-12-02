@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1"
+clap = { version = "4", features = ["derive"] }
 fs4 = "0.13"
 parking_lot = "0.12"
 regex = "1"

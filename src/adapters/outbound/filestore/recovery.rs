@@ -249,6 +249,23 @@ pub fn recover_and_reconcile_write<H: Hasher, C: Clock>(
     Ok(state)
 }
 
+fn validate_state_matches_meta(meta: &BranchMeta, state: &SessionState) -> Result<(), ArlogError> {
+    if state.schema_version != SCHEMA_VERSION_V1 {
+        return Err(ArlogError::UnsupportedSchemaVersion {
+            found: state.schema_version,
+            expected: SCHEMA_VERSION_V1,
+        });
+    }
+    if state.branch != meta.branch || state.session_id != meta.session_id {
+        return Err(ArlogError::CorruptLedger {
+            branch: meta.branch.clone(),
+            seq: Some(state.last_seq),
+            reason: "state snapshot session or branch does not match branch metadata".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub fn read_branch_overlay<H: Hasher>(
     branch_dir: &Path,
     hasher: &H,
@@ -263,6 +280,11 @@ pub fn read_branch_overlay<H: Hasher>(
         MAX_STATE_JSON_BYTES,
         "read branch state",
     )?;
+    validate_state_matches_meta(&meta, &state)?;
+
+    if state.halted {
+        return Ok((state, Vec::new()));
+    }
 
     let scan = scan_local_branch_events(branch_dir, &meta, hasher)?;
     verify_state_not_ahead_of_log(&meta, &state, &scan.events)?;
@@ -272,6 +294,66 @@ pub fn read_branch_overlay<H: Hasher>(
         }
     }
     Ok((state, scan.events))
+}
+
+/// Fail-closed pre-remediation check under `LOCK_EX`:
+/// confirms `state.halted == true`, verifies zero torn tail or mid-log corruption locally
+/// and full cryptographic hash chain across ancestry from genesis, and rebuilds clean
+/// `SessionState` preserving `sae_windows` with `halted = false`.
+pub fn prepare_unhalt_state<H: Hasher>(
+    branches_root: &Path,
+    branch: &str,
+    hasher: &H,
+) -> Result<SessionState, ArlogError> {
+    let branch_dir = branches_root.join(branch);
+    let meta: BranchMeta = read_json_file_bounded(
+        &branch_dir.join(META_FILE_NAME),
+        MAX_METADATA_JSON_BYTES,
+        "read branch meta",
+    )?;
+    let existing_state: SessionState = read_json_file_bounded(
+        &branch_dir.join(STATE_FILE_NAME),
+        MAX_STATE_JSON_BYTES,
+        "read branch state",
+    )?;
+    validate_state_matches_meta(&meta, &existing_state)?;
+
+    if !existing_state.halted {
+        return Err(ArlogError::InvalidInput {
+            field: "branch",
+            reason: "branch is not halted",
+        });
+    }
+
+    let local_scan = scan_local_branch_events(&branch_dir, &meta, hasher)?;
+    if let Some(torn) = local_scan.torn_tail {
+        return Err(ArlogError::CorruptLedger {
+            branch: meta.branch.clone(),
+            seq: None,
+            reason: format!(
+                "cannot unhalt branch with unresolved torn tail ({} trailing bytes)",
+                torn.tail_len_bytes
+            ),
+        });
+    }
+
+    let full_events = read_full_chain(branches_root, branch, hasher)?;
+    let mut rebuilt = SessionState::new_root(meta.session_id.clone(), meta.branch.clone());
+    rebuilt.parent_branch = meta.parent_branch.clone();
+    rebuilt.fork_seq = meta.fork_seq;
+    rebuilt.anchor_hash = meta.anchor_hash.clone();
+    if let Some(fork_seq) = meta.fork_seq {
+        rebuilt.last_seq = fork_seq;
+        rebuilt.last_hash = meta.anchor_hash.clone();
+    }
+    for ev in &full_events {
+        rebuilt.apply_event(ev);
+    }
+    rebuilt.sae_windows = existing_state.sae_windows;
+    rebuilt.halted = false;
+    rebuilt.halt_reason = None;
+
+    Ok(rebuilt)
 }
 
 struct ChainSegment {

@@ -62,7 +62,7 @@ where
             });
         }
         let state = self.store.load_state(branch)?;
-        let delta = if tail_limit == 0 {
+        let delta = if tail_limit == 0 || state.halted {
             Vec::new()
         } else {
             self.store.read_recent(branch, tail_limit, None)?

@@ -1,0 +1,499 @@
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use crate::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
+use crate::core::domain::{
+    AuthorityTier, EventDetail, HumanDecisionInput, ProofStage, validate_branch_name,
+};
+use crate::core::ports::{CommandPort, LedgerStore, Projector, QueryPort};
+use crate::error::ArlogError;
+
+use super::args::{
+    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, ProveArgs, ReplayArgs, RevokeArgs,
+    StatusArgs, TailArgs, UnhaltArgs,
+};
+use super::workspace::{
+    WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
+};
+use super::{EXIT_ERROR, EXIT_INTEGRITY, EXIT_OK, EXIT_USAGE, MAX_TAIL_POLL_MS, MIN_TAIL_POLL_MS};
+
+enum WriteStatus {
+    Ok,
+    BrokenPipe,
+}
+
+fn write_out<W: Write>(stdout: &mut W, text: &str) -> Result<WriteStatus, ArlogError> {
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(WriteStatus::Ok),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(WriteStatus::BrokenPipe),
+        Err(source) => Err(ArlogError::Io {
+            context: "write stdout",
+            source,
+        }),
+    }
+}
+
+fn writeln_out<W: Write>(stdout: &mut W, line: &str) -> Result<WriteStatus, ArlogError> {
+    let mut buf = String::with_capacity(line.len().saturating_add(1));
+    buf.push_str(line);
+    buf.push('\n');
+    write_out(stdout, &buf)
+}
+
+pub(crate) fn handle_init<WOut: Write>(
+    args: InitArgs,
+    cwd: &Path,
+    workspace_override: Option<&Path>,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    if branch_override.is_some() {
+        return Err(ArlogError::InvalidInput {
+            field: "branch",
+            reason: "`--branch` cannot be specified with `init`",
+        });
+    }
+
+    let target_root = workspace_override.unwrap_or(cwd);
+    if target_root
+        .join(crate::adapters::outbound::filestore::ARLOG_DIR_NAME)
+        .join("HEAD")
+        .is_file()
+    {
+        return Err(ArlogError::AlreadyInitialized);
+    }
+
+    // Pre-validate .mcp.json merge BEFORE initializing .arlog/ so malformed .mcp.json
+    // fails closed without leaving a half-bootstrapped workspace.
+    let prepared_mcp = if args.no_mcp_json {
+        None
+    } else {
+        Some(prepare_mcp_json_merge(target_root, &args.mcp_bin)?)
+    };
+
+    let clock = Arc::new(SystemClock::new());
+    let hasher = Arc::new(Blake3Hasher);
+    let store = FileStore::new(target_root, hasher, clock);
+    store.init()?;
+
+    let mcp_note = if let Some(doc) = prepared_mcp {
+        let mcp_path = write_mcp_json_atomic(target_root, &doc)?;
+        format!(" and updated {}", mcp_path.display())
+    } else {
+        String::new()
+    };
+
+    let (session_id, default_branch) = store.active_session_and_branch()?;
+    let msg = format!(
+        "Initialized arlog workspace at {} (session: {session_id}, branch: {default_branch}){mcp_note}",
+        store.arlog_dir().display()
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_goal<WOut: Write>(
+    args: GoalArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let event = rt.command.set_goal(&branch, Zeroizing::new(args.text))?;
+    let line = format!(
+        "Recorded goal on branch `{}` (seq #{})",
+        event.branch, event.seq
+    );
+    let _ = writeln_out(stdout, &line)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_prove<WOut: Write>(
+    args: ProveArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let Some((program, rest)) = args.cmd.split_first() else {
+        return Err(ArlogError::InvalidInput {
+            field: "cmd",
+            reason: "must specify a command after `--`",
+        });
+    };
+    let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let event = rt
+        .command
+        .run_proof(&branch, &args.task, program, &arg_refs)?;
+
+    let line = rt.projector.format_event_line(&event);
+    let _ = writeln_out(stdout, &line)?;
+
+    match &event.detail {
+        EventDetail::Proof {
+            stage: ProofStage::Green,
+            ..
+        } => Ok(EXIT_OK),
+        EventDetail::Proof {
+            stage: ProofStage::Red,
+            ..
+        } => {
+            if args.allow_red {
+                Ok(EXIT_OK)
+            } else {
+                Ok(EXIT_INTEGRITY)
+            }
+        }
+        _ => Ok(EXIT_OK),
+    }
+}
+
+pub(crate) fn handle_status<WOut: Write>(
+    args: StatusArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    validate_branch_name(&branch)?;
+
+    if args.write_session_md {
+        let state = rt.query.get_state(&branch)?;
+        let events = if state.halted {
+            Vec::new()
+        } else {
+            rt.store.read_all(&branch)?
+        };
+        let markdown = rt.projector.to_markdown_session(&state, &events);
+        let path = rt.store.write_session_markdown(&branch, &markdown)?;
+        if args.markdown {
+            let _ = write_out(stdout, &markdown)?;
+            return Ok(EXIT_OK);
+        }
+        if !args.handoff && !args.json {
+            let _ = writeln_out(stdout, &format!("Wrote {}", path.display()))?;
+            return Ok(EXIT_OK);
+        }
+    }
+
+    if args.handoff {
+        let handoff = rt.query.get_handoff(&branch, args.tail)?;
+        let _ = write_out(stdout, &handoff)?;
+        return Ok(EXIT_OK);
+    }
+
+    if args.markdown {
+        let state = rt.query.get_state(&branch)?;
+        let events = if state.halted {
+            Vec::new()
+        } else {
+            rt.store.read_all(&branch)?
+        };
+        let md = rt.projector.to_markdown_session(&state, &events);
+        let _ = write_out(stdout, &md)?;
+        return Ok(EXIT_OK);
+    }
+
+    let state = rt.query.get_state(&branch)?;
+    if args.json {
+        let json_str =
+            serde_json::to_string_pretty(&state).map_err(|source| ArlogError::Serialization {
+                context: "serialize status state JSON",
+                source,
+            })?;
+        let _ = writeln_out(stdout, &json_str)?;
+        return Ok(EXIT_OK);
+    }
+
+    let dashboard = rt.projector.to_dashboard(&state);
+    let _ = write_out(stdout, &dashboard)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_tail<WOut: Write>(
+    args: TailArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    if !(MIN_TAIL_POLL_MS..=MAX_TAIL_POLL_MS).contains(&args.poll_ms) {
+        return Err(ArlogError::InvalidInput {
+            field: "poll_ms",
+            reason: "must be between 50 and 5000 milliseconds",
+        });
+    }
+    let branch = rt.resolve_branch(branch_override)?;
+    let initial = rt
+        .query
+        .get_recent_events(&branch, args.limit, args.since_seq)?;
+
+    let mut last_seen_seq = args.since_seq.unwrap_or(0);
+    for event in &initial {
+        last_seen_seq = last_seen_seq.max(event.seq);
+        if matches!(
+            emit_tail_event(stdout, &rt.projector, event, args.json)?,
+            WriteStatus::BrokenPipe
+        ) {
+            return Ok(EXIT_OK);
+        }
+    }
+
+    if !args.follow {
+        return Ok(EXIT_OK);
+    }
+
+    let sleep_dur = Duration::from_millis(args.poll_ms);
+    loop {
+        // Never hold any workspace file lock while sleeping.
+        thread::sleep(sleep_dur);
+        let next_batch = rt
+            .query
+            .get_recent_events(&branch, 1_000, Some(last_seen_seq))?;
+        for event in &next_batch {
+            last_seen_seq = last_seen_seq.max(event.seq);
+            if matches!(
+                emit_tail_event(stdout, &rt.projector, event, args.json)?,
+                WriteStatus::BrokenPipe
+            ) {
+                return Ok(EXIT_OK);
+            }
+        }
+    }
+}
+
+fn emit_tail_event<W: Write>(
+    stdout: &mut W,
+    projector: &crate::adapters::outbound::TextProjector,
+    event: &crate::core::domain::Event,
+    as_json: bool,
+) -> Result<WriteStatus, ArlogError> {
+    if as_json {
+        let line = serde_json::to_string(event).map_err(|source| ArlogError::Serialization {
+            context: "serialize tail event JSON",
+            source,
+        })?;
+        writeln_out(stdout, &line)
+    } else {
+        let line = projector.format_event_line(event);
+        writeln_out(stdout, &line)
+    }
+}
+
+pub(crate) fn handle_verify<WOut: Write>(
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let verified_tip = rt.query.verify_chain(&branch)?;
+    let msg = format!("VERIFIED branch `{branch}` (events: {verified_tip})");
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_replay<WOut: Write>(
+    args: ReplayArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let state = rt.query.replay_at(&branch, args.at)?;
+    if args.json {
+        let json_str =
+            serde_json::to_string_pretty(&state).map_err(|source| ArlogError::Serialization {
+                context: "serialize replayed state JSON",
+                source,
+            })?;
+        let _ = writeln_out(stdout, &json_str)?;
+    } else {
+        let dash = rt.projector.to_dashboard(&state);
+        let _ = write_out(stdout, &dash)?;
+    }
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_fork<WOut: Write>(
+    args: ForkArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let source_branch = rt.resolve_branch(branch_override)?;
+    let meta = rt
+        .command
+        .fork_branch(&source_branch, args.at, &args.name)?;
+    let msg = format!(
+        "Forked branch `{}` from `{}`@#{} (anchor: {})",
+        meta.branch,
+        source_branch,
+        args.at,
+        meta.anchor_hash.get(..12).unwrap_or(&meta.anchor_hash)
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_decide<WOut: Write>(
+    args: DecideArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let input = HumanDecisionInput {
+        request_id: args.req,
+        task: args.task,
+        decision: Zeroizing::new(args.decision),
+        rationale: Zeroizing::new(args.rationale),
+        authority_tier: AuthorityTier::HumanCli,
+        supersedes_seq: None,
+        is_proof_waiver: args.waive_proof,
+    };
+    let event = rt
+        .command
+        .record_human_decision(&branch, &args.actor, input)?;
+    let msg = format!(
+        "Recorded Tier 2 HumanCli decision on branch `{}` (seq #{})",
+        event.branch, event.seq
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_approve<WOut: Write, WErr: Write>(
+    args: ApproveArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let (req_id, task_opt) = match (args.req, args.task) {
+        (Some(req_id), task_opt) => (req_id, task_opt),
+        (None, Some(task_name)) => {
+            let state = rt.query.get_state(&branch)?;
+            let mut matching: Vec<&str> = state
+                .pending_gates
+                .values()
+                .filter(|g| g.blocking && g.task == task_name)
+                .map(|g| g.request_id.as_str())
+                .collect();
+            matching.sort_unstable();
+            match matching.as_slice() {
+                [] => {
+                    let _ = writeln!(
+                        stderr,
+                        "error: no pending blocking human gate found for task `{task_name}`"
+                    );
+                    return Ok(EXIT_USAGE);
+                }
+                [single] => ((*single).to_owned(), Some(task_name)),
+                many => {
+                    let _ = writeln!(
+                        stderr,
+                        "error: multiple blocking human gates match task `{task_name}` ({}); re-run with `--req <REQUEST_ID>`",
+                        many.join(", ")
+                    );
+                    return Ok(EXIT_USAGE);
+                }
+            }
+        }
+        (None, None) => {
+            let _ = writeln!(
+                stderr,
+                "error: `approve` requires either `--req <REQUEST_ID>` or `--task <TASK>`"
+            );
+            return Ok(EXIT_USAGE);
+        }
+    };
+
+    let input = HumanDecisionInput {
+        request_id: Some(req_id.clone()),
+        task: task_opt,
+        decision: Zeroizing::new("APPROVED".to_owned()),
+        rationale: Zeroizing::new(args.rationale),
+        authority_tier: AuthorityTier::HumanCli,
+        supersedes_seq: None,
+        is_proof_waiver: false,
+    };
+    let event = rt
+        .command
+        .record_human_decision(&branch, &args.actor, input)?;
+    let msg = format!(
+        "Approved gate `{req_id}` on branch `{}` (seq #{})",
+        event.branch, event.seq
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_revoke<WOut: Write>(
+    args: RevokeArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let input = HumanDecisionInput {
+        request_id: None,
+        task: None,
+        decision: Zeroizing::new(format!("REVOKED #{}", args.seq)),
+        rationale: Zeroizing::new(args.reason),
+        authority_tier: AuthorityTier::HumanCli,
+        supersedes_seq: Some(args.seq),
+        is_proof_waiver: false,
+    };
+    let event = rt
+        .command
+        .record_human_decision(&branch, &args.actor, input)?;
+    let msg = format!(
+        "Revoked decision #{} on branch `{}` (superseded by seq #{})",
+        args.seq, event.branch, event.seq
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_unhalt<WOut: Write>(
+    args: UnhaltArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let event = rt
+        .command
+        .unhalt_branch(&branch, &args.actor, Zeroizing::new(args.reason))?;
+    let msg = format!(
+        "Unhalted branch `{}` after verifying full hash chain (audit seq #{})",
+        event.branch, event.seq
+    );
+    let _ = writeln_out(stdout, &msg)?;
+    Ok(EXIT_OK)
+}
+
+pub(crate) fn handle_mcp_placeholder<WErr: Write>(stderr: &mut WErr) -> u8 {
+    // MCP stdout purity: NEVER write anything to stdout in `arlog mcp`.
+    let _ = writeln!(
+        stderr,
+        "error: `arlog mcp` stdio JSON-RPC 2.0 server is scheduled for Slice 08"
+    );
+    EXIT_ERROR
+}
+
+pub(crate) fn open_runtime(
+    cwd: &Path,
+    workspace_override: Option<&Path>,
+) -> Result<WorkspaceRuntime, ArlogError> {
+    let root = discover_workspace_root(cwd, workspace_override)?;
+    WorkspaceRuntime::open(root)
+}

@@ -331,6 +331,39 @@ impl LedgerStore for MemStore {
         f(&mut tx)
     }
 
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
+    {
+        let (session_id, mut state) = {
+            let inner = self.inner.lock().expect("lock");
+            if !inner.initialized {
+                return Err(ArlogError::NotInitialized);
+            }
+            let b = inner
+                .branches
+                .get(branch)
+                .ok_or_else(|| ArlogError::BranchNotFound {
+                    branch: branch.to_owned(),
+                })?;
+            if !b.state.halted {
+                return Err(ArlogError::InvalidInput {
+                    field: "branch",
+                    reason: "branch is not halted",
+                });
+            }
+            (inner.session_id.clone(), b.state.clone())
+        };
+        state.halted = false;
+        state.halt_reason = None;
+        let mut tx = MemWriteTx {
+            store: self,
+            session_id,
+            branch: branch.to_owned(),
+        };
+        f(&mut tx, state)
+    }
+
     fn read_recent(
         &self,
         branch: &str,

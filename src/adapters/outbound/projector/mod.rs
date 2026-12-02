@@ -27,6 +27,160 @@ impl TextProjector {
     pub const fn new() -> Self {
         Self
     }
+
+    /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
+    pub fn format_event_line(&self, event: &Event) -> String {
+        use crate::core::domain::EventDetail;
+        use sanitize::sanitize_single_line;
+
+        let ts = sanitize_single_line(&event.ts, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let branch = sanitize_single_line(&event.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
+
+        let (kind, detail_summary) = match &event.detail {
+            EventDetail::Intent { goal } => (
+                "INTENT",
+                format!("goal={}", sanitize_single_line(goal, MAX_SINGLE_LINE_BYTES)),
+            ),
+            EventDetail::Rationale { decision, reason } => (
+                "RATIONALE",
+                format!(
+                    "decision={} reason={}",
+                    sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES),
+                    sanitize_single_line(reason, MAX_SINGLE_LINE_BYTES)
+                ),
+            ),
+            EventDetail::ToolCall {
+                tool,
+                exit_code,
+                summary,
+                ..
+            } => {
+                let code = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
+                (
+                    "TOOL_CALL",
+                    format!(
+                        "tool={}{code} summary={}",
+                        sanitize_single_line(tool, MAX_IDENTIFIER_DISPLAY_BYTES),
+                        sanitize_single_line(summary, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
+            EventDetail::FileDiff {
+                path,
+                added,
+                removed,
+                ..
+            } => (
+                "FILE_DIFF",
+                format!(
+                    "{} (+{added}/-{removed})",
+                    sanitize_single_line(path, MAX_SINGLE_LINE_BYTES)
+                ),
+            ),
+            EventDetail::Proof {
+                task,
+                cmd,
+                exit_code,
+                stage,
+                verified_by_os,
+                ..
+            } => (
+                "PROOF",
+                format!(
+                    "task={} stage={} verified={} exit={} cmd={}",
+                    sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
+                    proof_stage_str(*stage),
+                    verified_by_os,
+                    exit_code,
+                    sanitize_single_line(cmd, MAX_SINGLE_LINE_BYTES)
+                ),
+            ),
+            EventDetail::StateUpdate { task, status, .. } => (
+                "STATE_UPDATE",
+                format!(
+                    "task={} status={}",
+                    sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
+                    task_status_str(*status)
+                ),
+            ),
+            EventDetail::HumanRequest {
+                request_id,
+                task,
+                intent,
+                blocking,
+                ..
+            } => (
+                "HUMAN_REQUEST",
+                format!(
+                    "req={} task={} intent={} blocking={}",
+                    sanitize_single_line(request_id, MAX_IDENTIFIER_DISPLAY_BYTES),
+                    sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
+                    a2h_intent_str(*intent),
+                    blocking
+                ),
+            ),
+            EventDetail::HumanDecision {
+                request_id,
+                task,
+                decision,
+                authority_tier,
+                is_proof_waiver,
+                ..
+            } => {
+                let req = request_id
+                    .as_deref()
+                    .map(|r| {
+                        format!(
+                            " req={}",
+                            sanitize_single_line(r, MAX_IDENTIFIER_DISPLAY_BYTES)
+                        )
+                    })
+                    .unwrap_or_default();
+                let task_s = task
+                    .as_deref()
+                    .map(|t| {
+                        format!(
+                            " task={}",
+                            sanitize_single_line(t, MAX_IDENTIFIER_DISPLAY_BYTES)
+                        )
+                    })
+                    .unwrap_or_default();
+                let waiver = if *is_proof_waiver { " waiver=true" } else { "" };
+                (
+                    "HUMAN_DECISION",
+                    format!(
+                        "tier={}{req}{task_s}{waiver} decision={}",
+                        authority_tier_str(*authority_tier),
+                        sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
+            EventDetail::SecurityAudit {
+                violation_type,
+                attempted_action,
+                suppressed_count,
+                ..
+            } => {
+                let sup = suppressed_count
+                    .map(|n| format!(" suppressed={n}"))
+                    .unwrap_or_default();
+                (
+                    "SECURITY_AUDIT",
+                    format!(
+                        "violation={}{sup} action={}",
+                        security_violation_str(*violation_type),
+                        sanitize_single_line(attempted_action, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
+        };
+
+        format!(
+            "#{} [{ts}] [{branch}] ({actor}) {kind}: {detail_summary}",
+            event.seq
+        )
+    }
 }
 
 impl Projector for TextProjector {

@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::outbound::filestore::io::{
-    MAX_METADATA_JSON_BYTES, MAX_STATE_JSON_BYTES, atomic_write_json, read_json_file_bounded,
-    sync_dir,
+    MAX_METADATA_JSON_BYTES, MAX_STATE_JSON_BYTES, atomic_write_bytes, atomic_write_json,
+    read_json_file_bounded, sync_dir,
 };
 use crate::adapters::outbound::filestore::lock::FileLockGuard;
 use crate::adapters::outbound::filestore::recovery::{
-    META_FILE_NAME, STATE_FILE_NAME, read_branch_overlay, read_full_chain,
+    META_FILE_NAME, STATE_FILE_NAME, prepare_unhalt_state, read_branch_overlay, read_full_chain,
     recover_and_reconcile_write,
 };
 use crate::adapters::outbound::filestore::segments::{
@@ -155,6 +155,29 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         config.validate()?;
         let (_guard, _, _) = self.lock_and_load_workspace(true)?;
         atomic_write_json(&self.config_path(), config, "save workspace config")
+    }
+
+    pub fn write_session_markdown(
+        &self,
+        branch: &str,
+        markdown: &str,
+    ) -> Result<PathBuf, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let branch_dir = self.branch_dir(&head.session_id, branch);
+        if !branch_dir.is_dir() {
+            return Err(ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            });
+        }
+        let target = branch_dir.join("session.md");
+        atomic_write_bytes(
+            &branch_dir,
+            &target,
+            markdown.as_bytes(),
+            "write session.md",
+        )?;
+        Ok(target)
     }
 
     fn derive_initial_session_id(&self) -> String {
@@ -463,6 +486,34 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
             tip_hash: reconciled.last_hash,
         };
         f(&mut tx)
+    }
+
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
+    {
+        validate_branch_name(branch)?;
+        let (_guard, head, config) = self.lock_and_load_workspace(true)?;
+
+        let branches_root = self.branches_root(&head.session_id);
+        let branch_dir = branches_root.join(branch);
+        if !branch_dir.is_dir() {
+            return Err(ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            });
+        }
+
+        let rebuilt = prepare_unhalt_state(&branches_root, branch, &self.hasher)?;
+        let mut tx = FileWriteTx {
+            store: self,
+            session_id: head.session_id,
+            branch: branch.to_owned(),
+            branch_dir,
+            config,
+            tip_seq: rebuilt.last_seq,
+            tip_hash: rebuilt.last_hash.clone(),
+        };
+        f(&mut tx, rebuilt)
     }
 
     fn read_recent(

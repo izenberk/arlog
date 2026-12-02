@@ -1,0 +1,103 @@
+pub mod args;
+mod handlers;
+pub mod workspace;
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+
+use clap::Parser;
+use clap::error::ErrorKind;
+
+use crate::error::ArlogError;
+
+use args::{Cli, Command};
+
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_ERROR: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_INTEGRITY: u8 = 3;
+
+pub const MAX_WORKSPACE_WALK_DEPTH: usize = 64;
+pub const MAX_MCP_JSON_BYTES: usize = 1_048_576;
+pub const DEFAULT_TAIL_LIMIT: usize = 20;
+pub const DEFAULT_TAIL_POLL_MS: u64 = 250;
+pub const MIN_TAIL_POLL_MS: u64 = 50;
+pub const MAX_TAIL_POLL_MS: u64 = 5_000;
+pub const DEFAULT_HANDOFF_TAIL_LIMIT: usize = 10;
+pub const DEFAULT_CLI_ACTOR: &str = "dev";
+
+pub fn run_cli<I, T, WOut, WErr>(
+    args_iter: I,
+    cwd: &Path,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    WOut: Write,
+    WErr: Write,
+{
+    let cli = match Cli::try_parse_from(args_iter) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let kind = err.kind();
+            let rendered = err.to_string();
+            if matches!(kind, ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = write!(stdout, "{rendered}");
+                return EXIT_OK;
+            }
+            let _ = write!(stderr, "{rendered}");
+            return EXIT_USAGE;
+        }
+    };
+
+    let workspace_override = cli.workspace.as_deref();
+    let branch_override = cli.branch.as_deref();
+
+    let result = match cli.command {
+        Command::Init(init_args) => {
+            handlers::handle_init(init_args, cwd, workspace_override, branch_override, stdout)
+        }
+        Command::Mcp => return handlers::handle_mcp_placeholder(stderr),
+        other => match handlers::open_runtime(cwd, workspace_override) {
+            Ok(rt) => match other {
+                Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
+                Command::Prove(a) => handlers::handle_prove(a, &rt, branch_override, stdout),
+                Command::Status(a) => handlers::handle_status(a, &rt, branch_override, stdout),
+                Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),
+                Command::Verify => handlers::handle_verify(&rt, branch_override, stdout),
+                Command::Replay(a) => handlers::handle_replay(a, &rt, branch_override, stdout),
+                Command::Fork(a) => handlers::handle_fork(a, &rt, branch_override, stdout),
+                Command::Decide(a) => handlers::handle_decide(a, &rt, branch_override, stdout),
+                Command::Approve(a) => {
+                    handlers::handle_approve(a, &rt, branch_override, stdout, stderr)
+                }
+                Command::Revoke(a) => handlers::handle_revoke(a, &rt, branch_override, stdout),
+                Command::Unhalt(a) => handlers::handle_unhalt(a, &rt, branch_override, stdout),
+                Command::Init(_) | Command::Mcp => unreachable!(),
+            },
+            Err(err) => Err(err),
+        },
+    };
+
+    match result {
+        Ok(code) => code,
+        Err(err) => {
+            let code = map_error_to_exit_code(&err);
+            let _ = writeln!(stderr, "error: {err}");
+            code
+        }
+    }
+}
+
+pub fn map_error_to_exit_code(err: &ArlogError) -> u8 {
+    match err {
+        ArlogError::InvalidInput { .. } => EXIT_USAGE,
+        ArlogError::HashChainMismatch { .. }
+        | ArlogError::CorruptLedger { .. }
+        | ArlogError::BranchHalted { .. } => EXIT_INTEGRITY,
+        _ => EXIT_ERROR,
+    }
+}

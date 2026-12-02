@@ -620,6 +620,26 @@ impl LedgerStore for MockStore {
         f(&mut tx)
     }
 
+    fn with_unhalt_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
+    {
+        let mut state = self.load_state(branch)?;
+        if !state.halted {
+            return Err(ArlogError::InvalidInput {
+                field: "branch",
+                reason: "branch is not halted",
+            });
+        }
+        state.halted = false;
+        state.halt_reason = None;
+        let mut tx = MockTx {
+            store: self,
+            branch: branch.to_owned(),
+        };
+        f(&mut tx, state)
+    }
+
     fn read_recent(
         &self,
         branch: &str,
