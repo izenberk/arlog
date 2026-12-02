@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use zeroize::Zeroizing;
 
 use crate::core::domain::{BranchMeta, Event, EventDetail, ProofExecutionResult, SessionState};
@@ -86,4 +88,210 @@ pub trait ProofRunner {
         timeout_secs: u64,
         max_output_bytes: usize,
     ) -> Result<ProofExecutionResult, ArlogError>;
+}
+
+impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
+    type WriteTx<'a>
+        = T::WriteTx<'a>
+    where
+        Self: 'a;
+
+    fn init(&self) -> Result<(), ArlogError> {
+        (**self).init()
+    }
+
+    fn with_write_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
+    {
+        (**self).with_write_tx(branch, f)
+    }
+
+    fn read_recent(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_recent(branch, limit, since_seq)
+    }
+
+    fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_all(branch)
+    }
+
+    fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+        (**self).load_state(branch)
+    }
+
+    fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
+        (**self).list_branches()
+    }
+
+    fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
+        (**self).active_session_and_branch()
+    }
+}
+
+impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
+    type WriteTx<'a>
+        = T::WriteTx<'a>
+    where
+        Self: 'a;
+
+    fn init(&self) -> Result<(), ArlogError> {
+        (**self).init()
+    }
+
+    fn with_write_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
+    {
+        (**self).with_write_tx(branch, f)
+    }
+
+    fn read_recent(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_recent(branch, limit, since_seq)
+    }
+
+    fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_all(branch)
+    }
+
+    fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+        (**self).load_state(branch)
+    }
+
+    fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
+        (**self).list_branches()
+    }
+
+    fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
+        (**self).active_session_and_branch()
+    }
+}
+
+impl<T: Clock + ?Sized> Clock for &T {
+    fn new_ulid(&self) -> String {
+        (**self).new_ulid()
+    }
+
+    fn utc_rfc3339(&self) -> String {
+        (**self).utc_rfc3339()
+    }
+
+    fn unix_secs(&self) -> u64 {
+        (**self).unix_secs()
+    }
+}
+
+impl<T: Clock + ?Sized> Clock for Arc<T> {
+    fn new_ulid(&self) -> String {
+        (**self).new_ulid()
+    }
+
+    fn utc_rfc3339(&self) -> String {
+        (**self).utc_rfc3339()
+    }
+
+    fn unix_secs(&self) -> u64 {
+        (**self).unix_secs()
+    }
+}
+
+impl<T: Redactor + ?Sized> Redactor for &T {
+    fn sanitize_text(&self, raw: Zeroizing<String>) -> String {
+        (**self).sanitize_text(raw)
+    }
+
+    fn sanitize_payload(&self, payload: &mut EventDetail) {
+        (**self).sanitize_payload(payload);
+    }
+}
+
+impl<T: Redactor + ?Sized> Redactor for Arc<T> {
+    fn sanitize_text(&self, raw: Zeroizing<String>) -> String {
+        (**self).sanitize_text(raw)
+    }
+
+    fn sanitize_payload(&self, payload: &mut EventDetail) {
+        (**self).sanitize_payload(payload);
+    }
+}
+
+impl<T: Hasher + ?Sized> Hasher for &T {
+    fn compute_event_hash(&self, event: &Event) -> Result<String, ArlogError> {
+        (**self).compute_event_hash(event)
+    }
+
+    fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError> {
+        (**self).verify_event_hash(event)
+    }
+}
+
+impl<T: Hasher + ?Sized> Hasher for Arc<T> {
+    fn compute_event_hash(&self, event: &Event) -> Result<String, ArlogError> {
+        (**self).compute_event_hash(event)
+    }
+
+    fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError> {
+        (**self).verify_event_hash(event)
+    }
+}
+
+impl<T: Projector + ?Sized> Projector for &T {
+    fn to_markdown_session(&self, state: &SessionState, events: &[Event]) -> String {
+        (**self).to_markdown_session(state, events)
+    }
+
+    fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
+        (**self).to_compact_handoff(state, delta)
+    }
+
+    fn to_dashboard(&self, state: &SessionState) -> String {
+        (**self).to_dashboard(state)
+    }
+}
+
+impl<T: Projector + ?Sized> Projector for Arc<T> {
+    fn to_markdown_session(&self, state: &SessionState, events: &[Event]) -> String {
+        (**self).to_markdown_session(state, events)
+    }
+
+    fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
+        (**self).to_compact_handoff(state, delta)
+    }
+
+    fn to_dashboard(&self, state: &SessionState) -> String {
+        (**self).to_dashboard(state)
+    }
+}
+
+impl<T: ProofRunner + ?Sized> ProofRunner for &T {
+    fn execute_proof(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        (**self).execute_proof(program, args, timeout_secs, max_output_bytes)
+    }
+}
+
+impl<T: ProofRunner + ?Sized> ProofRunner for Arc<T> {
+    fn execute_proof(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        (**self).execute_proof(program, args, timeout_secs, max_output_bytes)
+    }
 }

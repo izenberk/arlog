@@ -1,0 +1,137 @@
+use crate::core::domain::{Event, GENESIS_HASH, SessionState, validate_branch_name};
+use crate::core::ports::Hasher;
+use crate::error::ArlogError;
+
+pub fn verify_event_chain<H: Hasher>(
+    branch: &str,
+    events: &[Event],
+    hasher: &H,
+) -> Result<u64, ArlogError> {
+    validate_branch_name(branch)?;
+    let Some(first) = events.first() else {
+        return Ok(0);
+    };
+
+    let session_id = first.session.as_str();
+    let mut expected_seq: u64 = 1;
+    let mut expected_prev_hash = GENESIS_HASH;
+
+    for ev in events {
+        verify_single_link(
+            branch,
+            session_id,
+            expected_seq,
+            expected_prev_hash,
+            ev,
+            hasher,
+        )?;
+        expected_prev_hash = ev.hash.as_str();
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| ArlogError::CorruptLedger {
+                branch: branch.to_owned(),
+                seq: Some(ev.seq),
+                reason: "sequence number overflow during chain verification".to_owned(),
+            })?;
+    }
+
+    Ok(events.len() as u64)
+}
+
+pub fn replay_state_until<H: Hasher>(
+    branch: &str,
+    events: &[Event],
+    target_seq: u64,
+    hasher: &H,
+) -> Result<SessionState, ArlogError> {
+    validate_branch_name(branch)?;
+    if target_seq == 0 {
+        return Err(ArlogError::InvalidInput {
+            field: "target_seq",
+            reason: "must be >= 1",
+        });
+    }
+
+    let Some(first) = events.first() else {
+        return Err(ArlogError::EventNotFound {
+            branch: branch.to_owned(),
+            seq: target_seq,
+        });
+    };
+
+    let session_id = first.session.as_str();
+    let mut state = SessionState::new_root(session_id, branch);
+    let mut expected_seq: u64 = 1;
+    let mut expected_prev_hash = GENESIS_HASH;
+
+    for ev in events {
+        verify_single_link(
+            branch,
+            session_id,
+            expected_seq,
+            expected_prev_hash,
+            ev,
+            hasher,
+        )?;
+        state.apply_event(ev);
+        if ev.seq == target_seq {
+            return Ok(state);
+        }
+        expected_prev_hash = ev.hash.as_str();
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| ArlogError::CorruptLedger {
+                branch: branch.to_owned(),
+                seq: Some(ev.seq),
+                reason: "sequence number overflow during replay".to_owned(),
+            })?;
+    }
+
+    Err(ArlogError::EventNotFound {
+        branch: branch.to_owned(),
+        seq: target_seq,
+    })
+}
+
+fn verify_single_link<H: Hasher>(
+    branch: &str,
+    expected_session: &str,
+    expected_seq: u64,
+    expected_prev_hash: &str,
+    ev: &Event,
+    hasher: &H,
+) -> Result<(), ArlogError> {
+    ev.validate_envelope()?;
+    if ev.session != expected_session {
+        return Err(ArlogError::CorruptLedger {
+            branch: branch.to_owned(),
+            seq: Some(ev.seq),
+            reason: "session id mismatch within branch chain".to_owned(),
+        });
+    }
+    if ev.seq != expected_seq {
+        return Err(ArlogError::CorruptLedger {
+            branch: branch.to_owned(),
+            seq: Some(ev.seq),
+            reason: format!("expected seq {expected_seq}, found {}", ev.seq),
+        });
+    }
+    if ev.prev_hash != expected_prev_hash {
+        return Err(ArlogError::HashChainMismatch {
+            branch: branch.to_owned(),
+            seq: ev.seq,
+            expected: expected_prev_hash.to_owned(),
+            found: ev.prev_hash.clone(),
+        });
+    }
+    if ev.hash.is_empty() || !hasher.verify_event_hash(ev)? {
+        let expected = hasher.compute_event_hash(ev)?;
+        return Err(ArlogError::HashChainMismatch {
+            branch: branch.to_owned(),
+            seq: ev.seq,
+            expected,
+            found: ev.hash.clone(),
+        });
+    }
+    Ok(())
+}

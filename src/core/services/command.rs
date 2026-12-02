@@ -1,0 +1,1078 @@
+use zeroize::Zeroizing;
+
+use crate::core::domain::{
+    A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
+    EventDetail, HumanDecisionInput, HumanRequestInput, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
+    MAX_PROOF_OUTPUT_BYTES, ProofStage, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
+    SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name, validate_identifier,
+};
+use crate::core::ports::{
+    Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, ProofRunner, Redactor,
+};
+use crate::error::ArlogError;
+
+use super::replay::replay_state_until;
+use super::{
+    DEFAULT_GOAL_ACTOR, MAX_AUDIT_ACTION_BYTES, MAX_AUDIT_REASON_BYTES,
+    MAX_PROOF_CMD_DISPLAY_BYTES, MAX_RAW_INPUT_BYTES,
+};
+
+const REDACT_MARKER_PREFIX: &str = "[REDACTED:";
+
+pub struct CommandService<S, C, R, H, V> {
+    store: S,
+    clock: C,
+    redactor: R,
+    hasher: H,
+    verifier: V,
+}
+
+impl<S, C, R, H, V> CommandService<S, C, R, H, V>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+{
+    pub fn new(store: S, clock: C, redactor: R, hasher: H, verifier: V) -> Self {
+        Self {
+            store,
+            clock,
+            redactor,
+            hasher,
+            verifier,
+        }
+    }
+
+    fn sign_and_persist<Tx: LedgerWriteTx>(
+        &self,
+        tx: &mut Tx,
+        state: &mut SessionState,
+        actor: &str,
+        detail: EventDetail,
+        action_label: &str,
+    ) -> Result<Event, ArlogError> {
+        let next_seq = state
+            .last_seq
+            .checked_add(1)
+            .ok_or_else(|| ArlogError::CorruptLedger {
+                branch: state.branch.clone(),
+                seq: Some(state.last_seq),
+                reason: "sequence number overflow".to_owned(),
+            })?;
+
+        let mut event = Event {
+            schema_version: SCHEMA_VERSION_V1,
+            id: self.clock.new_ulid(),
+            seq: next_seq,
+            ts: self.clock.utc_rfc3339(),
+            session: tx.session_id().to_owned(),
+            branch: tx.branch().to_owned(),
+            actor: actor.to_owned(),
+            prev_hash: state.last_hash.clone(),
+            hash: String::new(),
+            detail,
+        };
+        event.hash = self.hasher.compute_event_hash(&event)?;
+        event.validate_envelope()?;
+
+        let serialized =
+            serde_json::to_vec(&event).map_err(|source| ArlogError::Serialization {
+                context: "serialize event",
+                source,
+            })?;
+        if serialized.len() > MAX_EVENT_BYTES {
+            let size_bytes = serialized.len();
+            let reason = format!(
+                "serialized event size {size_bytes} bytes exceeds limit of {MAX_EVENT_BYTES} bytes"
+            );
+            return self.record_sae_violation(
+                tx,
+                state,
+                SecurityViolation::PayloadLimitExceeded,
+                action_label,
+                &reason,
+                ArlogError::PayloadLimitExceeded {
+                    size_bytes,
+                    max_bytes: MAX_EVENT_BYTES,
+                },
+            );
+        }
+
+        tx.append_event(&event, &serialized)?;
+        state.apply_event(&event);
+        tx.save_state(state)?;
+        Ok(event)
+    }
+
+    fn record_sae_violation<Tx: LedgerWriteTx, T>(
+        &self,
+        tx: &mut Tx,
+        state: &mut SessionState,
+        violation: SecurityViolation,
+        attempted_action: &str,
+        reason: &str,
+        domain_err: ArlogError,
+    ) -> Result<T, ArlogError> {
+        let decision = state
+            .sae_windows
+            .entry(violation)
+            .or_default()
+            .record_violation(self.clock.unix_secs());
+
+        match decision {
+            SaeDecision::Allow { flushed_suppressed } => {
+                let clean_action = self.redact_and_bound(attempted_action, MAX_AUDIT_ACTION_BYTES);
+                let clean_reason = self.redact_and_bound(reason, MAX_AUDIT_REASON_BYTES);
+                let next_seq =
+                    state
+                        .last_seq
+                        .checked_add(1)
+                        .ok_or_else(|| ArlogError::CorruptLedger {
+                            branch: state.branch.clone(),
+                            seq: Some(state.last_seq),
+                            reason: "sequence number overflow".to_owned(),
+                        })?;
+
+                let mut audit = Event {
+                    schema_version: SCHEMA_VERSION_V1,
+                    id: self.clock.new_ulid(),
+                    seq: next_seq,
+                    ts: self.clock.utc_rfc3339(),
+                    session: tx.session_id().to_owned(),
+                    branch: tx.branch().to_owned(),
+                    actor: VERIFIER_ACTOR.to_owned(),
+                    prev_hash: state.last_hash.clone(),
+                    hash: String::new(),
+                    detail: EventDetail::SecurityAudit {
+                        violation_type: violation,
+                        attempted_action: clean_action,
+                        reason: clean_reason,
+                        suppressed_count: (flushed_suppressed > 0).then_some(flushed_suppressed),
+                    },
+                };
+                audit.hash = self.hasher.compute_event_hash(&audit)?;
+                let serialized =
+                    serde_json::to_vec(&audit).map_err(|source| ArlogError::Serialization {
+                        context: "serialize security audit event",
+                        source,
+                    })?;
+
+                tx.append_event(&audit, &serialized)?;
+                state.apply_event(&audit);
+                tx.save_state(state)?;
+                Err(domain_err)
+            }
+            SaeDecision::Suppress { suppressed_count } => {
+                tx.save_state(state)?;
+                Err(ArlogError::RateLimitExceeded {
+                    violation,
+                    suppressed_count,
+                })
+            }
+        }
+    }
+
+    fn redact_and_bound(&self, raw: &str, max_bytes: usize) -> String {
+        let raw_cap = max_bytes.saturating_mul(2);
+        let bounded_raw = Zeroizing::new(trim_utf8_safe(raw, raw_cap).to_owned());
+        let sanitized = self.redactor.sanitize_text(bounded_raw);
+        trim_utf8_safe(&sanitized, max_bytes).to_owned()
+    }
+
+    fn format_proof_cmd(&self, program: &str, args: &[&str]) -> String {
+        let raw_cap = MAX_PROOF_CMD_DISPLAY_BYTES.saturating_mul(2);
+        let mut raw = Zeroizing::new(String::with_capacity(program.len().min(raw_cap)));
+        push_bounded(&mut raw, program, raw_cap);
+        for arg in args {
+            if raw.len() >= raw_cap {
+                break;
+            }
+            push_bounded(&mut raw, " ", raw_cap);
+            push_bounded(&mut raw, arg, raw_cap);
+        }
+        let sanitized = self.redactor.sanitize_text(raw);
+        trim_utf8_safe(&sanitized, MAX_PROOF_CMD_DISPLAY_BYTES).to_owned()
+    }
+    fn reject_oversized_raw_input<T>(
+        &self,
+        branch: &str,
+        raw_bytes: usize,
+        action_label: &str,
+    ) -> Result<T, ArlogError> {
+        let reason = format!(
+            "raw input size {raw_bytes} bytes exceeds pre-redaction ceiling of {MAX_RAW_INPUT_BYTES} bytes"
+        );
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+            self.record_sae_violation(
+                tx,
+                &mut state,
+                SecurityViolation::PayloadLimitExceeded,
+                action_label,
+                &reason,
+                ArlogError::PayloadLimitExceeded {
+                    size_bytes: raw_bytes,
+                    max_bytes: MAX_EVENT_BYTES,
+                },
+            )
+        })
+    }
+}
+
+impl<S, C, R, H, V> CommandPort for CommandService<S, C, R, H, V>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+{
+    fn init_workspace(&self) -> Result<(), ArlogError> {
+        self.store.init()
+    }
+
+    fn set_goal(&self, branch: &str, goal: Zeroizing<String>) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        if goal.len() > MAX_RAW_INPUT_BYTES {
+            let raw_bytes = goal.len();
+            drop(goal);
+            return self.reject_oversized_raw_input(branch, raw_bytes, "set_goal");
+        }
+        if goal.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "goal",
+                reason: "must not be empty",
+            });
+        }
+        let clean_goal = self.redactor.sanitize_text(goal);
+        if clean_goal.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "goal",
+                reason: "must not be empty",
+            });
+        }
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                DEFAULT_GOAL_ACTOR,
+                EventDetail::Intent { goal: clean_goal },
+                "set_goal",
+            )
+        })
+    }
+
+    fn append_event(
+        &self,
+        branch: &str,
+        actor: &str,
+        _caller_tier: AuthorityTier,
+        payload: EventDetail,
+    ) -> Result<Event, ArlogError> {
+        let mut guard = ZeroizeDetailGuard::new(payload);
+        validate_branch_name(branch)?;
+        validate_identifier("actor", actor)?;
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            if actor == VERIFIER_ACTOR {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "append_event",
+                    "external caller attempted to impersonate arlog-verifier",
+                    ArlogError::VerifierImpersonation {
+                        actor: actor.to_owned(),
+                    },
+                );
+            }
+
+            let detail = guard.as_mut().ok_or(ArlogError::InvalidInput {
+                field: "payload",
+                reason: "missing event payload",
+            })?;
+
+            if matches!(
+                detail,
+                EventDetail::Proof { .. }
+                    | EventDetail::SecurityAudit { .. }
+                    | EventDetail::HumanRequest { .. }
+                    | EventDetail::HumanDecision { .. }
+            ) {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "append_event",
+                    "privileged event variant rejected via generic append_event",
+                    ArlogError::InvalidInput {
+                        field: "payload",
+                        reason: "privileged event variants must use dedicated commands",
+                    },
+                );
+            }
+
+            let raw_bytes = raw_detail_bytes(detail);
+            if raw_bytes > MAX_RAW_INPUT_BYTES {
+                let reason = format!(
+                    "raw input size {raw_bytes} bytes exceeds pre-redaction ceiling of {MAX_RAW_INPUT_BYTES} bytes"
+                );
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::PayloadLimitExceeded,
+                    "append_event",
+                    &reason,
+                    ArlogError::PayloadLimitExceeded {
+                        size_bytes: raw_bytes,
+                        max_bytes: MAX_EVENT_BYTES,
+                    },
+                );
+            }
+
+            validate_appendable_payload(detail)?;
+
+            if let EventDetail::StateUpdate {
+                task,
+                status,
+                evidence,
+                ..
+            } = detail
+            {
+                if matches!(
+                    status,
+                    TaskStatus::Completed | TaskStatus::InProgress | TaskStatus::Pending
+                ) {
+                    ensure_no_blocking_gate(&state, task)?;
+                }
+                if *status == TaskStatus::Completed
+                    && let Some(ev) = evidence
+                {
+                    validate_completion_evidence(tx, &state, task, *ev)?;
+                }
+            }
+
+            self.redactor.sanitize_payload(detail);
+            let sanitized_detail = guard.take().ok_or(ArlogError::InvalidInput {
+                field: "payload",
+                reason: "missing event payload",
+            })?;
+
+            self.sign_and_persist(tx, &mut state, actor, sanitized_detail, "append_event")
+        })
+    }
+
+    fn run_proof(
+        &self,
+        branch: &str,
+        task: &str,
+        program: &str,
+        args: &[&str],
+    ) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("task", task)?;
+
+        // Fast read-only pre-flight check strictly outside write lock.
+        let pre_state = self.store.load_state(branch)?;
+        if pre_state.halted {
+            return Err(ArlogError::BranchHalted {
+                branch: branch.to_owned(),
+                reason: pre_state
+                    .halt_reason
+                    .unwrap_or_else(|| "branch is halted".to_owned()),
+            });
+        }
+
+        // Execute external command strictly outside `.arlog/lock`.
+        let exec_res = self.verifier.execute_proof(
+            program,
+            args,
+            DEFAULT_PROOF_TIMEOUT_SECS,
+            MAX_PROOF_OUTPUT_BYTES,
+        );
+        let cmd_display = self.format_proof_cmd(program, args);
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            match exec_res {
+                Ok(res) if !res.timed_out => {
+                    let stage = if res.exit_code == 0 {
+                        ProofStage::Green
+                    } else {
+                        ProofStage::Red
+                    };
+                    let detail = EventDetail::Proof {
+                        task: task.to_owned(),
+                        cmd: cmd_display.clone(),
+                        exit_code: res.exit_code,
+                        stage,
+                        output_snippet: res.output_snippet,
+                        verified_by_os: true,
+                    };
+                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, detail, "run_proof")
+                }
+                Ok(res) => {
+                    let reason = if res.output_snippet.is_empty() {
+                        format!("proof `{cmd_display}` timed out (exit {})", res.exit_code)
+                    } else {
+                        format!(
+                            "proof `{cmd_display}` timed out (exit {}): {}",
+                            res.exit_code, res.output_snippet
+                        )
+                    };
+                    self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::ProofTimeout,
+                        &cmd_display,
+                        &reason,
+                        ArlogError::ProofTimeout {
+                            cmd: cmd_display.clone(),
+                            timeout_secs: DEFAULT_PROOF_TIMEOUT_SECS,
+                        },
+                    )
+                }
+                Err(ArlogError::AllowlistDenied { cmd }) => self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::AllowlistDenied,
+                    &cmd,
+                    "proof command denied by strict allowlist",
+                    ArlogError::AllowlistDenied { cmd: cmd.clone() },
+                ),
+                Err(ArlogError::ProofExecutionFailed { cmd, reason }) => self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::ProofFailed,
+                    &cmd,
+                    &reason,
+                    ArlogError::ProofExecutionFailed {
+                        cmd: cmd.clone(),
+                        reason: reason.clone(),
+                    },
+                ),
+                Err(other) => Err(other),
+            }
+        })
+    }
+
+    fn request_human(
+        &self,
+        branch: &str,
+        actor: &str,
+        req: HumanRequestInput,
+    ) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("actor", actor)?;
+        validate_identifier("request_id", &req.request_id)?;
+        validate_identifier("task", &req.task)?;
+        if req.options.len() > MAX_HUMAN_OPTIONS {
+            return Err(ArlogError::InvalidInput {
+                field: "options",
+                reason: "exceeds maximum of 16 options",
+            });
+        }
+        if matches!(req.intent, A2HIntent::Authorize | A2HIntent::Escalate) && !req.blocking {
+            return Err(ArlogError::InvalidInput {
+                field: "blocking",
+                reason: "AUTHORIZE and ESCALATE requests must be blocking",
+            });
+        }
+        let raw_bytes = req
+            .options
+            .iter()
+            .fold(req.question.len(), |acc, o| acc.saturating_add(o.len()));
+        if raw_bytes > MAX_RAW_INPUT_BYTES {
+            drop(req);
+            return self.reject_oversized_raw_input(branch, raw_bytes, "request_human");
+        }
+        if req.question.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "question",
+                reason: "must not be empty",
+            });
+        }
+        for opt in &req.options {
+            if opt.trim().is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "options",
+                    reason: "option must not be empty",
+                });
+            }
+        }
+
+        let clean_question = self.redactor.sanitize_text(req.question);
+        let mut clean_options = Vec::with_capacity(req.options.len());
+        for opt in req.options {
+            clean_options.push(self.redactor.sanitize_text(opt));
+        }
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            if actor == VERIFIER_ACTOR {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "request_human",
+                    "external caller attempted to impersonate arlog-verifier",
+                    ArlogError::VerifierImpersonation {
+                        actor: actor.to_owned(),
+                    },
+                );
+            }
+
+            if state.pending_gates.contains_key(&req.request_id) {
+                return Err(ArlogError::InvalidInput {
+                    field: "request_id",
+                    reason: "a pending human gate with this request_id already exists",
+                });
+            }
+
+            let detail = EventDetail::HumanRequest {
+                request_id: req.request_id,
+                task: req.task,
+                intent: req.intent,
+                question: clean_question,
+                options: clean_options,
+                blocking: req.blocking,
+            };
+            self.sign_and_persist(tx, &mut state, actor, detail, "request_human")
+        })
+    }
+
+    fn record_human_decision(
+        &self,
+        branch: &str,
+        actor: &str,
+        dec: HumanDecisionInput,
+    ) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("actor", actor)?;
+        if let Some(req_id) = &dec.request_id {
+            validate_identifier("request_id", req_id)?;
+        }
+        if let Some(task_name) = &dec.task {
+            validate_identifier("task", task_name)?;
+        }
+        let raw_bytes = dec.decision.len().saturating_add(dec.rationale.len());
+        if raw_bytes > MAX_RAW_INPUT_BYTES {
+            drop(dec);
+            return self.reject_oversized_raw_input(branch, raw_bytes, "record_human_decision");
+        }
+        if dec.decision.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "decision",
+                reason: "must not be empty",
+            });
+        }
+        if dec.rationale.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "rationale",
+                reason: "must not be empty",
+            });
+        }
+        if dec.is_proof_waiver && dec.task.is_none() {
+            return Err(ArlogError::InvalidInput {
+                field: "task",
+                reason: "proof waiver must specify a target task",
+            });
+        }
+
+        let clean_decision = self.redactor.sanitize_text(dec.decision);
+        let clean_rationale = self.redactor.sanitize_text(dec.rationale);
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            if actor == VERIFIER_ACTOR {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "record_human_decision",
+                    "external caller attempted to impersonate arlog-verifier",
+                    ArlogError::VerifierImpersonation {
+                        actor: actor.to_owned(),
+                    },
+                );
+            }
+
+            if dec.is_proof_waiver && dec.authority_tier != AuthorityTier::HumanCli {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "record_human_decision:waiver",
+                    "Tier 1 agent attempted to issue a proof waiver",
+                    ArlogError::UnauthorizedAuthority {
+                        required: AuthorityTier::HumanCli,
+                        actual: dec.authority_tier,
+                    },
+                );
+            }
+
+            if let Some(sup_seq) = dec.supersedes_seq {
+                if dec.authority_tier != AuthorityTier::HumanCli {
+                    return self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::HumanDecisionOverrideAttempt,
+                        "record_human_decision:supersede",
+                        "Tier 1 agent attempted to supersede a prior decision",
+                        ArlogError::UnauthorizedAuthority {
+                            required: AuthorityTier::HumanCli,
+                            actual: dec.authority_tier,
+                        },
+                    );
+                }
+                if sup_seq == 0 {
+                    return Err(ArlogError::InvalidInput {
+                        field: "supersedes_seq",
+                        reason: "must be >= 1",
+                    });
+                }
+                let prior =
+                    state
+                        .decisions
+                        .get(&sup_seq)
+                        .ok_or_else(|| ArlogError::EventNotFound {
+                            branch: branch.to_owned(),
+                            seq: sup_seq,
+                        })?;
+                if prior.superseded_by.is_some() {
+                    return Err(ArlogError::InvalidInput {
+                        field: "supersedes_seq",
+                        reason: "target decision has already been superseded",
+                    });
+                }
+            }
+
+            if let Some(req_id) = &dec.request_id {
+                let gate = state
+                    .pending_gates
+                    .get(req_id)
+                    .ok_or(ArlogError::InvalidInput {
+                        field: "request_id",
+                        reason: "no active pending human gate matches request_id",
+                    })?;
+                if gate.blocking && dec.authority_tier != AuthorityTier::HumanCli {
+                    return self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::UnauthorizedHardGate,
+                        &format!("record_human_decision:{req_id}"),
+                        "Tier 1 agent attempted to resolve a blocking hard gate",
+                        ArlogError::UnauthorizedAuthority {
+                            required: AuthorityTier::HumanCli,
+                            actual: dec.authority_tier,
+                        },
+                    );
+                }
+                if let Some(dec_task) = &dec.task
+                    && dec_task != &gate.task
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "task",
+                        reason: "decision task must match target pending gate task",
+                    });
+                }
+            }
+
+            let detail = EventDetail::HumanDecision {
+                request_id: dec.request_id,
+                task: dec.task,
+                decision: clean_decision,
+                rationale: clean_rationale,
+                authority_tier: dec.authority_tier,
+                session_id: tx.session_id().to_owned(),
+                supersedes_seq: dec.supersedes_seq,
+                is_proof_waiver: dec.is_proof_waiver,
+            };
+            self.sign_and_persist(tx, &mut state, actor, detail, "record_human_decision")
+        })
+    }
+
+    fn fork_branch(
+        &self,
+        source_branch: &str,
+        at_seq: u64,
+        new_branch: &str,
+    ) -> Result<BranchMeta, ArlogError> {
+        validate_branch_name(source_branch)?;
+        validate_branch_name(new_branch)?;
+        if source_branch == new_branch {
+            return Err(ArlogError::InvalidInput {
+                field: "new_branch",
+                reason: "new_branch must differ from source_branch",
+            });
+        }
+        if at_seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "at_seq",
+                reason: "must be >= 1",
+            });
+        }
+
+        // O(N) shared-lock pre-replay outside LOCK_EX.
+        let pre_state = self.store.load_state(source_branch)?;
+        if pre_state.halted {
+            return Err(ArlogError::BranchHalted {
+                branch: source_branch.to_owned(),
+                reason: pre_state
+                    .halt_reason
+                    .unwrap_or_else(|| "branch is halted".to_owned()),
+            });
+        }
+        let events = self.store.read_all(source_branch)?;
+        let base_state = replay_state_until(source_branch, &events, at_seq, &self.hasher)?;
+        let anchor_hash = base_state.last_hash.clone();
+
+        // Atomic in-lock anchor verification and fork creation.
+        self.store.with_write_tx(source_branch, |tx| {
+            let source_state = load_unhalted_state(tx)?;
+            if at_seq > source_state.last_seq {
+                return Err(ArlogError::EventNotFound {
+                    branch: source_branch.to_owned(),
+                    seq: at_seq,
+                });
+            }
+            let anchor_ev = tx
+                .read_event(at_seq)?
+                .ok_or_else(|| ArlogError::EventNotFound {
+                    branch: source_branch.to_owned(),
+                    seq: at_seq,
+                })?;
+            if anchor_ev.hash != anchor_hash {
+                return Err(ArlogError::HashChainMismatch {
+                    branch: source_branch.to_owned(),
+                    seq: at_seq,
+                    expected: anchor_hash.clone(),
+                    found: anchor_ev.hash,
+                });
+            }
+
+            let meta = BranchMeta {
+                session_id: tx.session_id().to_owned(),
+                branch: new_branch.to_owned(),
+                parent_branch: Some(source_branch.to_owned()),
+                fork_seq: Some(at_seq),
+                anchor_hash,
+            };
+            let initial_state = SessionState::from_fork(&meta, &base_state)?;
+            tx.create_fork(&meta, &initial_state)?;
+            Ok(meta)
+        })
+    }
+}
+
+fn load_unhalted_state<Tx: LedgerWriteTx>(tx: &mut Tx) -> Result<SessionState, ArlogError> {
+    let state = tx.load_state()?;
+    if state.halted {
+        return Err(ArlogError::BranchHalted {
+            branch: state.branch,
+            reason: state
+                .halt_reason
+                .unwrap_or_else(|| "branch is halted".to_owned()),
+        });
+    }
+    Ok(state)
+}
+
+fn validate_appendable_payload(detail: &EventDetail) -> Result<(), ArlogError> {
+    detail.validate()?;
+    match detail {
+        EventDetail::Intent { goal } if goal.trim().is_empty() => Err(ArlogError::InvalidInput {
+            field: "goal",
+            reason: "must not be empty",
+        }),
+        EventDetail::Rationale { decision, reason } => {
+            if decision.trim().is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "decision",
+                    reason: "must not be empty",
+                });
+            }
+            if reason.trim().is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "reason",
+                    reason: "must not be empty",
+                });
+            }
+            Ok(())
+        }
+        EventDetail::ToolCall { summary, .. } if summary.trim().is_empty() => {
+            Err(ArlogError::InvalidInput {
+                field: "summary",
+                reason: "must not be empty",
+            })
+        }
+        EventDetail::FileDiff { summary, .. } if summary.trim().is_empty() => {
+            Err(ArlogError::InvalidInput {
+                field: "summary",
+                reason: "must not be empty",
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn raw_detail_bytes(detail: &EventDetail) -> usize {
+    match detail {
+        EventDetail::Intent { goal } => goal.len(),
+        EventDetail::Rationale { decision, reason } => decision.len().saturating_add(reason.len()),
+        EventDetail::ToolCall {
+            tool,
+            target,
+            cmd,
+            summary,
+            err,
+            ..
+        } => tool
+            .len()
+            .saturating_add(target.as_ref().map_or(0, String::len))
+            .saturating_add(cmd.as_ref().map_or(0, String::len))
+            .saturating_add(summary.len())
+            .saturating_add(err.as_ref().map_or(0, String::len)),
+        EventDetail::FileDiff { path, summary, .. } => path.len().saturating_add(summary.len()),
+        EventDetail::StateUpdate { task, note, .. } => task
+            .len()
+            .saturating_add(note.as_ref().map_or(0, String::len)),
+        EventDetail::Proof {
+            task,
+            cmd,
+            output_snippet,
+            ..
+        } => task
+            .len()
+            .saturating_add(cmd.len())
+            .saturating_add(output_snippet.len()),
+        EventDetail::HumanRequest {
+            request_id,
+            task,
+            question,
+            options,
+            ..
+        } => options.iter().fold(
+            request_id
+                .len()
+                .saturating_add(task.len())
+                .saturating_add(question.len()),
+            |acc, o| acc.saturating_add(o.len()),
+        ),
+        EventDetail::HumanDecision {
+            request_id,
+            task,
+            decision,
+            rationale,
+            session_id,
+            ..
+        } => request_id
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(task.as_ref().map_or(0, String::len))
+            .saturating_add(decision.len())
+            .saturating_add(rationale.len())
+            .saturating_add(session_id.len()),
+        EventDetail::SecurityAudit {
+            attempted_action,
+            reason,
+            ..
+        } => attempted_action.len().saturating_add(reason.len()),
+    }
+}
+
+fn ensure_no_blocking_gate(state: &SessionState, task: &str) -> Result<(), ArlogError> {
+    if let Some(gate) = state
+        .pending_gates
+        .values()
+        .find(|g| g.blocking && g.task == task)
+    {
+        return Err(ArlogError::TaskBlockedByHumanGate {
+            task: task.to_owned(),
+            request_id: gate.request_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_completion_evidence<Tx: LedgerWriteTx>(
+    tx: &mut Tx,
+    state: &SessionState,
+    task: &str,
+    evidence: CompletionEvidence,
+) -> Result<(), ArlogError> {
+    match evidence {
+        CompletionEvidence::Proof { seq } => {
+            let referenced =
+                tx.read_event(seq)?
+                    .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "referenced proof event not found on branch timeline",
+                    })?;
+            match &referenced.detail {
+                EventDetail::Proof {
+                    task: proof_task,
+                    exit_code,
+                    stage,
+                    verified_by_os,
+                    ..
+                } => {
+                    if !*verified_by_os {
+                        return Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.to_owned(),
+                            reason: "proof event was not verified by OS",
+                        });
+                    }
+                    if *exit_code != 0 || *stage != ProofStage::Green {
+                        return Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.to_owned(),
+                            reason: "proof event must be a passing GREEN proof with exit_code 0",
+                        });
+                    }
+                    if proof_task != task {
+                        return Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.to_owned(),
+                            reason: "proof event task does not match StateUpdate task",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "completion evidence must reference a Proof event",
+                    });
+                }
+            }
+
+            let is_latest = state
+                .tasks
+                .get(task)
+                .and_then(|record| record.latest_proof_seq)
+                == Some(seq);
+            if !is_latest {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "proof is stale or superseded by a newer proof for this task",
+                });
+            }
+            Ok(())
+        }
+        CompletionEvidence::HumanWaiver { decision_seq } => {
+            let recorded = state.decisions.get(&decision_seq).ok_or_else(|| {
+                ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "referenced human waiver decision not found",
+                }
+            })?;
+            if recorded.authority_tier != AuthorityTier::HumanCli || !recorded.is_proof_waiver {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "referenced decision is not a Tier 2 HumanCli proof waiver",
+                });
+            }
+            if recorded.task.as_deref() != Some(task) {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "human waiver task does not match StateUpdate task",
+                });
+            }
+            if recorded.superseded_by.is_some() {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "human waiver decision has been superseded/revoked",
+                });
+            }
+
+            let referenced = tx.read_event(decision_seq)?.ok_or_else(|| {
+                ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "referenced human waiver event not found in ledger",
+                }
+            })?;
+            match &referenced.detail {
+                EventDetail::HumanDecision {
+                    authority_tier: AuthorityTier::HumanCli,
+                    is_proof_waiver: true,
+                    task: Some(dec_task),
+                    ..
+                } if dec_task == task => Ok(()),
+                _ => Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "ledger event does not match a Tier 2 HumanCli proof waiver",
+                }),
+            }
+        }
+    }
+}
+
+struct ZeroizeDetailGuard(Option<EventDetail>);
+
+impl ZeroizeDetailGuard {
+    fn new(detail: EventDetail) -> Self {
+        Self(Some(detail))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut EventDetail> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<EventDetail> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizeDetailGuard {
+    fn drop(&mut self) {
+        if let Some(mut detail) = self.0.take() {
+            detail.zeroize_sensitive();
+        }
+    }
+}
+
+fn push_bounded(out: &mut String, piece: &str, max_bytes: usize) {
+    let rem = max_bytes.saturating_sub(out.len());
+    if rem == 0 {
+        return;
+    }
+    if piece.len() <= rem {
+        out.push_str(piece);
+        return;
+    }
+    let mut cut = rem;
+    while cut > 0 && !piece.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(slice) = piece.get(..cut) {
+        out.push_str(slice);
+    }
+}
+
+fn trim_utf8_safe(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(bracket_pos) = s.get(..cut).and_then(|prefix| prefix.rfind('['))
+        && let Some(from_bracket) = s.get(bracket_pos..)
+        && from_bracket.starts_with(REDACT_MARKER_PREFIX)
+        && let Some(before_cut) = s.get(bracket_pos..cut)
+        && !before_cut.contains(']')
+        && let Some(after_cut) = s.get(cut..)
+        && after_cut.contains(']')
+    {
+        cut = bracket_pos;
+    }
+    s.get(..cut).unwrap_or("")
+}
