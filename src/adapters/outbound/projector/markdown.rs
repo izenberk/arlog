@@ -1,0 +1,472 @@
+use std::fmt::Write as _;
+
+use crate::core::domain::{CompletionEvidence, Event, EventDetail, SessionState};
+
+use super::sanitize::{
+    markdown_fence, markdown_inline_code, sanitize_multiline, sanitize_single_line,
+};
+use super::{
+    MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, a2h_intent_str,
+    authority_tier_str, proof_stage_str, security_violation_str, short_hash, sorted_pending_gates,
+    sorted_tasks, task_status_str, verification_badge,
+};
+
+// Full-fidelity single-line ceiling for Markdown non-snippet fields (upstream max event is 64 KB).
+const MAX_MARKDOWN_FIELD_BYTES: usize = 65_536;
+
+pub(crate) fn render_markdown_session(state: &SessionState, events: &[Event]) -> String {
+    let mut out = String::with_capacity(2048);
+
+    let session = sanitize_single_line(&state.session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
+    let branch = sanitize_single_line(&state.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
+    let last_hash = sanitize_single_line(&state.last_hash, MAX_IDENTIFIER_DISPLAY_BYTES);
+
+    let _ = writeln!(out, "# arlog Session Log");
+    let _ = writeln!(out);
+
+    if state.halted {
+        let reason = state
+            .halt_reason
+            .as_deref()
+            .map(|r| sanitize_single_line(r, MAX_MARKDOWN_FIELD_BYTES))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "branch halted due to integrity violation".to_owned());
+        let _ = writeln!(out, "> **BRANCH HALTED:** {reason}");
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "- **Session:** {}", markdown_inline_code(&session));
+    let _ = writeln!(out, "- **Branch:** {}", markdown_inline_code(&branch));
+    let _ = writeln!(out, "- **Last Seq:** `{}`", state.last_seq);
+    let _ = writeln!(out, "- **Last Hash:** {}", markdown_inline_code(&last_hash));
+
+    if state.parent_branch.is_some() || state.fork_seq.is_some() {
+        let parent = state
+            .parent_branch
+            .as_deref()
+            .map(|p| sanitize_single_line(p, MAX_IDENTIFIER_DISPLAY_BYTES))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "(unknown)".to_owned());
+        let fork_seq = state
+            .fork_seq
+            .map(|s| format!("#{s}"))
+            .unwrap_or_else(|| "(unknown)".to_owned());
+        let anchor = short_hash(&state.anchor_hash);
+        let _ = writeln!(
+            out,
+            "- **Forked From:** {}@{} (anchor: {})",
+            markdown_inline_code(&parent),
+            fork_seq,
+            markdown_inline_code(&anchor)
+        );
+    }
+
+    let goal = state
+        .current_goal
+        .as_deref()
+        .map(|g| sanitize_single_line(g, MAX_MARKDOWN_FIELD_BYTES))
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| "(none)".to_owned());
+    let _ = writeln!(out, "- **Goal:** {goal}");
+
+    // State Summary
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## State Summary");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "### Tasks");
+    let tasks = sorted_tasks(state);
+    if tasks.is_empty() {
+        let _ = writeln!(out, "_None._");
+    } else {
+        for (name, record) in tasks {
+            let safe_name = sanitize_single_line(name, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let status = task_status_str(record.status);
+            let badge = verification_badge(record, state);
+            let _ = write!(
+                out,
+                "- {} `[{}]` `[{}]` (attempts: {}",
+                markdown_inline_code(&safe_name),
+                status,
+                badge.as_str(),
+                record.attempts
+            );
+            if let Some(seq) = record.latest_proof_seq {
+                let stage = record
+                    .latest_proof_stage
+                    .map(proof_stage_str)
+                    .unwrap_or("UNKNOWN");
+                let _ = write!(out, ", latest proof: #{seq} {stage}");
+            }
+            if let Some(ev) = record.completion_evidence {
+                match ev {
+                    CompletionEvidence::Proof { seq } => {
+                        let _ = write!(out, ", evidence: proof #{seq}");
+                    }
+                    CompletionEvidence::HumanWaiver { decision_seq } => {
+                        let _ = write!(out, ", evidence: waiver #{decision_seq}");
+                    }
+                }
+            }
+            let _ = writeln!(out, ")");
+            if let Some(err) = &record.last_error {
+                let safe_err = sanitize_single_line(err, MAX_MARKDOWN_FIELD_BYTES);
+                if !safe_err.is_empty() {
+                    let _ = writeln!(out, "  - Last error: {safe_err}");
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### Pending Human Gates");
+    let gates = sorted_pending_gates(state);
+    if gates.is_empty() {
+        let _ = writeln!(out, "_None._");
+    } else {
+        for gate in gates {
+            let req_id = sanitize_single_line(&gate.request_id, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let task = sanitize_single_line(&gate.task, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let question = sanitize_single_line(&gate.question, MAX_MARKDOWN_FIELD_BYTES);
+            let mode = if gate.blocking {
+                "BLOCKING"
+            } else {
+                "NON_BLOCKING"
+            };
+            let _ = writeln!(
+                out,
+                "- {} on {} (`{}`, `{}`, seq #{}): {}",
+                markdown_inline_code(&req_id),
+                markdown_inline_code(&task),
+                a2h_intent_str(gate.intent),
+                mode,
+                gate.requested_seq,
+                question
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### Decisions");
+    if state.decisions.is_empty() {
+        let _ = writeln!(out, "_None._");
+    } else {
+        let mut active_count = 0usize;
+        let mut superseded_count = 0usize;
+        let mut active_waivers = 0usize;
+        for decision in state.decisions.values() {
+            if decision.superseded_by.is_none() {
+                active_count = active_count.saturating_add(1);
+                if decision.is_proof_waiver {
+                    active_waivers = active_waivers.saturating_add(1);
+                }
+            } else {
+                superseded_count = superseded_count.saturating_add(1);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "- Active: `{active_count}` | Superseded: `{superseded_count}` | Waivers: `{active_waivers}`"
+        );
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### Security Audit Alerts");
+    let mut has_alerts = false;
+    for (violation, window) in &state.sae_windows {
+        if window.count == 0 && window.suppressed_count == 0 {
+            continue;
+        }
+        has_alerts = true;
+        let _ = writeln!(
+            out,
+            "- `{}`: {} recorded ({} suppressed)",
+            security_violation_str(*violation),
+            window.count,
+            window.suppressed_count
+        );
+    }
+    if !has_alerts {
+        let _ = writeln!(out, "_None._");
+    }
+
+    // Event Timeline
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Event Timeline");
+    let _ = writeln!(out);
+
+    if events.is_empty() {
+        let _ = writeln!(out, "_No events recorded._");
+        return out;
+    }
+
+    for event in events {
+        render_event(&mut out, state, event);
+    }
+
+    out
+}
+
+fn render_event(out: &mut String, state: &SessionState, event: &Event) {
+    let ts = sanitize_single_line(&event.ts, MAX_IDENTIFIER_DISPLAY_BYTES);
+    let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+    let id = sanitize_single_line(&event.id, MAX_IDENTIFIER_DISPLAY_BYTES);
+    let hash = short_hash(&event.hash);
+    let prev_hash = short_hash(&event.prev_hash);
+
+    let _ = writeln!(
+        out,
+        "### #{} - {} ({ts})",
+        event.seq,
+        event_type_label(&event.detail)
+    );
+    let _ = writeln!(
+        out,
+        "- **Actor:** {} | **ID:** {} | **Hash:** {} (prev: {})",
+        markdown_inline_code(&actor),
+        markdown_inline_code(&id),
+        markdown_inline_code(&hash),
+        markdown_inline_code(&prev_hash)
+    );
+
+    if event.branch != state.branch {
+        let ev_branch = sanitize_single_line(&event.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let st_branch = sanitize_single_line(&state.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let _ = writeln!(
+            out,
+            "- **Branch Mismatch:** event branch {} differs from state branch {}",
+            markdown_inline_code(&ev_branch),
+            markdown_inline_code(&st_branch)
+        );
+    }
+
+    match &event.detail {
+        EventDetail::Intent { goal } => {
+            let safe_goal = sanitize_single_line(goal, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(out, "- **Goal:** {safe_goal}");
+        }
+        EventDetail::Rationale { decision, reason } => {
+            let safe_dec = sanitize_single_line(decision, MAX_MARKDOWN_FIELD_BYTES);
+            let safe_reason = sanitize_single_line(reason, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(out, "- **Decision:** {safe_dec}");
+            let _ = writeln!(out, "- **Reason:** {safe_reason}");
+        }
+        EventDetail::ToolCall {
+            tool,
+            target,
+            cmd,
+            exit_code,
+            summary,
+            err,
+        } => {
+            let safe_tool = sanitize_single_line(tool, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let _ = writeln!(out, "- **Tool:** {}", markdown_inline_code(&safe_tool));
+            if let Some(target) = target {
+                let safe_target = sanitize_single_line(target, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Target:** {}", markdown_inline_code(&safe_target));
+            }
+            if let Some(cmd) = cmd {
+                let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Command:** {}", markdown_inline_code(&safe_cmd));
+            }
+            if let Some(code) = exit_code {
+                let _ = writeln!(out, "- **Exit Code:** `{code}`");
+            }
+            let safe_summary = sanitize_single_line(summary, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(out, "- **Summary:** {safe_summary}");
+            if let Some(err) = err {
+                let safe_err = sanitize_single_line(err, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Error:** {safe_err}");
+            }
+        }
+        EventDetail::FileDiff {
+            path,
+            added,
+            removed,
+            summary,
+        } => {
+            let safe_path = sanitize_single_line(path, MAX_MARKDOWN_FIELD_BYTES);
+            let safe_summary = sanitize_single_line(summary, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(
+                out,
+                "- **Path:** {} (`+{added}` / `-{removed}`)",
+                markdown_inline_code(&safe_path)
+            );
+            let _ = writeln!(out, "- **Summary:** {safe_summary}");
+        }
+        EventDetail::Proof {
+            task,
+            cmd,
+            exit_code,
+            stage,
+            output_snippet,
+            verified_by_os,
+        } => {
+            let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);
+            let trust_badge = if *verified_by_os {
+                "OS-VERIFIED"
+            } else {
+                "UNVERIFIED"
+            };
+            let _ = writeln!(
+                out,
+                "- **Task:** {} | **Stage:** `{}` | **Verification:** `[{}]` | **Exit Code:** `{exit_code}`",
+                markdown_inline_code(&safe_task),
+                proof_stage_str(*stage),
+                trust_badge
+            );
+            let _ = writeln!(out, "- **Command:** {}", markdown_inline_code(&safe_cmd));
+            if !output_snippet.is_empty() {
+                let safe_snippet =
+                    sanitize_multiline(output_snippet, MAX_MARKDOWN_PROOF_SNIPPET_BYTES);
+                if !safe_snippet.is_empty() {
+                    let fence = markdown_fence(&safe_snippet);
+                    let body = safe_snippet.strip_suffix('\n').unwrap_or(&safe_snippet);
+                    let _ = writeln!(out);
+                    let _ = writeln!(out, "{fence}text");
+                    let _ = writeln!(out, "{body}");
+                    let _ = writeln!(out, "{fence}");
+                }
+            }
+        }
+        EventDetail::StateUpdate {
+            task,
+            status,
+            evidence,
+            note,
+        } => {
+            let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let _ = writeln!(
+                out,
+                "- **Task:** {} | **Status:** `{}`",
+                markdown_inline_code(&safe_task),
+                task_status_str(*status)
+            );
+            if let Some(ev) = evidence {
+                match ev {
+                    CompletionEvidence::Proof { seq } => {
+                        let _ = writeln!(out, "- **Evidence:** OS-verified proof `#{seq}`");
+                    }
+                    CompletionEvidence::HumanWaiver { decision_seq } => {
+                        let _ = writeln!(out, "- **Evidence:** Human waiver `#{decision_seq}`");
+                    }
+                }
+            }
+            if let Some(note) = note {
+                let safe_note = sanitize_single_line(note, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Note:** {safe_note}");
+            }
+        }
+        EventDetail::HumanRequest {
+            request_id,
+            task,
+            intent,
+            question,
+            options,
+            blocking,
+        } => {
+            let safe_req = sanitize_single_line(request_id, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let safe_q = sanitize_single_line(question, MAX_MARKDOWN_FIELD_BYTES);
+            let mode = if *blocking {
+                "BLOCKING"
+            } else {
+                "NON_BLOCKING"
+            };
+            let _ = writeln!(
+                out,
+                "- **Request:** {} | **Task:** {} | **Intent:** `{}` (`{mode}`)",
+                markdown_inline_code(&safe_req),
+                markdown_inline_code(&safe_task),
+                a2h_intent_str(*intent)
+            );
+            let _ = writeln!(out, "- **Question:** {safe_q}");
+            if !options.is_empty() {
+                let safe_opts: Vec<String> = options
+                    .iter()
+                    .map(|o| {
+                        markdown_inline_code(&sanitize_single_line(o, MAX_MARKDOWN_FIELD_BYTES))
+                    })
+                    .collect();
+                let _ = writeln!(out, "- **Options:** {}", safe_opts.join(", "));
+            }
+        }
+        EventDetail::HumanDecision {
+            request_id,
+            task,
+            decision,
+            rationale,
+            authority_tier,
+            session_id,
+            supersedes_seq,
+            is_proof_waiver,
+        } => {
+            let safe_session = sanitize_single_line(session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
+            let _ = write!(
+                out,
+                "- **Authority:** `{}` | **Session:** {}",
+                authority_tier_str(*authority_tier),
+                markdown_inline_code(&safe_session)
+            );
+            if *is_proof_waiver {
+                let _ = write!(out, " | **Proof Waiver:** `true`");
+            }
+            if let Some(sup) = supersedes_seq {
+                let _ = write!(out, " | **Supersedes:** `#{sup}`");
+            }
+            let _ = writeln!(out);
+            if let Some(req_id) = request_id {
+                let safe_req = sanitize_single_line(req_id, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let _ = writeln!(out, "- **Request:** {}", markdown_inline_code(&safe_req));
+            }
+            if let Some(task) = task {
+                let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let _ = writeln!(out, "- **Task:** {}", markdown_inline_code(&safe_task));
+            }
+            let safe_dec = sanitize_single_line(decision, MAX_MARKDOWN_FIELD_BYTES);
+            let safe_rat = sanitize_single_line(rationale, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(out, "- **Decision:** {safe_dec}");
+            let _ = writeln!(out, "- **Rationale:** {safe_rat}");
+        }
+        EventDetail::SecurityAudit {
+            violation_type,
+            attempted_action,
+            reason,
+            suppressed_count,
+        } => {
+            let safe_action = sanitize_single_line(attempted_action, MAX_MARKDOWN_FIELD_BYTES);
+            let safe_reason = sanitize_single_line(reason, MAX_MARKDOWN_FIELD_BYTES);
+            let _ = writeln!(
+                out,
+                "- **Violation:** `{}`",
+                security_violation_str(*violation_type)
+            );
+            let _ = writeln!(
+                out,
+                "- **Attempted Action:** {}",
+                markdown_inline_code(&safe_action)
+            );
+            let _ = writeln!(out, "- **Reason:** {safe_reason}");
+            if let Some(sup) = suppressed_count {
+                let _ = writeln!(out, "- **Suppressed Count:** `{sup}`");
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+}
+
+fn event_type_label(detail: &EventDetail) -> &'static str {
+    match detail {
+        EventDetail::Intent { .. } => "INTENT",
+        EventDetail::Rationale { .. } => "RATIONALE",
+        EventDetail::ToolCall { .. } => "TOOL_CALL",
+        EventDetail::FileDiff { .. } => "FILE_DIFF",
+        EventDetail::Proof { .. } => "PROOF",
+        EventDetail::StateUpdate { .. } => "STATE_UPDATE",
+        EventDetail::HumanRequest { .. } => "HUMAN_REQUEST",
+        EventDetail::HumanDecision { .. } => "HUMAN_DECISION",
+        EventDetail::SecurityAudit { .. } => "SECURITY_AUDIT",
+    }
+}
