@@ -29,33 +29,41 @@ const RESERVED_DEVICE_NAMES: &[&str] = &[
 ];
 
 pub fn validate_branch_name(name: &str) -> Result<(), ArlogError> {
+    validate_path_segment("branch", name)
+}
+
+pub fn validate_session_id(session_id: &str) -> Result<(), ArlogError> {
+    validate_path_segment("session_id", session_id)
+}
+
+fn validate_path_segment(field: &'static str, name: &str) -> Result<(), ArlogError> {
     if name.is_empty() {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "must not be empty",
         });
     }
     if name.len() > MAX_BRANCH_NAME_BYTES {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "exceeds maximum length of 64 bytes",
         });
     }
     if name.starts_with('.') || name.starts_with('-') {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "must not start with '.' or '-'",
         });
     }
     if name.ends_with('.') {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "must not end with '.'",
         });
     }
     if name.contains("..") {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "must not contain '..'",
         });
     }
@@ -64,14 +72,14 @@ pub fn validate_branch_name(name: &str) -> Result<(), ArlogError> {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "contains disallowed characters",
         });
     }
     let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
     if RESERVED_DEVICE_NAMES.contains(&stem.as_str()) {
         return Err(ArlogError::InvalidInput {
-            field: "branch",
+            field,
             reason: "uses a reserved filesystem device name",
         });
     }

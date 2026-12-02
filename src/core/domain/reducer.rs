@@ -1,0 +1,147 @@
+use crate::core::domain::event::{AuthorityTier, Event, EventDetail, TaskStatus};
+use crate::core::domain::state::{PendingHumanGate, RecordedDecision, SessionState, TaskRecord};
+
+fn default_task_record() -> TaskRecord {
+    TaskRecord {
+        status: TaskStatus::InProgress,
+        latest_proof_seq: None,
+        latest_proof_stage: None,
+        latest_proof_verified: false,
+        latest_rationale_seq: None,
+        modified_files: Vec::new(),
+        attempts: 0,
+        last_error: None,
+        completion_evidence: None,
+    }
+}
+
+impl SessionState {
+    pub fn apply_event(&mut self, event: &Event) {
+        self.last_seq = event.seq;
+        self.last_hash = event.hash.clone();
+
+        match &event.detail {
+            EventDetail::Intent { goal } => {
+                self.current_goal = Some(goal.clone());
+            }
+            EventDetail::Proof {
+                task,
+                cmd,
+                exit_code,
+                stage,
+                verified_by_os,
+                ..
+            } => {
+                let record = self
+                    .tasks
+                    .entry(task.clone())
+                    .or_insert_with(default_task_record);
+                record.latest_proof_seq = Some(event.seq);
+                record.latest_proof_stage = Some(*stage);
+                record.latest_proof_verified = *verified_by_os && *exit_code == 0;
+                record.attempts = record.attempts.saturating_add(1);
+                if *exit_code != 0 {
+                    record.last_error = Some(format!("proof `{cmd}` failed (exit {exit_code})"));
+                } else {
+                    record.last_error = None;
+                }
+            }
+            EventDetail::StateUpdate {
+                task,
+                status,
+                evidence,
+                note,
+            } => {
+                let record = self
+                    .tasks
+                    .entry(task.clone())
+                    .or_insert_with(default_task_record);
+                record.status = *status;
+                if *status == TaskStatus::Completed {
+                    record.completion_evidence = *evidence;
+                }
+                if *status == TaskStatus::Failed {
+                    record.last_error = note.clone();
+                }
+            }
+            EventDetail::HumanRequest {
+                request_id,
+                task,
+                intent,
+                question,
+                options,
+                blocking,
+            } => {
+                self.pending_gates.insert(
+                    request_id.clone(),
+                    PendingHumanGate {
+                        request_id: request_id.clone(),
+                        task: task.clone(),
+                        intent: *intent,
+                        question: question.clone(),
+                        options: options.clone(),
+                        blocking: *blocking,
+                        requested_seq: event.seq,
+                    },
+                );
+                if *blocking {
+                    let record = self
+                        .tasks
+                        .entry(task.clone())
+                        .or_insert_with(default_task_record);
+                    if record.status != TaskStatus::Completed {
+                        record.status = TaskStatus::Blocked;
+                    }
+                }
+            }
+            EventDetail::HumanDecision {
+                request_id,
+                task,
+                authority_tier,
+                session_id,
+                supersedes_seq,
+                is_proof_waiver,
+                ..
+            } => {
+                self.decisions.insert(
+                    event.seq,
+                    RecordedDecision {
+                        seq: event.seq,
+                        request_id: request_id.clone(),
+                        task: task.clone(),
+                        authority_tier: *authority_tier,
+                        session_id: session_id.clone(),
+                        is_proof_waiver: *is_proof_waiver,
+                        superseded_by: None,
+                    },
+                );
+                if let Some(sup_seq) = supersedes_seq
+                    && let Some(prior) = self.decisions.get_mut(sup_seq)
+                {
+                    prior.superseded_by = Some(event.seq);
+                }
+                if let Some(req_id) = request_id {
+                    let can_clear = self.pending_gates.get(req_id).is_some_and(|gate| {
+                        !gate.blocking || *authority_tier == AuthorityTier::HumanCli
+                    });
+                    if can_clear && let Some(cleared) = self.pending_gates.remove(req_id) {
+                        let still_blocked = self
+                            .pending_gates
+                            .values()
+                            .any(|g| g.blocking && g.task == cleared.task);
+                        if !still_blocked
+                            && let Some(record) = self.tasks.get_mut(&cleared.task)
+                            && record.status == TaskStatus::Blocked
+                        {
+                            record.status = TaskStatus::InProgress;
+                        }
+                    }
+                }
+            }
+            EventDetail::Rationale { .. }
+            | EventDetail::ToolCall { .. }
+            | EventDetail::FileDiff { .. }
+            | EventDetail::SecurityAudit { .. } => {}
+        }
+    }
+}

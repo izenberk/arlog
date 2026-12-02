@@ -1,0 +1,535 @@
+pub mod io;
+pub mod lock;
+pub mod recovery;
+pub mod segments;
+
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::adapters::outbound::filestore::io::{
+    MAX_METADATA_JSON_BYTES, MAX_STATE_JSON_BYTES, atomic_write_json, read_json_file_bounded,
+    sync_dir,
+};
+use crate::adapters::outbound::filestore::lock::FileLockGuard;
+use crate::adapters::outbound::filestore::recovery::{
+    META_FILE_NAME, STATE_FILE_NAME, read_branch_overlay, read_full_chain,
+    recover_and_reconcile_write,
+};
+use crate::adapters::outbound::filestore::segments::{
+    append_line_with_rotation, segment_path_for_index,
+};
+use crate::core::domain::{
+    BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS, SCHEMA_VERSION_V1,
+    SessionState, validate_branch_name, validate_identifier, validate_serialized_event_size,
+    validate_session_id,
+};
+use crate::core::ports::{Clock, Hasher, LedgerStore, LedgerWriteTx};
+use crate::error::ArlogError;
+
+pub const ARLOG_DIR_NAME: &str = ".arlog";
+pub use io::{
+    MAX_METADATA_JSON_BYTES as MAX_CONFIG_JSON_BYTES, MAX_STATE_JSON_BYTES as MAX_STATE_BYTES,
+};
+pub use segments::{MAX_FORK_DEPTH, MAX_LINE_READ_BYTES, MAX_QUARANTINE_BYTES};
+
+const LOCK_FILE_NAME: &str = "lock";
+const HEAD_FILE_NAME: &str = "HEAD";
+const CONFIG_FILE_NAME: &str = "config.json";
+const QUARANTINE_DIR_NAME: &str = "quarantine";
+const SESSIONS_DIR_NAME: &str = "sessions";
+const BRANCHES_DIR_NAME: &str = "branches";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadPointer {
+    pub schema_version: u16,
+    pub session_id: String,
+    pub default_branch: String,
+}
+
+pub struct FileStore<H, C> {
+    arlog_dir: PathBuf,
+    hasher: H,
+    clock: C,
+}
+
+impl<H: Hasher, C: Clock> FileStore<H, C> {
+    pub fn new(workspace_root: impl AsRef<Path>, hasher: H, clock: C) -> Self {
+        Self {
+            arlog_dir: workspace_root.as_ref().join(ARLOG_DIR_NAME),
+            hasher,
+            clock,
+        }
+    }
+
+    pub fn arlog_dir(&self) -> &Path {
+        &self.arlog_dir
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.arlog_dir.join(LOCK_FILE_NAME)
+    }
+
+    fn head_path(&self) -> PathBuf {
+        self.arlog_dir.join(HEAD_FILE_NAME)
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.arlog_dir.join(CONFIG_FILE_NAME)
+    }
+
+    fn quarantine_dir(&self) -> PathBuf {
+        self.arlog_dir.join(QUARANTINE_DIR_NAME)
+    }
+
+    fn branches_root(&self, session_id: &str) -> PathBuf {
+        self.arlog_dir
+            .join(SESSIONS_DIR_NAME)
+            .join(session_id)
+            .join(BRANCHES_DIR_NAME)
+    }
+
+    fn branch_dir(&self, session_id: &str, branch: &str) -> PathBuf {
+        self.branches_root(session_id).join(branch)
+    }
+
+    fn lock_timeout_hint(&self) -> u64 {
+        read_json_file_bounded::<Config>(
+            &self.config_path(),
+            MAX_METADATA_JSON_BYTES,
+            "read workspace config hint",
+        )
+        .ok()
+        .filter(|cfg| cfg.validate().is_ok())
+        .map(|cfg| cfg.lock_timeout_secs)
+        .unwrap_or(LOCK_TIMEOUT_SECS)
+    }
+
+    fn lock_and_load_workspace(
+        &self,
+        exclusive: bool,
+    ) -> Result<(FileLockGuard, HeadPointer, Config), ArlogError> {
+        if !self.head_path().is_file() {
+            return Err(ArlogError::NotInitialized);
+        }
+        let timeout_secs = self.lock_timeout_hint();
+        let guard = if exclusive {
+            FileLockGuard::acquire_exclusive(&self.lock_path(), timeout_secs)?
+        } else {
+            FileLockGuard::acquire_shared(&self.lock_path(), timeout_secs)?
+        };
+        if !self.head_path().is_file() {
+            return Err(ArlogError::NotInitialized);
+        }
+
+        let head: HeadPointer = read_json_file_bounded(
+            &self.head_path(),
+            MAX_METADATA_JSON_BYTES,
+            "read HEAD pointer",
+        )?;
+        if head.schema_version != SCHEMA_VERSION_V1 {
+            return Err(ArlogError::UnsupportedSchemaVersion {
+                found: head.schema_version,
+                expected: SCHEMA_VERSION_V1,
+            });
+        }
+        validate_session_id(&head.session_id)?;
+        validate_branch_name(&head.default_branch)?;
+
+        let config: Config = read_json_file_bounded(
+            &self.config_path(),
+            MAX_METADATA_JSON_BYTES,
+            "read workspace config",
+        )?;
+        config.validate()?;
+        Ok((guard, head, config))
+    }
+
+    pub fn load_config(&self) -> Result<Config, ArlogError> {
+        let (_guard, _, config) = self.lock_and_load_workspace(false)?;
+        Ok(config)
+    }
+
+    pub fn save_config(&self, config: &Config) -> Result<(), ArlogError> {
+        config.validate()?;
+        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        atomic_write_json(&self.config_path(), config, "save workspace config")
+    }
+
+    fn derive_initial_session_id(&self) -> String {
+        let ts = self.clock.utc_rfc3339();
+        let date_prefix = ts.get(..10).unwrap_or("session");
+        format!("{date_prefix}-001")
+    }
+}
+
+pub struct FileWriteTx<'a, H, C> {
+    store: &'a FileStore<H, C>,
+    session_id: String,
+    branch: String,
+    branch_dir: PathBuf,
+    config: Config,
+    tip_seq: u64,
+    tip_hash: String,
+}
+
+impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    fn load_state(&mut self) -> Result<SessionState, ArlogError> {
+        read_json_file_bounded(
+            &self.branch_dir.join(STATE_FILE_NAME),
+            MAX_STATE_JSON_BYTES,
+            "read branch state",
+        )
+    }
+
+    fn read_event(&mut self, seq: u64) -> Result<Option<Event>, ArlogError> {
+        let events = read_full_chain(
+            &self.store.branches_root(&self.session_id),
+            &self.branch,
+            &self.store.hasher,
+        )?;
+        Ok(events.into_iter().find(|ev| ev.seq == seq))
+    }
+
+    fn append_event(&mut self, event: &Event, serialized_line: &[u8]) -> Result<(), ArlogError> {
+        event.validate_envelope()?;
+        if event.branch != self.branch || event.session != self.session_id {
+            return Err(ArlogError::InvalidInput {
+                field: "event",
+                reason: "event session or branch does not match active write transaction",
+            });
+        }
+        let expected_seq = self.tip_seq.saturating_add(1);
+        if event.seq != expected_seq {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "event seq must equal branch tip seq + 1",
+            });
+        }
+        if event.prev_hash != self.tip_hash {
+            return Err(ArlogError::HashChainMismatch {
+                branch: self.branch.clone(),
+                seq: event.seq,
+                expected: self.tip_hash.clone(),
+                found: event.prev_hash.clone(),
+            });
+        }
+        if !self.store.hasher.verify_event_hash(event)? {
+            let expected = self.store.hasher.compute_event_hash(event)?;
+            return Err(ArlogError::HashChainMismatch {
+                branch: self.branch.clone(),
+                seq: event.seq,
+                expected,
+                found: event.hash.clone(),
+            });
+        }
+
+        validate_serialized_event_size(serialized_line)?;
+        let decoded: Event = serde_json::from_slice(serialized_line).map_err(|source| {
+            ArlogError::Serialization {
+                context: "verify serialized event line",
+                source,
+            }
+        })?;
+        if decoded != *event {
+            return Err(ArlogError::InvalidInput {
+                field: "serialized_line",
+                reason: "serialized bytes do not match event struct",
+            });
+        }
+
+        append_line_with_rotation(
+            &self.branch_dir,
+            serialized_line,
+            self.config.log_rotation_bytes,
+        )?;
+        self.tip_seq = event.seq;
+        self.tip_hash = event.hash.clone();
+        Ok(())
+    }
+
+    fn save_state(&mut self, state: &SessionState) -> Result<(), ArlogError> {
+        atomic_write_json(
+            &self.branch_dir.join(STATE_FILE_NAME),
+            state,
+            "save branch state",
+        )
+    }
+
+    fn create_fork(
+        &mut self,
+        meta: &BranchMeta,
+        initial_state: &SessionState,
+    ) -> Result<(), ArlogError> {
+        validate_branch_name(&meta.branch)?;
+        validate_session_id(&meta.session_id)?;
+        validate_identifier("anchor_hash", &meta.anchor_hash)?;
+        if meta.session_id != self.session_id {
+            return Err(ArlogError::InvalidInput {
+                field: "session_id",
+                reason: "fork must belong to the active session",
+            });
+        }
+        let (parent_branch, fork_seq) = match (&meta.parent_branch, meta.fork_seq) {
+            (Some(parent), Some(seq)) if seq >= 1 => (parent.as_str(), seq),
+            _ => {
+                return Err(ArlogError::InvalidInput {
+                    field: "fork_seq",
+                    reason: "fork metadata must specify parent_branch and fork_seq >= 1",
+                });
+            }
+        };
+        validate_branch_name(parent_branch)?;
+
+        if initial_state.branch != meta.branch
+            || initial_state.session_id != meta.session_id
+            || initial_state.last_seq != fork_seq
+            || initial_state.last_hash != meta.anchor_hash
+            || initial_state.anchor_hash != meta.anchor_hash
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "initial_state",
+                reason: "fork initial_state does not match fork metadata",
+            });
+        }
+
+        let branches_root = self.store.branches_root(&self.session_id);
+        let parent_events = read_full_chain(&branches_root, parent_branch, &self.store.hasher)?;
+        let anchor_ev = parent_events
+            .iter()
+            .find(|ev| ev.seq == fork_seq)
+            .ok_or_else(|| ArlogError::EventNotFound {
+                branch: parent_branch.to_owned(),
+                seq: fork_seq,
+            })?;
+        if anchor_ev.hash != meta.anchor_hash {
+            return Err(ArlogError::HashChainMismatch {
+                branch: meta.branch.clone(),
+                seq: fork_seq,
+                expected: anchor_ev.hash.clone(),
+                found: meta.anchor_hash.clone(),
+            });
+        }
+
+        let new_dir = branches_root.join(&meta.branch);
+        if new_dir.exists() {
+            return Err(ArlogError::BranchAlreadyExists {
+                branch: meta.branch.clone(),
+            });
+        }
+
+        fs::create_dir(&new_dir).map_err(|source| ArlogError::Io {
+            context: "create forked branch directory",
+            source,
+        })?;
+
+        let write_result = (|| {
+            atomic_write_json(&new_dir.join(META_FILE_NAME), meta, "write fork meta")?;
+            atomic_write_json(
+                &new_dir.join(STATE_FILE_NAME),
+                initial_state,
+                "write fork state",
+            )?;
+            let seg = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(segment_path_for_index(&new_dir, 1))
+                .map_err(|source| ArlogError::Io {
+                    context: "create initial fork segment",
+                    source,
+                })?;
+            seg.sync_all().map_err(|source| ArlogError::Io {
+                context: "sync initial fork segment",
+                source,
+            })?;
+            sync_dir(&new_dir)?;
+            sync_dir(&branches_root)
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_dir_all(&new_dir);
+        }
+        write_result
+    }
+}
+
+impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
+    type WriteTx<'a>
+        = FileWriteTx<'a, H, C>
+    where
+        Self: 'a;
+
+    fn init(&self) -> Result<(), ArlogError> {
+        if self.head_path().is_file() {
+            return Err(ArlogError::AlreadyInitialized);
+        }
+
+        fs::create_dir_all(&self.arlog_dir).map_err(|source| ArlogError::Io {
+            context: "create .arlog directory",
+            source,
+        })?;
+
+        let config = Config::default();
+        let _guard = FileLockGuard::acquire_exclusive(&self.lock_path(), config.lock_timeout_secs)?;
+
+        if self.head_path().is_file() {
+            return Err(ArlogError::AlreadyInitialized);
+        }
+
+        let session_id = self.derive_initial_session_id();
+        validate_session_id(&session_id)?;
+        let main_dir = self.branch_dir(&session_id, DEFAULT_BRANCH);
+        fs::create_dir_all(self.quarantine_dir()).map_err(|source| ArlogError::Io {
+            context: "create quarantine directory",
+            source,
+        })?;
+        fs::create_dir_all(&main_dir).map_err(|source| ArlogError::Io {
+            context: "create main branch directory",
+            source,
+        })?;
+
+        let meta = BranchMeta {
+            session_id: session_id.clone(),
+            branch: DEFAULT_BRANCH.to_owned(),
+            parent_branch: None,
+            fork_seq: None,
+            anchor_hash: GENESIS_HASH.to_owned(),
+        };
+        let state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
+
+        atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write main meta")?;
+        atomic_write_json(&main_dir.join(STATE_FILE_NAME), &state, "write main state")?;
+        let seg = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(segment_path_for_index(&main_dir, 1))
+            .map_err(|source| ArlogError::Io {
+                context: "create main events.jsonl",
+                source,
+            })?;
+        seg.sync_all().map_err(|source| ArlogError::Io {
+            context: "sync main events.jsonl",
+            source,
+        })?;
+        sync_dir(&main_dir)?;
+
+        atomic_write_json(&self.config_path(), &config, "write default config")?;
+        let head = HeadPointer {
+            schema_version: SCHEMA_VERSION_V1,
+            session_id,
+            default_branch: DEFAULT_BRANCH.to_owned(),
+        };
+        atomic_write_json(&self.head_path(), &head, "write HEAD pointer")
+    }
+
+    fn with_write_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
+    {
+        validate_branch_name(branch)?;
+        let (_guard, head, config) = self.lock_and_load_workspace(true)?;
+
+        let branch_dir = self.branch_dir(&head.session_id, branch);
+        if !branch_dir.is_dir() {
+            return Err(ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            });
+        }
+
+        let reconciled = recover_and_reconcile_write(
+            &branch_dir,
+            &self.quarantine_dir(),
+            &config,
+            &self.hasher,
+            &self.clock,
+        )?;
+
+        let mut tx = FileWriteTx {
+            store: self,
+            session_id: head.session_id,
+            branch: branch.to_owned(),
+            branch_dir,
+            config,
+            tip_seq: reconciled.last_seq,
+            tip_hash: reconciled.last_hash,
+        };
+        f(&mut tx)
+    }
+
+    fn read_recent(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+
+        let events = read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)?;
+        let filtered: Vec<Event> = events
+            .into_iter()
+            .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
+            .collect();
+        let skip = filtered.len().saturating_sub(limit);
+        Ok(filtered.into_iter().skip(skip).collect())
+    }
+
+    fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)
+    }
+
+    fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+
+        let branch_dir = self.branch_dir(&head.session_id, branch);
+        if !branch_dir.is_dir() {
+            return Err(ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            });
+        }
+        let (state, _) = read_branch_overlay(&branch_dir, &self.hasher)?;
+        Ok(state)
+    }
+
+    fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+
+        let branches_root = self.branches_root(&head.session_id);
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&branches_root).map_err(|source| ArlogError::Io {
+            context: "list branches directory",
+            source,
+        })? {
+            let entry = entry.map_err(|source| ArlogError::Io {
+                context: "read branch entry",
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_dir()
+                && path.join(META_FILE_NAME).is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        Ok((head.session_id, head.default_branch))
+    }
+}
