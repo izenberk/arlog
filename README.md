@@ -15,13 +15,22 @@
 
 ## Installation
 
-Requires Rust 1.85+ (Edition 2024).
+### Pre-Built Binary (Linux & macOS, no Rust required)
 
 ```bash
-# Install onto PATH from a local clone
-cargo install --path .
+curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
+```
 
-# Or build the stripped release binary directly
+- Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
+- Optional overrides: `ARLOG_VERSION=v1.0.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+
+### Via Cargo (Rust 1.85+, Edition 2024)
+
+```bash
+# Install directly from GitHub
+cargo install --git https://github.com/izenberk/arlog --tag v1.0.0
+
+# Or build from a local clone
 cargo build --release
 ./target/release/arlog --version
 ```
