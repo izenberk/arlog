@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -481,13 +481,23 @@ pub(crate) fn handle_unhalt<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-pub(crate) fn handle_mcp_placeholder<WErr: Write>(stderr: &mut WErr) -> u8 {
-    // MCP stdout purity: NEVER write anything to stdout in `arlog mcp`.
-    let _ = writeln!(
-        stderr,
-        "error: `arlog mcp` stdio JSON-RPC 2.0 server is scheduled for Slice 08"
-    );
-    EXIT_ERROR
+pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
+    cwd: &Path,
+    workspace_override: Option<&Path>,
+    branch_override: Option<&str>,
+    stdin: RIn,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    // MCP stdout purity: NEVER write diagnostics to stdout in `arlog mcp`.
+    let root = match discover_workspace_root(cwd, workspace_override) {
+        Ok(root) => root,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+    crate::adapters::inbound::mcp::serve_mcp(root, branch_override, stdin, stdout, stderr)
 }
 
 pub(crate) fn open_runtime(

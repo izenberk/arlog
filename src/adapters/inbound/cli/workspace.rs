@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use crate::adapters::outbound::filestore::ARLOG_DIR_NAME;
 use crate::adapters::outbound::filestore::io::atomic_write_json;
+use crate::adapters::outbound::filestore::{ARLOG_DIR_NAME, MAX_CONFIG_JSON_BYTES};
 use crate::adapters::outbound::{
     Blake3Hasher, FileStore, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
 };
+use crate::core::domain::Config;
 use crate::core::ports::LedgerStore;
 use crate::core::services::{CommandService, QueryService};
 use crate::error::ArlogError;
@@ -17,6 +18,7 @@ use crate::error::ArlogError;
 use super::{MAX_MCP_JSON_BYTES, MAX_WORKSPACE_WALK_DEPTH};
 
 pub const MCP_JSON_FILE_NAME: &str = ".mcp.json";
+const CONFIG_FILE_NAME: &str = "config.json";
 const MAX_MCP_BIN_BYTES: usize = 1_024;
 
 pub type ConcreteStore = FileStore<Arc<Blake3Hasher>, Arc<SystemClock>>;
@@ -36,10 +38,17 @@ pub struct WorkspaceRuntime {
     pub command: ConcreteCommandService,
     pub query: ConcreteQueryService,
     pub projector: TextProjector,
+    clock: Arc<SystemClock>,
+    hasher: Arc<Blake3Hasher>,
+    config_digest: [u8; 32],
 }
 
 impl WorkspaceRuntime {
     pub fn open(root: PathBuf) -> Result<Self, ArlogError> {
+        if !root.join(ARLOG_DIR_NAME).join("HEAD").is_file() {
+            return Err(ArlogError::NotInitialized);
+        }
+
         let clock = Arc::new(SystemClock::new());
         let hasher = Arc::new(Blake3Hasher);
         let store = Arc::new(FileStore::new(
@@ -47,23 +56,12 @@ impl WorkspaceRuntime {
             Arc::clone(&hasher),
             Arc::clone(&clock),
         ));
-        let config = store.load_config()?;
-        let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
-        let verifier = Arc::new(OsProofVerifier::new(
-            &root,
-            config.allowlist,
-            Arc::clone(&redactor),
-        )?);
 
-        let command = CommandService::new(
-            Arc::clone(&store),
-            clock,
-            redactor,
-            Arc::clone(&hasher),
-            verifier,
-        );
+        let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
+        let (config, config_digest) = load_config_and_digest(&config_path)?;
+        let command = build_command_service(&root, &store, &clock, &hasher, config)?;
         let projector = TextProjector::new();
-        let query = QueryService::new(Arc::clone(&store), hasher, projector);
+        let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector);
 
         Ok(Self {
             root,
@@ -71,7 +69,38 @@ impl WorkspaceRuntime {
             command,
             query,
             projector,
+            clock,
+            hasher,
+            config_digest,
         })
+    }
+
+    /// Checks `.arlog/config.json` by bounded BLAKE3 content digest and rebuilds
+    /// the redactor, proof verifier, and command service when the file changes.
+    /// Fails closed on any I/O, size, parse, or validation error.
+    pub fn reload_config_if_changed(&mut self) -> Result<bool, ArlogError> {
+        let config_path = self.store.arlog_dir().join(CONFIG_FILE_NAME);
+        let raw_bytes = read_regular_file_bounded(
+            &config_path,
+            MAX_CONFIG_JSON_BYTES,
+            "read workspace config",
+            "config.json",
+        )?;
+        let digest = *blake3::hash(&raw_bytes).as_bytes();
+        if digest == self.config_digest {
+            return Ok(false);
+        }
+
+        let config: Config =
+            serde_json::from_slice(&raw_bytes).map_err(|source| ArlogError::Serialization {
+                context: "parse workspace config",
+                source,
+            })?;
+        config.validate()?;
+        self.command =
+            build_command_service(&self.root, &self.store, &self.clock, &self.hasher, config)?;
+        self.config_digest = digest;
+        Ok(true)
     }
 
     pub fn resolve_branch(&self, requested: Option<&str>) -> Result<String, ArlogError> {
@@ -83,6 +112,100 @@ impl WorkspaceRuntime {
             }
         }
     }
+}
+
+fn load_config_and_digest(config_path: &Path) -> Result<(Config, [u8; 32]), ArlogError> {
+    let raw_bytes = read_regular_file_bounded(
+        config_path,
+        MAX_CONFIG_JSON_BYTES,
+        "read workspace config",
+        "config.json",
+    )?;
+    let digest = *blake3::hash(&raw_bytes).as_bytes();
+    let config: Config =
+        serde_json::from_slice(&raw_bytes).map_err(|source| ArlogError::Serialization {
+            context: "parse workspace config",
+            source,
+        })?;
+    config.validate()?;
+    Ok((config, digest))
+}
+
+fn build_command_service(
+    root: &Path,
+    store: &Arc<ConcreteStore>,
+    clock: &Arc<SystemClock>,
+    hasher: &Arc<Blake3Hasher>,
+    config: Config,
+) -> Result<ConcreteCommandService, ArlogError> {
+    let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
+    let verifier = Arc::new(OsProofVerifier::new(
+        root,
+        config.allowlist,
+        Arc::clone(&redactor),
+    )?);
+    Ok(CommandService::new(
+        Arc::clone(store),
+        Arc::clone(clock),
+        redactor,
+        Arc::clone(hasher),
+        verifier,
+    ))
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    context: &'static str,
+    field: &'static str,
+) -> Result<Vec<u8>, ArlogError> {
+    // Check symlink_metadata BEFORE File::open to block both symlink redirection
+    // and indefinite blocking on FIFOs / special device files.
+    let lmeta =
+        std::fs::symlink_metadata(path).map_err(|source| ArlogError::Io { context, source })?;
+    if !lmeta.file_type().is_file() {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "target must be a regular file",
+        });
+    }
+    let initial_len = lmeta.len();
+    if initial_len > max_bytes {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(initial_len).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        });
+    }
+
+    let file = File::open(path).map_err(|source| ArlogError::Io { context, source })?;
+    let meta = file
+        .metadata()
+        .map_err(|source| ArlogError::Io { context, source })?;
+    if !meta.is_file() {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "target must be a regular file",
+        });
+    }
+    let file_len = meta.len();
+    if file_len > max_bytes {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        });
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ArlogError::Io { context, source })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: bytes.len(),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(bytes)
 }
 
 /// Discovers the workspace root containing `.arlog/HEAD`.

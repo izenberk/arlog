@@ -51,7 +51,7 @@ pub enum Command {
     Revoke(RevokeArgs),
     /// Verify ledger integrity and clear a halted branch (Tier 2 HumanCli)
     Unhalt(UnhaltArgs),
-    /// Run the daemonless stdio JSON-RPC 2.0 MCP server (Slice 08)
+    /// Run the daemonless stdio JSON-RPC 2.0 MCP server
     Mcp,
 }
 

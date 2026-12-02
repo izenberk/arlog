@@ -1,0 +1,700 @@
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Map, Value, json};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
+use crate::core::domain::{
+    A2HIntent, AuthorityTier, CompletionEvidence, EventDetail, HumanDecisionInput,
+    HumanRequestInput, TaskStatus,
+};
+use crate::core::ports::{CommandPort, QueryPort};
+use crate::error::ArlogError;
+
+use super::protocol::ProtocolError;
+use super::{
+    DEFAULT_MCP_HANDOFF_TAIL, DEFAULT_MCP_RECENT_LIMIT, ERR_INVALID_PARAMS, MAX_PROOF_ARGS,
+};
+
+pub enum ToolDispatchOutcome {
+    Ok(String),
+    ToolError(ArlogError),
+    ProtocolError(ProtocolError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateFormat {
+    #[default]
+    Handoff,
+    Json,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetStateArgs {
+    branch: Option<String>,
+    #[serde(default)]
+    format: StateFormat,
+    tail_limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetRecentEventsArgs {
+    branch: Option<String>,
+    limit: Option<usize>,
+    since_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppendEventKind {
+    Rationale,
+    ToolCall,
+    FileDiff,
+    StateUpdate,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendEventArgs {
+    branch: Option<String>,
+    actor: Option<String>,
+    #[serde(rename = "type")]
+    event_type: AppendEventKind,
+    #[allow(dead_code)]
+    payload: IgnoredAny,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RationalePayload {
+    decision: String,
+    reason: String,
+}
+
+impl Drop for RationalePayload {
+    fn drop(&mut self) {
+        self.decision.zeroize();
+        self.reason.zeroize();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallPayload {
+    tool: String,
+    target: Option<String>,
+    cmd: Option<String>,
+    exit_code: Option<i32>,
+    summary: String,
+    err: Option<String>,
+}
+
+impl Drop for ToolCallPayload {
+    fn drop(&mut self) {
+        self.tool.zeroize();
+        if let Some(v) = &mut self.target {
+            v.zeroize();
+        }
+        if let Some(v) = &mut self.cmd {
+            v.zeroize();
+        }
+        self.summary.zeroize();
+        if let Some(v) = &mut self.err {
+            v.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDiffPayload {
+    path: String,
+    added: u32,
+    removed: u32,
+    summary: String,
+}
+
+impl Drop for FileDiffPayload {
+    fn drop(&mut self) {
+        self.path.zeroize();
+        self.summary.zeroize();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateUpdatePayload {
+    task: String,
+    status: TaskStatus,
+    evidence: Option<CompletionEvidence>,
+    note: Option<String>,
+}
+
+impl Drop for StateUpdatePayload {
+    fn drop(&mut self) {
+        self.task.zeroize();
+        if let Some(v) = &mut self.note {
+            v.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunProofArgs {
+    branch: Option<String>,
+    task: String,
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+impl Drop for RunProofArgs {
+    fn drop(&mut self) {
+        self.task.zeroize();
+        self.program.zeroize();
+        for arg in &mut self.args {
+            arg.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestHumanArgs {
+    branch: Option<String>,
+    actor: Option<String>,
+    request_id: String,
+    task: String,
+    intent: A2HIntent,
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+    blocking: Option<bool>,
+}
+
+impl Drop for RequestHumanArgs {
+    fn drop(&mut self) {
+        self.question.zeroize();
+        for opt in &mut self.options {
+            opt.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordDecisionArgs {
+    branch: Option<String>,
+    actor: Option<String>,
+    request_id: Option<String>,
+    task: Option<String>,
+    decision: String,
+    rationale: String,
+}
+
+impl Drop for RecordDecisionArgs {
+    fn drop(&mut self) {
+        self.decision.zeroize();
+        self.rationale.zeroize();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyChainArgs {
+    branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetBranchStateArgs {
+    branch: Option<String>,
+    #[serde(default)]
+    switch: bool,
+}
+
+pub fn dispatch_tool_call(
+    tool_name: &str,
+    raw_arguments: Option<&Value>,
+    default_actor: &str,
+    active_branch: &mut String,
+    rt: &mut WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let empty_obj = Value::Object(Map::new());
+    let args_val = raw_arguments.unwrap_or(&empty_obj);
+    if !args_val.is_object() {
+        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            "`arguments` must be a JSON object",
+        ));
+    }
+
+    match tool_name {
+        "arlog_get_state" => handle_get_state(args_val, active_branch, rt),
+        "arlog_get_recent_events" => handle_get_recent_events(args_val, active_branch, rt),
+        "arlog_append_event" => handle_append_event(args_val, default_actor, active_branch, rt),
+        "arlog_run_proof" => handle_run_proof(args_val, active_branch, rt),
+        "arlog_request_human" => handle_request_human(args_val, default_actor, active_branch, rt),
+        "arlog_record_decision" => {
+            handle_record_decision(args_val, default_actor, active_branch, rt)
+        }
+        "arlog_verify_chain" => handle_verify_chain(args_val, active_branch, rt),
+        "arlog_get_branch_state" => handle_get_branch_state(args_val, active_branch, rt),
+        _ => ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            format!("unknown tool `{tool_name}`"),
+        )),
+    }
+}
+
+/// Deserializes by shared borrow so the caller's `ZeroizingValue` retains full ownership
+/// of the raw JSON tree and wipes all string buffers on drop (including on parse failure).
+fn parse_args<T: for<'de> Deserialize<'de>>(val: &Value) -> Result<T, ToolDispatchOutcome> {
+    T::deserialize(val).map_err(|err| {
+        ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            format!("invalid tool arguments: {err}"),
+        ))
+    })
+}
+
+fn encode_json_result<T: serde::Serialize>(
+    value: &T,
+    context: &'static str,
+) -> ToolDispatchOutcome {
+    match serde_json::to_string(value) {
+        Ok(text) => ToolDispatchOutcome::Ok(text),
+        Err(source) => {
+            ToolDispatchOutcome::ToolError(ArlogError::Serialization { context, source })
+        }
+    }
+}
+
+fn handle_get_state(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: GetStateArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let tail_limit = args.tail_limit.unwrap_or(DEFAULT_MCP_HANDOFF_TAIL);
+
+    match args.format {
+        StateFormat::Handoff => match rt.query.get_handoff(branch, tail_limit) {
+            Ok(handoff) => ToolDispatchOutcome::Ok(handoff),
+            Err(err) => ToolDispatchOutcome::ToolError(err),
+        },
+        StateFormat::Json => {
+            if tail_limit > 100 {
+                return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+                    field: "tail_limit",
+                    reason: "must be <= 100",
+                });
+            }
+            match rt.query.get_state(branch) {
+                Ok(state) => encode_json_result(&state, "serialize state json"),
+                Err(err) => ToolDispatchOutcome::ToolError(err),
+            }
+        }
+    }
+}
+
+fn handle_get_recent_events(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: GetRecentEventsArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let limit = args.limit.unwrap_or(DEFAULT_MCP_RECENT_LIMIT);
+
+    match rt.query.get_recent_events(branch, limit, args.since_seq) {
+        Ok(events) => encode_json_result(
+            &json!({
+                "branch": branch,
+                "count": events.len(),
+                "events": events,
+            }),
+            "serialize recent events",
+        ),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_append_event(
+    raw: &Value,
+    default_actor: &str,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: AppendEventArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let Some(payload_val) = raw.get("payload") else {
+        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            "missing required field `payload`",
+        ));
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let actor = args.actor.as_deref().unwrap_or(default_actor);
+
+    let detail = match args.event_type {
+        AppendEventKind::Rationale => {
+            let mut p: RationalePayload = match parse_args(payload_val) {
+                Ok(v) => v,
+                Err(out) => return out,
+            };
+            EventDetail::Rationale {
+                decision: std::mem::take(&mut p.decision),
+                reason: std::mem::take(&mut p.reason),
+            }
+        }
+        AppendEventKind::ToolCall => {
+            let mut p: ToolCallPayload = match parse_args(payload_val) {
+                Ok(v) => v,
+                Err(out) => return out,
+            };
+            EventDetail::ToolCall {
+                tool: std::mem::take(&mut p.tool),
+                target: p.target.take(),
+                cmd: p.cmd.take(),
+                exit_code: p.exit_code,
+                summary: std::mem::take(&mut p.summary),
+                err: p.err.take(),
+            }
+        }
+        AppendEventKind::FileDiff => {
+            let mut p: FileDiffPayload = match parse_args(payload_val) {
+                Ok(v) => v,
+                Err(out) => return out,
+            };
+            EventDetail::FileDiff {
+                path: std::mem::take(&mut p.path),
+                added: p.added,
+                removed: p.removed,
+                summary: std::mem::take(&mut p.summary),
+            }
+        }
+        AppendEventKind::StateUpdate => {
+            let mut p: StateUpdatePayload = match parse_args(payload_val) {
+                Ok(v) => v,
+                Err(out) => return out,
+            };
+            EventDetail::StateUpdate {
+                task: std::mem::take(&mut p.task),
+                status: p.status,
+                evidence: p.evidence,
+                note: p.note.take(),
+            }
+        }
+    };
+
+    match rt
+        .command
+        .append_event(branch, actor, AuthorityTier::AgentRecorded, detail)
+    {
+        Ok(event) => encode_json_result(&event, "serialize appended event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_run_proof(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: RunProofArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    if args.args.len() > MAX_PROOF_ARGS {
+        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            format!("`args` exceeds maximum of {MAX_PROOF_ARGS} elements"),
+        ));
+    }
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let arg_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
+
+    match rt
+        .command
+        .run_proof(branch, &args.task, &args.program, &arg_refs)
+    {
+        Ok(event) => encode_json_result(&event, "serialize proof event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_request_human(
+    raw: &Value,
+    default_actor: &str,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let mut args: RequestHumanArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let actor = args.actor.as_deref().unwrap_or(default_actor);
+    let blocking = args.blocking.unwrap_or(matches!(
+        args.intent,
+        A2HIntent::Authorize | A2HIntent::Escalate
+    ));
+
+    let question = Zeroizing::new(std::mem::take(&mut args.question));
+    let options = std::mem::take(&mut args.options)
+        .into_iter()
+        .map(Zeroizing::new)
+        .collect();
+
+    let input = HumanRequestInput {
+        request_id: std::mem::take(&mut args.request_id),
+        task: std::mem::take(&mut args.task),
+        intent: args.intent,
+        question,
+        options,
+        blocking,
+    };
+
+    match rt.command.request_human(branch, actor, input) {
+        Ok(event) => encode_json_result(&event, "serialize human request event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_record_decision(
+    raw: &Value,
+    default_actor: &str,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let mut args: RecordDecisionArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let actor = args.actor.as_deref().unwrap_or(default_actor);
+
+    // Strictly hardcode Tier 1 AgentRecorded — never allow waiver or superseding via MCP.
+    let input = HumanDecisionInput {
+        request_id: args.request_id.take(),
+        task: args.task.take(),
+        decision: Zeroizing::new(std::mem::take(&mut args.decision)),
+        rationale: Zeroizing::new(std::mem::take(&mut args.rationale)),
+        authority_tier: AuthorityTier::AgentRecorded,
+        supersedes_seq: None,
+        is_proof_waiver: false,
+    };
+
+    match rt.command.record_human_decision(branch, actor, input) {
+        Ok(event) => encode_json_result(&event, "serialize decision event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_verify_chain(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: VerifyChainArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+
+    match rt.query.verify_chain(branch) {
+        Ok(verified_events) => encode_json_result(
+            &json!({
+                "branch": branch,
+                "verified": true,
+                "verified_events": verified_events,
+            }),
+            "serialize verify chain result",
+        ),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_get_branch_state(
+    raw: &Value,
+    active_branch: &mut String,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: GetBranchStateArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let target_branch = args.branch.as_deref().unwrap_or(active_branch.as_str());
+
+    let state = match rt.query.get_state(target_branch) {
+        Ok(s) => s,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+    let branches = match rt.query.list_branches() {
+        Ok(b) => b,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+
+    if args.switch {
+        *active_branch = target_branch.to_owned();
+    }
+
+    encode_json_result(
+        &json!({
+            "active_branch": active_branch.as_str(),
+            "switched": args.switch,
+            "branches": branches,
+            "state": state,
+        }),
+        "serialize branch state",
+    )
+}
+
+pub fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "arlog_get_state",
+                "description": "Fetch the materialized branch state snapshot and recent delta events in compact YAML handoff (default, <=16 KiB) or JSON format.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "branch": { "type": "string", "description": "Optional target branch (defaults to active MCP branch)." },
+                        "format": { "type": "string", "enum": ["handoff", "json"], "default": "handoff" },
+                        "tail_limit": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 }
+                    }
+                }
+            },
+            {
+                "name": "arlog_get_recent_events",
+                "description": "Read recent ledger events on the target branch bounded by limit and optional monotonic since_seq cursor.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
+                        "since_seq": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            },
+            {
+                "name": "arlog_append_event",
+                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). Marking a task COMPLETED requires valid OS-verified Proof or Tier-2 HumanCli waiver evidence.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "payload"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "type": { "type": "string", "enum": ["rationale", "tool_call", "file_diff", "state_update"] },
+                        "payload": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "arlog_run_proof",
+                "description": "Execute an allowlisted OS command directly (no shell wrapper) under timeout and output caps to record an OS-verified Proof event.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["task", "program"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "task": { "type": "string" },
+                        "program": { "type": "string" },
+                        "args": {
+                            "type": "array",
+                            "maxItems": MAX_PROOF_ARGS,
+                            "items": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            {
+                "name": "arlog_request_human",
+                "description": "Submit a HumanRequest (INFORM, COLLECT, AUTHORIZE, or ESCALATE). AUTHORIZE and ESCALATE create blocking hard gates.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["request_id", "task", "intent", "question"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "request_id": { "type": "string" },
+                        "task": { "type": "string" },
+                        "intent": { "type": "string", "enum": ["INFORM", "COLLECT", "AUTHORIZE", "ESCALATE"] },
+                        "question": { "type": "string" },
+                        "options": {
+                            "type": "array",
+                            "maxItems": 16,
+                            "items": { "type": "string" }
+                        },
+                        "blocking": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "arlog_record_decision",
+                "description": "Record a Tier-1 AgentRecorded soft decision bound to the current session (cannot resolve blocking hard gates, issue proof waivers, or supersede prior decisions).",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["decision", "rationale"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "request_id": { "type": "string" },
+                        "task": { "type": "string" },
+                        "decision": { "type": "string" },
+                        "rationale": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "arlog_verify_chain",
+                "description": "Verify the full BLAKE3 cryptographic hash chain from genesis through tip on the target branch.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "branch": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "arlog_get_branch_state",
+                "description": "Inspect branch state, list available branches, and optionally switch this MCP session's in-memory active branch without mutating .arlog/HEAD.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "switch": { "type": "boolean", "default": false }
+                    }
+                }
+            }
+        ]
+    })
+}

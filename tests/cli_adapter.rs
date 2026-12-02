@@ -526,15 +526,32 @@ fn o7_real_binary_subprocess_and_mcp_stdout_purity() {
         .unwrap();
     assert_eq!(verify.status.code(), Some(i32::from(EXIT_OK)));
 
-    // `arlog mcp` placeholder: stdout strictly empty, diagnostic on stderr, exit 1
+    // `arlog mcp` on initialized workspace with immediate EOF: stdout empty, exit 0
     let mcp = Command::new(bin)
         .current_dir(dir.path())
         .arg("mcp")
         .output()
         .unwrap();
-    assert_eq!(mcp.status.code(), Some(i32::from(EXIT_ERROR)));
-    assert!(mcp.stdout.is_empty(), "arlog mcp must not write to stdout");
-    assert!(!mcp.stderr.is_empty());
+    assert_eq!(mcp.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(
+        mcp.stdout.is_empty(),
+        "arlog mcp must not write stray stdout on EOF"
+    );
+    assert!(mcp.stderr.is_empty());
+
+    // `arlog mcp` on uninitialized workspace: stdout strictly empty, diagnostic on stderr, exit 1
+    let empty_dir = TempDir::new().unwrap();
+    let mcp_uninit = Command::new(bin)
+        .current_dir(empty_dir.path())
+        .arg("mcp")
+        .output()
+        .unwrap();
+    assert_eq!(mcp_uninit.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        mcp_uninit.stdout.is_empty(),
+        "arlog mcp must not write to stdout on startup error"
+    );
+    assert!(!mcp_uninit.stderr.is_empty());
 }
 
 /// RT-HIGH-1: Failing proof (`Proof(RED)`) piped into a closed `BrokenPipe` stdout MUST still exit 3

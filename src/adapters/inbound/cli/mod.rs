@@ -3,7 +3,7 @@ mod handlers;
 pub mod workspace;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use clap::Parser;
@@ -39,6 +39,23 @@ where
     WOut: Write,
     WErr: Write,
 {
+    run_cli_with_stdin(args_iter, cwd, io::empty(), stdout, stderr)
+}
+
+pub fn run_cli_with_stdin<I, T, RIn, WOut, WErr>(
+    args_iter: I,
+    cwd: &Path,
+    stdin: RIn,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    RIn: BufRead,
+    WOut: Write,
+    WErr: Write,
+{
     let cli = match Cli::try_parse_from(args_iter) {
         Ok(cli) => cli,
         Err(err) => {
@@ -60,7 +77,16 @@ where
         Command::Init(init_args) => {
             handlers::handle_init(init_args, cwd, workspace_override, branch_override, stdout)
         }
-        Command::Mcp => return handlers::handle_mcp_placeholder(stderr),
+        Command::Mcp => {
+            return handlers::handle_mcp(
+                cwd,
+                workspace_override,
+                branch_override,
+                stdin,
+                stdout,
+                stderr,
+            );
+        }
         other => match handlers::open_runtime(cwd, workspace_override) {
             Ok(rt) => match other {
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
