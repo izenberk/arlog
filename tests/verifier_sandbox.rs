@@ -1,0 +1,994 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use arlog::ArlogError;
+use arlog::adapters::outbound::verifier::{
+    MAX_PROOF_ARG_BYTES, MAX_PROOF_ARGS, MAX_PROOF_TOTAL_ARGV_BYTES, MIN_PROOF_OUTPUT_BYTES,
+    SAFE_ENV_ALLOWLIST,
+};
+use arlog::adapters::outbound::{OsProofVerifier, RegexRedactor};
+use arlog::core::domain::{AllowlistRule, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS};
+use arlog::core::ports::ProofRunner;
+use tempfile::TempDir;
+
+fn builtin_redactor() -> RegexRedactor {
+    RegexRedactor::new(&[]).expect("builtin regex redactor compiles")
+}
+
+fn current_exe_str() -> String {
+    std::env::current_exe()
+        .expect("current test executable path")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn rule_for_helper(helper_name: &str, timeout_secs: Option<u64>) -> AllowlistRule {
+    AllowlistRule {
+        program: current_exe_str(),
+        allowed_arg_prefixes: vec![format!("--exact {helper_name}")],
+        timeout_secs,
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_dead_or_zombie(raw_pid: i32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+        return true;
+    };
+    if matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{raw_pid}/status")) {
+            Err(_) => return true,
+            Ok(status) => {
+                if status.lines().any(|line| {
+                    line.starts_with("State:") && (line.contains("\tZ") || line.contains("\tX"))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn wait_until_pid_dead(raw_pid: i32, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if is_pid_dead_or_zombie(raw_pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+// ============================================================================
+// Acceptance Oracles O1–O8
+// ============================================================================
+
+#[test]
+fn o1_fail_closed_construction_and_allowlist_matching() {
+    let dir = TempDir::new().expect("tempdir");
+
+    // Non-existent workspace_root rejected
+    let missing = dir.path().join("does-not-exist");
+    assert!(matches!(
+        OsProofVerifier::new(&missing, vec![], builtin_redactor()),
+        Err(ArlogError::InvalidInput {
+            field: "workspace_root",
+            ..
+        })
+    ));
+
+    // File path (not directory) rejected
+    let file_path = dir.path().join("not-a-dir");
+    fs::write(&file_path, b"hi").expect("write file");
+    assert!(matches!(
+        OsProofVerifier::new(&file_path, vec![], builtin_redactor()),
+        Err(ArlogError::InvalidInput {
+            field: "workspace_root",
+            ..
+        })
+    ));
+
+    // Shell wrapper rejected at construction
+    for wrapper in ["sh", "/bin/bash", "env", "xargs"] {
+        let res = OsProofVerifier::new(
+            dir.path(),
+            vec![AllowlistRule {
+                program: wrapper.to_owned(),
+                allowed_arg_prefixes: vec![],
+                timeout_secs: None,
+            }],
+            builtin_redactor(),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(ArlogError::InvalidInput {
+                    field: "allowlist",
+                    ..
+                })
+            ),
+            "wrapper `{wrapper}` must be rejected"
+        );
+    }
+
+    // Wildcard '*' and whitespace-only prefixes rejected at construction
+    for bad_prefix in ["*", "test *", "   "] {
+        let res = OsProofVerifier::new(
+            dir.path(),
+            vec![AllowlistRule {
+                program: "cargo".to_owned(),
+                allowed_arg_prefixes: vec![bad_prefix.to_owned()],
+                timeout_secs: None,
+            }],
+            builtin_redactor(),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(ArlogError::InvalidInput {
+                    field: "allowlist",
+                    ..
+                })
+            ),
+            "bad prefix `{bad_prefix}` must be rejected"
+        );
+    }
+
+    // Allowlist matching semantics
+    let exe = current_exe_str();
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            AllowlistRule {
+                program: "echo".to_owned(),
+                allowed_arg_prefixes: vec![],
+                timeout_secs: None,
+            },
+            AllowlistRule {
+                program: "cargo".to_owned(),
+                allowed_arg_prefixes: vec!["test".to_owned(), "clippy --all-targets".to_owned()],
+                timeout_secs: None,
+            },
+            AllowlistRule {
+                program: exe.clone(),
+                allowed_arg_prefixes: vec!["--exact helper_noop_ok".to_owned()],
+                timeout_secs: None,
+            },
+        ],
+        builtin_redactor(),
+    )
+    .expect("valid verifier");
+
+    // Unknown program denied
+    assert!(matches!(
+        verifier.execute_proof("pytest", &[], 10, 4096),
+        Err(ArlogError::AllowlistDenied { .. })
+    ));
+
+    // Literal path spoof denied ("/usr/bin/echo" != "echo")
+    assert!(matches!(
+        verifier.execute_proof("/usr/bin/echo", &[], 10, 4096),
+        Err(ArlogError::AllowlistDenied { .. })
+    ));
+
+    // Empty allowed_arg_prefixes denies any arguments
+    assert!(matches!(
+        verifier.execute_proof("echo", &["hello"], 10, 4096),
+        Err(ArlogError::AllowlistDenied { .. })
+    ));
+
+    // Prefix smuggling denied ("test" must not match "test-evil")
+    assert!(matches!(
+        verifier.execute_proof("cargo", &["test-evil"], 10, 4096),
+        Err(ArlogError::AllowlistDenied { .. })
+    ));
+
+    // Partial multi-token prefix denied ("clippy" alone != "clippy --all-targets")
+    assert!(matches!(
+        verifier.execute_proof("cargo", &["clippy"], 10, 4096),
+        Err(ArlogError::AllowlistDenied { .. })
+    ));
+
+    // Zero-arg rule succeeds with zero args
+    let zero_arg_res = verifier
+        .execute_proof("echo", &[], 10, 4096)
+        .expect("zero-arg echo succeeds");
+    assert_eq!(zero_arg_res.exit_code, 0);
+    assert!(!zero_arg_res.timed_out);
+
+    // Multi-token prefix succeeds with trailing args
+    let multi_res = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_noop_ok", "--ignored", "--nocapture"],
+            10,
+            4096,
+        )
+        .expect("multi-token prefix succeeds");
+    assert_eq!(multi_res.exit_code, 0);
+    assert!(multi_res.output_snippet.contains("NOOP_OK_MARKER"));
+}
+
+#[test]
+fn o2_input_parameter_bounds_and_missing_binary() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![AllowlistRule {
+            program: "arlog-definitely-nonexistent-binary-99999".to_owned(),
+            allowed_arg_prefixes: vec![],
+            timeout_secs: None,
+        }],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    // Timeout bounds
+    assert!(matches!(
+        verifier.execute_proof("echo", &[], 0, 1024),
+        Err(ArlogError::InvalidInput {
+            field: "timeout_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        verifier.execute_proof("echo", &[], MAX_PROOF_TIMEOUT_SECS + 1, 1024),
+        Err(ArlogError::InvalidInput {
+            field: "timeout_secs",
+            ..
+        })
+    ));
+
+    // Output cap bounds
+    assert!(matches!(
+        verifier.execute_proof("echo", &[], 10, MIN_PROOF_OUTPUT_BYTES - 1),
+        Err(ArlogError::InvalidInput {
+            field: "max_output_bytes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        verifier.execute_proof("echo", &[], 10, MAX_PROOF_OUTPUT_BYTES + 1),
+        Err(ArlogError::InvalidInput {
+            field: "max_output_bytes",
+            ..
+        })
+    ));
+
+    // Invalid program
+    assert!(matches!(
+        verifier.execute_proof("", &[], 10, 1024),
+        Err(ArlogError::InvalidInput {
+            field: "program",
+            ..
+        })
+    ));
+    assert!(matches!(
+        verifier.execute_proof("../bin/echo", &[], 10, 1024),
+        Err(ArlogError::InvalidInput {
+            field: "program",
+            ..
+        })
+    ));
+
+    // Too many args (> 128)
+    let many_args: Vec<&str> = vec!["a"; MAX_PROOF_ARGS + 1];
+    assert!(matches!(
+        verifier.execute_proof("echo", &many_args, 10, 1024),
+        Err(ArlogError::InvalidInput { field: "args", .. })
+    ));
+
+    // Single arg too large (> 4096)
+    let huge_arg = "x".repeat(MAX_PROOF_ARG_BYTES + 1);
+    assert!(matches!(
+        verifier.execute_proof("echo", &[huge_arg.as_str()], 10, 1024),
+        Err(ArlogError::InvalidInput { field: "args", .. })
+    ));
+
+    // Total argv too large (> 32768)
+    let chunk_arg = "y".repeat(4_096);
+    let nine_chunks: Vec<&str> = vec![chunk_arg.as_str(); (MAX_PROOF_TOTAL_ARGV_BYTES / 4_096) + 1];
+    assert!(matches!(
+        verifier.execute_proof("echo", &nine_chunks, 10, 1024),
+        Err(ArlogError::InvalidInput { field: "args", .. })
+    ));
+
+    // NUL byte in arg
+    assert!(matches!(
+        verifier.execute_proof("echo", &["ok\0evil"], 10, 1024),
+        Err(ArlogError::InvalidInput { field: "args", .. })
+    ));
+
+    // Missing allowlisted binary -> ProofExecutionFailed
+    assert!(matches!(
+        verifier.execute_proof("arlog-definitely-nonexistent-binary-99999", &[], 10, 1024),
+        Err(ArlogError::ProofExecutionFailed { .. })
+    ));
+}
+
+#[test]
+fn o3_scrubbed_env_pinned_cwd_and_null_stdin() {
+    // Confirm parent process has Cargo env vars that are NOT in SAFE_ENV_ALLOWLIST.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "test runner must have CARGO_MANIFEST_DIR in parent env"
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![rule_for_helper("helper_env_cwd_stdin", None)],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+    let res = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_env_cwd_stdin",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            MAX_PROOF_OUTPUT_BYTES,
+        )
+        .expect("helper executes cleanly");
+    assert_eq!(res.exit_code, 0, "output: {}", res.output_snippet);
+    assert!(!res.timed_out);
+
+    let canonical_root = fs::canonicalize(dir.path()).expect("canonical tempdir");
+    let reported_cwd = fs::read_to_string(dir.path().join("reported_cwd.txt")).expect("cwd file");
+    let reported_cwd_canon =
+        fs::canonicalize(Path::new(reported_cwd.trim())).expect("canonical child cwd");
+    assert_eq!(reported_cwd_canon, canonical_root);
+
+    let env_keys_raw = fs::read_to_string(dir.path().join("reported_env.txt")).expect("env file");
+    let allowed: HashSet<&str> = SAFE_ENV_ALLOWLIST.iter().copied().collect();
+    let child_keys: Vec<&str> = env_keys_raw.lines().filter(|l| !l.is_empty()).collect();
+    assert!(child_keys.contains(&"PATH"), "PATH must be forwarded");
+    assert!(
+        !child_keys.contains(&"CARGO_MANIFEST_DIR"),
+        "ambient Cargo env must be stripped"
+    );
+    for key in &child_keys {
+        assert!(
+            allowed.contains(key),
+            "unexpected env var `{key}` leaked into child"
+        );
+    }
+
+    let stdin_bytes = fs::read_to_string(dir.path().join("reported_stdin.txt")).expect("stdin");
+    assert_eq!(stdin_bytes.trim(), "0", "stdin must hit immediate EOF");
+}
+
+#[test]
+fn o4_nonzero_exit_signal_mapping_and_rule_timeout_override() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            rule_for_helper("helper_exit_42", None),
+            rule_for_helper("helper_sigkill_self", None),
+            rule_for_helper("helper_sleep_1300ms", Some(3)),
+            rule_for_helper("helper_sleep_10s", Some(1)),
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+
+    // Non-zero exit code returns Ok(ProofExecutionResult)
+    let res_42 = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_exit_42", "--ignored", "--nocapture"],
+            10,
+            4096,
+        )
+        .expect("non-zero exit must be Ok");
+    assert_eq!(res_42.exit_code, 42);
+    assert!(!res_42.timed_out);
+    assert!(res_42.output_snippet.contains("EXIT_42_MARKER"));
+
+    // Unix signal termination -> 128 + SIGKILL (137)
+    #[cfg(unix)]
+    {
+        let res_sig = verifier
+            .execute_proof(
+                &exe,
+                &["--exact", "helper_sigkill_self", "--ignored", "--nocapture"],
+                10,
+                4096,
+            )
+            .expect("signal termination must be Ok");
+        assert_eq!(res_sig.exit_code, 137);
+        assert!(!res_sig.timed_out);
+    }
+
+    // Rule timeout (3s) overrides caller timeout (1s) upward so 1.3s sleep succeeds
+    let res_up = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_sleep_1300ms", "--ignored", "--nocapture"],
+            1,
+            4096,
+        )
+        .expect("rule timeout override upward");
+    assert_eq!(res_up.exit_code, 0);
+    assert!(!res_up.timed_out);
+
+    // Rule timeout (1s) overrides caller timeout (60s) downward
+    let start = Instant::now();
+    let res_down = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_sleep_10s", "--ignored", "--nocapture"],
+            60,
+            4096,
+        )
+        .expect("rule timeout override downward");
+    let elapsed = start.elapsed();
+    assert!(res_down.timed_out);
+    assert_ne!(res_down.exit_code, 0);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected ~1s timeout override, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn o5_timeout_kills_process_group_and_redacts_partial_output() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            rule_for_helper("helper_timeout_with_grandchild", None),
+            AllowlistRule {
+                program: "/usr/bin/python3".to_owned(),
+                allowed_arg_prefixes: vec!["-c".to_owned()],
+                timeout_secs: Some(1),
+            },
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+    let res = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_timeout_with_grandchild",
+                "--ignored",
+                "--nocapture",
+            ],
+            1,
+            4096,
+        )
+        .expect("timeout returns structured result");
+
+    assert!(res.timed_out);
+    assert_ne!(res.exit_code, 0);
+    assert!(res.output_snippet.contains("BEFORE_HANG_DIAGNOSTIC"));
+    assert!(res.output_snippet.contains("[REDACTED:GITHUB_TOKEN]"));
+    assert!(
+        !res.output_snippet
+            .contains("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+    );
+
+    #[cfg(unix)]
+    {
+        let gc_pid: i32 = fs::read_to_string(dir.path().join("timeout_grandchild.pid"))
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(2)),
+            "grandchild pid {gc_pid} must be terminated on timeout"
+        );
+    }
+
+    // Also exercise SIGTERM-ignored -> 2s grace -> SIGKILL escalation when python3 is present
+    #[cfg(unix)]
+    if Path::new("/usr/bin/python3").exists() {
+        let script = r#"
+import signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+p = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+with open("sigign_gc.pid", "w") as f:
+    f.write(str(p.pid))
+print("SIGIGN_DIAG ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ", flush=True)
+time.sleep(60)
+"#;
+        let start = Instant::now();
+        let py_res = verifier
+            .execute_proof("/usr/bin/python3", &["-c", script], 10, 4096)
+            .expect("sigterm-ignored timeout returns Ok");
+        let elapsed = start.elapsed();
+        assert!(py_res.timed_out);
+        assert_ne!(py_res.exit_code, 0);
+        assert!(py_res.output_snippet.contains("SIGIGN_DIAG"));
+        assert!(py_res.output_snippet.contains("[REDACTED:GITHUB_TOKEN]"));
+        assert!(
+            !py_res
+                .output_snippet
+                .contains("ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2_500) && elapsed < Duration::from_secs(6),
+            "expected ~1s timeout + 2s grace -> SIGKILL, took {elapsed:?}"
+        );
+        let gc_pid: i32 = fs::read_to_string(dir.path().join("sigign_gc.pid"))
+            .expect("sigign grandchild pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(2)),
+            "SIGTERM-ignoring grandchild {gc_pid} must be SIGKILLed"
+        );
+    }
+}
+
+#[test]
+fn o6_post_exit_lingering_grandchild_cleanup() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![rule_for_helper("helper_exit_with_grandchild", None)],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+    let start = Instant::now();
+    let res = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_exit_with_grandchild",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            4096,
+        )
+        .expect("normal exit with leaky grandchild succeeds");
+    let elapsed = start.elapsed();
+
+    assert_eq!(res.exit_code, 0);
+    assert!(!res.timed_out);
+    assert!(res.output_snippet.contains("MAIN_EXITED_OK"));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "must not hang until 10s timeout; took {elapsed:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let gc_pid: i32 = fs::read_to_string(dir.path().join("leaky_grandchild.pid"))
+            .expect("leaky grandchild pid file")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(2)),
+            "leaky grandchild {gc_pid} must be reaped after 200ms drain"
+        );
+    }
+}
+
+#[test]
+fn o7_merged_output_head_tail_split_boundary_redaction_and_expansion_cap() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            rule_for_helper("helper_mixed_64k_boundary_secret", None),
+            rule_for_helper("helper_redaction_expansion", None),
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+    let res = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_mixed_64k_boundary_secret",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            MAX_PROOF_OUTPUT_BYTES,
+        )
+        .expect("64k output executes");
+
+    assert_eq!(res.exit_code, 0);
+    assert!(!res.timed_out);
+    assert!(res.truncated);
+    assert!(res.output_snippet.len() <= MAX_PROOF_OUTPUT_BYTES);
+    assert!(res.output_snippet.contains("HEAD_STDOUT_MARKER"));
+    assert!(res.output_snippet.contains("HEAD_STDERR_MARKER"));
+    assert!(res.output_snippet.contains("TAIL_STDERR_MARKER"));
+    assert!(res.output_snippet.contains("TAIL_STDOUT_MARKER"));
+    assert!(res.output_snippet.contains("[TRUNCATED "));
+    assert!(
+        !res.output_snippet
+            .contains("ghp_BOUNDARYSECRET0123456789ABCDEFGH")
+    );
+
+    // Verify 1:3 head-to-tail ratio around marker
+    let marker_pos = res
+        .output_snippet
+        .find("\n... [TRUNCATED ")
+        .expect("truncation marker");
+    let marker_end = res.output_snippet[marker_pos + 1..]
+        .find('\n')
+        .map(|rel| marker_pos + 1 + rel + 1)
+        .expect("marker end");
+    let head_len = marker_pos;
+    let tail_len = res.output_snippet.len() - marker_end;
+    assert!(head_len <= 4_200, "head_len={head_len}");
+    assert!((11_500..=12_400).contains(&tail_len), "tail_len={tail_len}");
+
+    // Verify no sliced "[REDACTED:" marker exists
+    for (idx, _) in res.output_snippet.match_indices("[REDACTED:") {
+        let rest = &res.output_snippet[idx..];
+        assert!(rest.contains(']'), "sliced redaction marker at {idx}");
+    }
+
+    // Redaction expansion overflow staying strictly within caller cap (512 B)
+    let exp = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_redaction_expansion",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            512,
+        )
+        .expect("expansion output executes");
+    assert_eq!(exp.exit_code, 0);
+    assert!(exp.truncated);
+    assert!(exp.output_snippet.len() <= 512);
+    assert!(!exp.output_snippet.contains("u:p@h.io"));
+}
+
+#[test]
+fn o8_output_flood_termination_and_invalid_utf8_safety() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            rule_for_helper("helper_flood_70mb", None),
+            rule_for_helper("helper_invalid_utf8", None),
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+
+    // 70 MiB flood -> ProofExecutionFailed promptly
+    let flood_res = verifier.execute_proof(
+        &exe,
+        &["--exact", "helper_flood_70mb", "--ignored", "--nocapture"],
+        30,
+        MAX_PROOF_OUTPUT_BYTES,
+    );
+    assert!(
+        matches!(
+            flood_res,
+            Err(ArlogError::ProofExecutionFailed { ref reason, .. })
+                if reason.contains("64 MiB")
+        ),
+        "expected 64 MiB flood abort, got {flood_res:?}"
+    );
+
+    // Invalid UTF-8 bytes decoded lossily into valid UTF-8 snippet
+    let utf8_res = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_invalid_utf8", "--ignored", "--nocapture"],
+            10,
+            4096,
+        )
+        .expect("invalid utf8 handled cleanly");
+    assert_eq!(utf8_res.exit_code, 0);
+    assert!(utf8_res.output_snippet.contains("BIN_START"));
+    assert!(utf8_res.output_snippet.contains("BIN_END"));
+    assert!(utf8_res.output_snippet.contains('\u{FFFD}'));
+}
+
+#[test]
+fn rt_high1_waitid_nowait_reaps_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![rule_for_helper("helper_noop_ok", None)],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let exe = current_exe_str();
+    for _ in 0..5 {
+        let res = verifier
+            .execute_proof(
+                &exe,
+                &["--exact", "helper_noop_ok", "--ignored", "--nocapture"],
+                10,
+                4096,
+            )
+            .expect("rapid sequential execution succeeds cleanly");
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert!(res.output_snippet.contains("NOOP_OK_MARKER"));
+    }
+}
+
+#[test]
+fn rt_high2_error_cmd_redacts_secrets() {
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            AllowlistRule {
+                program: "arlog-nonexistent-secret-cmd-999".to_owned(),
+                allowed_arg_prefixes: vec!["--token".to_owned()],
+                timeout_secs: None,
+            },
+            rule_for_helper("helper_flood_70mb", None),
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let secret = "ghp_SECRETLEAKTEST0123456789abcdefghij";
+
+    // AllowlistDenied must redact secrets from `cmd`
+    let denied = verifier.execute_proof("curl", &["-H", secret], 10, 4096);
+    match denied {
+        Err(ArlogError::AllowlistDenied { cmd }) => {
+            assert!(!cmd.contains(secret), "raw secret leaked: {cmd}");
+            assert!(cmd.contains("[REDACTED:GITHUB_TOKEN]"), "got: {cmd}");
+        }
+        other => panic!("expected AllowlistDenied, got {other:?}"),
+    }
+
+    // ProofExecutionFailed (missing binary) must redact secrets from `cmd`
+    let missing = verifier.execute_proof(
+        "arlog-nonexistent-secret-cmd-999",
+        &["--token", secret],
+        10,
+        4096,
+    );
+    match missing {
+        Err(ArlogError::ProofExecutionFailed { cmd, .. }) => {
+            assert!(!cmd.contains(secret), "raw secret leaked: {cmd}");
+            assert!(cmd.contains("[REDACTED:GITHUB_TOKEN]"), "got: {cmd}");
+        }
+        other => panic!("expected ProofExecutionFailed, got {other:?}"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rt_med2_sigterm_handler_exiting_zero_still_reports_timeout_nonzero() {
+    if !Path::new("/usr/bin/python3").exists() {
+        return;
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![AllowlistRule {
+            program: "/usr/bin/python3".to_owned(),
+            allowed_arg_prefixes: vec!["-c".to_owned()],
+            timeout_secs: Some(1),
+        }],
+        builtin_redactor(),
+    )
+    .expect("verifier");
+
+    let script = r#"
+import signal, sys, time
+signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+print("TRAPPED_TERM_READY", flush=True)
+time.sleep(60)
+"#;
+    let res = verifier
+        .execute_proof("/usr/bin/python3", &["-c", script], 10, 4096)
+        .expect("timeout returns Ok");
+    assert!(res.timed_out);
+    assert_eq!(
+        res.exit_code, 124,
+        "child exiting 0 on SIGTERM after timeout must still map to non-zero 124"
+    );
+    assert!(res.output_snippet.contains("TRAPPED_TERM_READY"));
+}
+
+// ============================================================================
+// Ignored Subprocess Helper Entrypoints (invoked via current_exe)
+// ============================================================================
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_noop_ok() {
+    println!("NOOP_OK_MARKER");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_env_cwd_stdin() {
+    let cwd = std::env::current_dir().expect("cwd");
+    fs::write("reported_cwd.txt", cwd.to_string_lossy().as_bytes()).expect("write cwd");
+
+    let mut keys = String::new();
+    for (k, _) in std::env::vars() {
+        keys.push_str(&k);
+        keys.push('\n');
+    }
+    fs::write("reported_env.txt", keys).expect("write env");
+
+    let mut stdin_buf = Vec::new();
+    let n = io::stdin().read_to_end(&mut stdin_buf).expect("read stdin");
+    fs::write("reported_stdin.txt", n.to_string()).expect("write stdin");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_exit_42() {
+    println!("EXIT_42_MARKER");
+    let _ = io::stdout().flush();
+    std::process::exit(42);
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sigkill_self() {
+    #[cfg(unix)]
+    {
+        let me = rustix::process::getpid();
+        let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
+    }
+    std::process::exit(1);
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sleep_1300ms() {
+    std::thread::sleep(Duration::from_millis(1_300));
+    println!("SLEPT_1300MS");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sleep_10s() {
+    std::thread::sleep(Duration::from_secs(10));
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sleep_60s() {
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_timeout_with_grandchild() {
+    let exe = current_exe_str();
+    let mut child = Command::new(&exe)
+        .args(["--exact", "helper_sleep_60s", "--ignored"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn grandchild");
+    fs::write("timeout_grandchild.pid", child.id().to_string()).expect("write gc pid");
+    println!("BEFORE_HANG_DIAGNOSTIC ghp_1234567890abcdefghijklmnopqrstuvwxyz");
+    let _ = io::stdout().flush();
+    let _ = child.wait();
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_exit_with_grandchild() {
+    let exe = current_exe_str();
+    let child = Command::new(&exe)
+        .args(["--exact", "helper_sleep_60s", "--ignored"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn leaky grandchild");
+    fs::write("leaky_grandchild.pid", child.id().to_string()).expect("write leaky pid");
+    println!("MAIN_EXITED_OK");
+    let _ = io::stdout().flush();
+    std::process::exit(0);
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_mixed_64k_boundary_secret() {
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    writeln!(out, "HEAD_STDOUT_MARKER").expect("write");
+    out.flush().expect("flush");
+    writeln!(err, "HEAD_STDERR_MARKER").expect("write");
+    err.flush().expect("flush");
+
+    // Pad close to the 4 KB head boundary and place a secret straddling it.
+    let pad = vec![b'A'; 3_950];
+    out.write_all(&pad).expect("write pad");
+    out.write_all(b" ghp_BOUNDARYSECRET0123456789ABCDEFGH ")
+        .expect("write secret");
+    out.write_all(&vec![b'B'; 48_000]).expect("write middle");
+    out.flush().expect("flush");
+
+    writeln!(err, "TAIL_STDERR_MARKER").expect("write");
+    err.flush().expect("flush");
+    writeln!(out, "TAIL_STDOUT_MARKER").expect("write");
+    out.flush().expect("flush");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_redaction_expansion() {
+    let mut out = io::stdout();
+    for _ in 0..14 {
+        out.write_all(b"https://u:p@h.io ").expect("write");
+    }
+    out.flush().expect("flush");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_flood_70mb() {
+    let mut out = io::stdout();
+    let block = vec![b'Z'; 65_536];
+    for _ in 0..1_200 {
+        if out.write_all(&block).is_err() {
+            break;
+        }
+    }
+    let _ = out.flush();
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_invalid_utf8() {
+    let mut out = io::stdout();
+    out.write_all(b"BIN_START").expect("write");
+    out.write_all(&[0xFF, 0xFE, 0x80, 0xC3, 0x28])
+        .expect("write");
+    out.write_all(b"BIN_END\n").expect("write");
+    out.flush().expect("flush");
+}

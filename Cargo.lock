@@ -19,6 +19,7 @@ dependencies = [
  "fs4",
  "parking_lot",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
