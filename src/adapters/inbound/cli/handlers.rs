@@ -14,8 +14,8 @@ use crate::core::ports::{CommandPort, LedgerStore, Projector, QueryPort};
 use crate::error::ArlogError;
 
 use super::args::{
-    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, ProveArgs, ReplayArgs, RevokeArgs,
-    StatusArgs, TailArgs, UnhaltArgs,
+    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, ProveArgs, ReplayArgs, ReportArgs,
+    RevokeArgs, StatusArgs, TailArgs, UnhaltArgs,
 };
 use super::workspace::{
     WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
@@ -156,6 +156,40 @@ pub(crate) fn handle_prove<WOut: Write>(
     }
 }
 
+fn render_markdown_report(rt: &WorkspaceRuntime, branch: &str) -> Result<String, ArlogError> {
+    validate_branch_name(branch)?;
+    let state = rt.query.get_state(branch)?;
+    let events = if state.halted {
+        Vec::new()
+    } else {
+        rt.store.read_all(branch)?
+    };
+    Ok(rt.projector.to_markdown_session(&state, &events))
+}
+
+pub(crate) fn handle_report<WOut: Write>(
+    args: ReportArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let markdown = render_markdown_report(rt, &branch)?;
+
+    if args.write {
+        let path = rt.store.write_session_markdown(&branch, &markdown)?;
+        if args.stdout {
+            let _ = write_out(stdout, &markdown)?;
+        } else {
+            let _ = writeln_out(stdout, &format!("Wrote {}", path.display()))?;
+        }
+        return Ok(EXIT_OK);
+    }
+
+    let _ = write_out(stdout, &markdown)?;
+    Ok(EXIT_OK)
+}
+
 pub(crate) fn handle_status<WOut: Write>(
     args: StatusArgs,
     rt: &WorkspaceRuntime,
@@ -166,13 +200,7 @@ pub(crate) fn handle_status<WOut: Write>(
     validate_branch_name(&branch)?;
 
     if args.write_session_md {
-        let state = rt.query.get_state(&branch)?;
-        let events = if state.halted {
-            Vec::new()
-        } else {
-            rt.store.read_all(&branch)?
-        };
-        let markdown = rt.projector.to_markdown_session(&state, &events);
+        let markdown = render_markdown_report(rt, &branch)?;
         let path = rt.store.write_session_markdown(&branch, &markdown)?;
         if args.markdown {
             let _ = write_out(stdout, &markdown)?;
@@ -191,13 +219,7 @@ pub(crate) fn handle_status<WOut: Write>(
     }
 
     if args.markdown {
-        let state = rt.query.get_state(&branch)?;
-        let events = if state.halted {
-            Vec::new()
-        } else {
-            rt.store.read_all(&branch)?
-        };
-        let md = rt.projector.to_markdown_session(&state, &events);
+        let md = render_markdown_report(rt, &branch)?;
         let _ = write_out(stdout, &md)?;
         return Ok(EXIT_OK);
     }

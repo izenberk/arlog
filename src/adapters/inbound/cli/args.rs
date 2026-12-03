@@ -33,8 +33,11 @@ pub enum Command {
     Goal(GoalArgs),
     /// Execute an allowlisted OS command to record an OS-verified Proof event
     Prove(ProveArgs),
-    /// Display the Human Control Dashboard, compact A2A handoff, or Markdown session log
+    /// Display the Human Control Dashboard, compact A2A handoff, or JSON state
     Status(StatusArgs),
+    /// Render full-fidelity human-readable Markdown report or write branch session.md
+    #[command(visible_alias = "md")]
+    Report(ReportArgs),
     /// Stream recent or live-followed ledger events
     Tail(TailArgs),
     /// Verify BLAKE3 cryptographic hash chain integrity from genesis
@@ -97,17 +100,28 @@ pub struct StatusArgs {
     #[arg(long, default_value_t = DEFAULT_HANDOFF_TAIL_LIMIT)]
     pub tail: usize,
 
-    /// Render full-fidelity Markdown session log to stdout
-    #[arg(long, conflicts_with_all = ["handoff", "json"])]
+    /// Render full-fidelity Markdown session log to stdout (deprecated; use `arlog report`)
+    #[arg(long, hide = true, conflicts_with_all = ["handoff", "json"])]
     pub markdown: bool,
 
-    /// Atomically materialize session.md inside the active branch directory
-    #[arg(long)]
+    /// Atomically materialize session.md inside the active branch directory (deprecated; use `arlog report --write`)
+    #[arg(long, hide = true)]
     pub write_session_md: bool,
 
     /// Emit raw SessionState as pretty JSON
     #[arg(long, conflicts_with_all = ["handoff", "markdown"])]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Atomically materialize session.md inside the active branch directory
+    #[arg(short = 'w', long)]
+    pub write: bool,
+
+    /// Stream rendered Markdown to stdout (default when --write is omitted; combines with --write)
+    #[arg(long)]
+    pub stdout: bool,
 }
 
 #[derive(Debug, Args)]

@@ -112,7 +112,8 @@ All commands accept global `--workspace <PATH>` and `--branch <NAME>` overrides 
 | `init` | `arlog init` | Initialize `.arlog/` and safely merge `.mcp.json` |
 | `goal` | `arlog goal "Ship v1.0"` | Record an `intent` event setting the active branch goal |
 | `prove` | `arlog prove --task t1 -- cargo test` | Run allowlisted OS command and record `Proof` (`--allow-red` exits `0` on `RED`) |
-| `status` | `arlog status` | Show Human Control Dashboard (`--handoff`, `--markdown`, `--write-session-md`, `--json`) |
+| `status` | `arlog status` | Show Human Control Dashboard (`--handoff`, `--json`) |
+| `report` | `arlog report` (alias: `md`) | Render full Markdown session log (`-w`/`--write` for `session.md`, `--stdout`) |
 | `tail` | `arlog tail -n 20 -f` | Stream recent or live-followed events (`--since-seq`, `--poll-ms`, `--json`) |
 | `verify` | `arlog verify` | Verify full BLAKE3 cryptographic hash chain integrity |
 | `replay` | `arlog replay --at 15` | Deterministically reconstruct `SessionState` at sequence `N` (`--json`) |
@@ -143,7 +144,7 @@ All commands accept global `--workspace <PATH>` and `--branch <NAME>` overrides 
         ├── meta.json                 # Branch ancestry (parent_branch, fork_seq, anchor_hash)
         ├── state.json                # Derived materialized snapshot + persistent SAE windows
         ├── events.jsonl              # Append-only SSOT event log (rotates to .partN.jsonl at 5 MB)
-        └── session.md                # Optional on-demand Markdown export (`status --write-session-md`)
+        └── session.md                # Optional on-demand Markdown export (`report --write`)
 ```
 
 ## Architecture & Verification

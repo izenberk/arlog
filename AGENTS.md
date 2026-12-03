@@ -31,3 +31,10 @@ Follow the installed global skills (`req-analyzer` -> `jit-spec` -> `spec-implem
 2. **Local-first & sync v1.0:** No networking/remote sync and no async runtime (`tokio`) in v1.0 (ADR-002).
 3. **Zero `unsafe` & RAII unwind:** Enforce `#![forbid(unsafe_code)]` and `panic = "unwind"` in `[profile.release]` (ADR-003) so lock and zeroize drop guards always execute.
 4. **MCP stdio purity:** In `arlog mcp`, `stdout` is strictly reserved for JSON-RPC 2.0 frames (diagnostics go to `stderr` only).
+
+## Execution Ledger (arlog)
+This repository uses `arlog` as the source of truth for execution state and verification.
+- Load and follow the `arlog-ops` global skill for all ledger operations.
+- Session Start: Read the latest handoff/dashboard projection before planning or editing code.
+- State Transitions: Record frozen briefs, locked specs, and settled architectural trade-offs.
+- Verification Gate: Run verification through the `arlog` verifier before marking any task complete, then update handoff state.

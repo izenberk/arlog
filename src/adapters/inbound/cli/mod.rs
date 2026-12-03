@@ -92,6 +92,7 @@ where
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
                 Command::Prove(a) => handlers::handle_prove(a, &rt, branch_override, stdout),
                 Command::Status(a) => handlers::handle_status(a, &rt, branch_override, stdout),
+                Command::Report(a) => handlers::handle_report(a, &rt, branch_override, stdout),
                 Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),
                 Command::Verify => handlers::handle_verify(&rt, branch_override, stdout),
                 Command::Replay(a) => handlers::handle_replay(a, &rt, branch_override, stdout),

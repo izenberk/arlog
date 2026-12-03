@@ -712,3 +712,250 @@ fn rt_med1_unhalt_rejects_mismatched_state_metadata_and_cli_bound_checks() {
     assert_eq!(code, EXIT_INTEGRITY, "stderr: {stderr}");
     assert!(stderr.contains("corrupt ledger"));
 }
+
+/// O8.1: `arlog report`, `arlog md`, and `arlog report --stdout` render identical sanitized Markdown
+/// without creating `session.md` or advancing `last_seq`.
+#[test]
+fn o8_report_and_md_alias_stdout_and_read_only() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, stderr) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    let (code, _, stderr) = exec_cli(dir.path(), &["goal", "Ship report command"]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let session_md = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/session.md");
+    let seq_before = rt.query.get_state("main").unwrap().last_seq;
+
+    let (code_rep, out_rep, err_rep) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code_rep, EXIT_OK, "stderr: {err_rep}");
+    assert!(err_rep.is_empty());
+    assert!(out_rep.contains("Ship report command"));
+
+    let (code_md, out_md, err_md) = exec_cli(dir.path(), &["md"]);
+    assert_eq!(code_md, EXIT_OK, "stderr: {err_md}");
+    assert!(err_md.is_empty());
+    assert_eq!(out_rep, out_md);
+
+    let (code_std, out_std, err_std) = exec_cli(dir.path(), &["report", "--stdout"]);
+    assert_eq!(code_std, EXIT_OK, "stderr: {err_std}");
+    assert!(err_std.is_empty());
+    assert_eq!(out_rep, out_std);
+
+    assert!(
+        !session_md.exists(),
+        "read-only report must not create session.md"
+    );
+    assert_eq!(rt.query.get_state("main").unwrap().last_seq, seq_before);
+}
+
+/// O8.2: `arlog report -w` / `arlog md --write` atomically writes `session.md` quietly (`Wrote <path>`),
+/// `--write --stdout` writes first then streams Markdown, and BrokenPipe still persists `session.md` with exit 0.
+#[test]
+fn o8_report_write_and_write_stdout_ordering() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Write session report"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let session_md = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/session.md");
+
+    let (code_plain, expected_md, _) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code_plain, EXIT_OK);
+
+    // `-w` writes session.md quietly and prints only `Wrote <path>`
+    let (code_w, out_w, err_w) = exec_cli(dir.path(), &["report", "-w"]);
+    assert_eq!(code_w, EXIT_OK, "stderr: {err_w}");
+    assert!(err_w.is_empty());
+    assert!(out_w.starts_with("Wrote "));
+    assert!(out_w.contains("session.md"));
+    assert_eq!(fs::read_to_string(&session_md).unwrap(), expected_md);
+
+    // Remove session.md, verify `md --write --stdout` writes file AND streams full Markdown
+    fs::remove_file(&session_md).unwrap();
+    let (code_ws, out_ws, err_ws) = exec_cli(dir.path(), &["md", "--write", "--stdout"]);
+    assert_eq!(code_ws, EXIT_OK, "stderr: {err_ws}");
+    assert!(err_ws.is_empty());
+    assert_eq!(out_ws, expected_md);
+    assert_eq!(fs::read_to_string(&session_md).unwrap(), expected_md);
+
+    // Remove session.md, verify BrokenPipe on `--write --stdout` still persists session.md atomically and exits 0
+    fs::remove_file(&session_md).unwrap();
+    let mut sink = BrokenPipeAfterLines {
+        max_lines: 0,
+        seen_lines: 0,
+        buf: Vec::new(),
+        ready_signal: None,
+    };
+    let mut err_buf = Vec::new();
+    let code_bp = run_cli(
+        ["arlog", "report", "--write", "--stdout"],
+        dir.path(),
+        &mut sink,
+        &mut err_buf,
+    );
+    assert_eq!(code_bp, EXIT_OK);
+    assert!(err_buf.is_empty());
+    assert_eq!(fs::read_to_string(&session_md).unwrap(), expected_md);
+}
+
+/// O8.3: `--branch <fork>` targets only the fork branch; invalid branch and unsupported `--out` exit 2.
+#[test]
+fn o8_report_branch_override_and_invalid_branch() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Main goal"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["fork", "--at", "1", "--name", "exp"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["--branch", "exp", "goal", "Fork goal"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let main_md = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/session.md");
+    let exp_md = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/exp/session.md");
+
+    let (code, out, err) = exec_cli(dir.path(), &["--branch", "exp", "md", "--write"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("branches/exp/session.md"));
+    assert!(!main_md.exists());
+    let exp_content = fs::read_to_string(&exp_md).unwrap();
+    assert!(exp_content.contains("Fork goal"));
+
+    // Path traversal branch rejected before store I/O with EXIT_USAGE (2)
+    let (code, _, err) = exec_cli(dir.path(), &["--branch", "../escape", "report"]);
+    assert_eq!(code, EXIT_USAGE, "stderr: {err}");
+
+    // Unsupported --out flag rejected at parse time with EXIT_USAGE (2)
+    let (code, _, err) = exec_cli(dir.path(), &["report", "--out", "/tmp/nope.md"]);
+    assert_eq!(code, EXIT_USAGE, "stderr: {err}");
+}
+
+/// O8.4: Halted branch renders Markdown header + `[HALTED]` banner with empty event list (exit 0).
+#[test]
+fn o8_report_halted_branch_diagnostics() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal 1"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal 2"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let seg_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/events.jsonl");
+    let raw = fs::read_to_string(&seg_path).unwrap();
+    fs::write(&seg_path, raw.replacen("Goal 2", "TAMPERED_2", 1)).unwrap();
+
+    // Trigger halt
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Goal 3"]);
+    assert_eq!(code, EXIT_INTEGRITY);
+
+    let (code, md_out, err) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(md_out.contains("HALTED"));
+
+    let (code, _, err) = exec_cli(dir.path(), &["md", "-w"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let session_md = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/session.md");
+    assert_eq!(fs::read_to_string(&session_md).unwrap(), md_out);
+}
+
+/// O8.5: `--help` lists `report` (alias `md`), `status --help` hides legacy flags,
+/// while legacy `status --markdown` / `--write-session-md` still match `arlog report` silently.
+#[test]
+fn o8_status_help_hides_legacy_markdown_flags_while_preserving_behavior() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Parity check"]);
+    assert_eq!(code, EXIT_OK);
+
+    let (code, top_help, _) = exec_cli(dir.path(), &["--help"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(top_help.contains("report"));
+    assert!(top_help.contains("md"));
+
+    let (code, status_help, _) = exec_cli(dir.path(), &["status", "--help"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(!status_help.contains("--markdown"));
+    assert!(!status_help.contains("--write-session-md"));
+
+    let (code_rep, rep_md, err_rep) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code_rep, EXIT_OK, "stderr: {err_rep}");
+
+    let (code_leg, leg_md, err_leg) = exec_cli(dir.path(), &["status", "--markdown"]);
+    assert_eq!(code_leg, EXIT_OK, "stderr: {err_leg}");
+    assert!(err_leg.is_empty());
+    assert_eq!(leg_md, rep_md);
+
+    let (code_leg_w, out_leg_w, err_leg_w) =
+        exec_cli(dir.path(), &["status", "--write-session-md"]);
+    assert_eq!(code_leg_w, EXIT_OK, "stderr: {err_leg_w}");
+    assert!(err_leg_w.is_empty());
+    assert!(out_leg_w.starts_with("Wrote "));
+}
+
+/// RT-O8: Uninitialized workspace exits `EXIT_ERROR` (1) and corrupt non-halted ledger exits `EXIT_INTEGRITY` (3).
+#[test]
+fn rt_o8_report_uninitialized_and_corrupt_non_halted() {
+    // 1. Uninitialized workspace fails closed with EXIT_ERROR (1) and writes nothing
+    let empty_dir = TempDir::new().unwrap();
+    let (code, stdout, stderr) = exec_cli(empty_dir.path(), &["report"]);
+    assert_eq!(code, EXIT_ERROR, "stderr: {stderr}");
+    assert!(stdout.is_empty());
+    assert!(!stderr.is_empty());
+    assert!(!empty_dir.path().join(".arlog").exists());
+
+    // 2. Corrupt events.jsonl on non-halted branch fails closed with EXIT_INTEGRITY (3)
+    let dir = TempDir::new().unwrap();
+    let (code, _, _) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "Integrity check"]);
+    assert_eq!(code, EXIT_OK);
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let seg_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/events.jsonl");
+    fs::write(&seg_path, "{corrupt-not-json\n").unwrap();
+
+    let (code, _, stderr) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code, EXIT_INTEGRITY, "stderr: {stderr}");
+    assert!(!stderr.is_empty());
+}
