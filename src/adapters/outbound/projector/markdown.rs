@@ -7,14 +7,18 @@ use super::sanitize::{
 };
 use super::{
     MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, a2h_intent_str,
-    authority_tier_str, proof_stage_str, security_violation_str, short_hash, sorted_pending_gates,
-    sorted_tasks, task_status_str, verification_badge,
+    authority_tier_str, format_display_ts, proof_stage_str, security_violation_str, short_hash,
+    sorted_pending_gates, sorted_tasks, task_status_str, verification_badge,
 };
 
 // Full-fidelity single-line ceiling for Markdown non-snippet fields (upstream max event is 64 KB).
 const MAX_MARKDOWN_FIELD_BYTES: usize = 65_536;
 
-pub(crate) fn render_markdown_session(state: &SessionState, events: &[Event]) -> String {
+pub(crate) fn render_markdown_session(
+    state: &SessionState,
+    events: &[Event],
+    display_tz_offset_secs: i32,
+) -> String {
     let mut out = String::with_capacity(2048);
 
     let session = sanitize_single_line(&state.session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -201,14 +205,19 @@ pub(crate) fn render_markdown_session(state: &SessionState, events: &[Event]) ->
     }
 
     for event in events {
-        render_event(&mut out, state, event);
+        render_event(&mut out, state, event, display_tz_offset_secs);
     }
 
     out
 }
 
-fn render_event(out: &mut String, state: &SessionState, event: &Event) {
-    let ts = sanitize_single_line(&event.ts, MAX_IDENTIFIER_DISPLAY_BYTES);
+fn render_event(
+    out: &mut String,
+    state: &SessionState,
+    event: &Event,
+    display_tz_offset_secs: i32,
+) {
+    let ts = format_display_ts(&event.ts, display_tz_offset_secs);
     let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
     let id = sanitize_single_line(&event.id, MAX_IDENTIFIER_DISPLAY_BYTES);
     let hash = short_hash(&event.hash);

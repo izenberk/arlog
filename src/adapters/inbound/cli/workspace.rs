@@ -10,7 +10,7 @@ use crate::adapters::outbound::filestore::{ARLOG_DIR_NAME, MAX_CONFIG_JSON_BYTES
 use crate::adapters::outbound::{
     Blake3Hasher, FileStore, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
 };
-use crate::core::domain::Config;
+use crate::core::domain::{Config, parse_tz_offset_secs};
 use crate::core::ports::LedgerStore;
 use crate::core::services::{CommandService, QueryService};
 use crate::error::ArlogError;
@@ -41,10 +41,18 @@ pub struct WorkspaceRuntime {
     clock: Arc<SystemClock>,
     hasher: Arc<Blake3Hasher>,
     config_digest: [u8; 32],
+    tz_override: Option<i32>,
 }
 
 impl WorkspaceRuntime {
     pub fn open(root: PathBuf) -> Result<Self, ArlogError> {
+        Self::open_with_tz_override(root, None)
+    }
+
+    pub fn open_with_tz_override(
+        root: PathBuf,
+        tz_override: Option<i32>,
+    ) -> Result<Self, ArlogError> {
         if !root.join(ARLOG_DIR_NAME).join("HEAD").is_file() {
             return Err(ArlogError::NotInitialized);
         }
@@ -59,8 +67,9 @@ impl WorkspaceRuntime {
 
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
         let (config, config_digest) = load_config_and_digest(&config_path)?;
+        let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
         let command = build_command_service(&root, &store, &clock, &hasher, config)?;
-        let projector = TextProjector::new();
+        let projector = TextProjector::with_tz_offset_secs(effective_tz);
         let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector);
 
         Ok(Self {
@@ -72,11 +81,12 @@ impl WorkspaceRuntime {
             clock,
             hasher,
             config_digest,
+            tz_override,
         })
     }
 
     /// Checks `.arlog/config.json` by bounded BLAKE3 content digest and rebuilds
-    /// the redactor, proof verifier, and command service when the file changes.
+    /// the redactor, proof verifier, command service, and display projector when the file changes.
     /// Fails closed on any I/O, size, parse, or validation error.
     pub fn reload_config_if_changed(&mut self) -> Result<bool, ArlogError> {
         let config_path = self.store.arlog_dir().join(CONFIG_FILE_NAME);
@@ -97,8 +107,16 @@ impl WorkspaceRuntime {
                 source,
             })?;
         config.validate()?;
+        let effective_tz =
+            resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
         self.command =
             build_command_service(&self.root, &self.store, &self.clock, &self.hasher, config)?;
+        self.projector = TextProjector::with_tz_offset_secs(effective_tz);
+        self.query = QueryService::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.hasher),
+            self.projector,
+        );
         self.config_digest = digest;
         Ok(true)
     }
@@ -111,6 +129,19 @@ impl WorkspaceRuntime {
                 Ok(default_branch)
             }
         }
+    }
+}
+
+fn resolve_effective_tz_offset(
+    tz_override: Option<i32>,
+    config_tz: Option<&str>,
+) -> Result<i32, ArlogError> {
+    if let Some(secs) = tz_override {
+        return Ok(secs);
+    }
+    match config_tz {
+        Some(spec) => parse_tz_offset_secs(spec),
+        None => Ok(0),
     }
 }
 

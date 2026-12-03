@@ -87,7 +87,7 @@ fn o1_empty_state_and_determinism() {
 /// stale red proof downgrade, pending gates, decisions, SAE alerts, and strict ASCII purity.
 #[test]
 fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "fix-retry");
     state.parent_branch = Some("main".to_owned());
     state.fork_seq = Some(10);
@@ -209,7 +209,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
 /// O3: Halted branch prominence across all 3 views, even under extreme saturation.
 #[test]
 fn o3_halted_branch_banner_survives_saturation() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     state.halted = true;
     state.halt_reason = Some("mid-log hash mismatch at seq 42\x1b[31m\nfake: ok".to_owned());
@@ -254,7 +254,7 @@ fn o3_halted_branch_banner_survives_saturation() {
 /// O4: Anti-spoofing sanitization across all three views.
 #[test]
 fn o4_anti_spoofing_sanitization_all_views() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     state.current_goal = Some(
         "\x1b[32m[PROVEN]\x1b[0m \x1b]8;;https://evil.example\x07click\x1b]8;;\x07\rFAKE [PROVEN]\u{202E}\0\nstatus: COMPLETED\n"
@@ -326,7 +326,7 @@ fn o4_anti_spoofing_sanitization_all_views() {
 /// O5: Dynamic Markdown fencing + full rendering of all 9 EventDetail variants.
 #[test]
 fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let state = SessionState::new_root("2026-12-02-001", "main");
 
     let events = vec![
@@ -461,7 +461,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
 /// superseded decision omission, newest-delta survival in caller order, and UTF-8 truncation.
 #[test]
 fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     // Multi-byte Thai goal > 256 bytes
     state.current_goal = Some("ก".repeat(120));
@@ -593,7 +593,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
 /// O7: Unsorted & cross-branch events + end-to-end QueryService::get_handoff wiring.
 #[test]
 fn o7_unsorted_cross_branch_and_query_service_integration() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let state = SessionState::new_root("2026-12-02-001", "main");
 
     let e_late = make_event(
@@ -647,7 +647,7 @@ fn o7_unsorted_cross_branch_and_query_service_integration() {
         Arc::clone(&hasher),
         verifier,
     );
-    let query = QueryService::new(Arc::clone(&store), hasher, TextProjector);
+    let query = QueryService::new(Arc::clone(&store), hasher, TextProjector::new());
 
     cmd.init_workspace().unwrap();
     cmd.set_goal("main", Zeroizing::new("Verify projector wiring".to_owned()))
@@ -667,7 +667,7 @@ fn o7_unsorted_cross_branch_and_query_service_integration() {
 /// enforces <= 16 KB strictly and preserves exact kept + omitted == total accounting per section.
 #[test]
 fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     state.current_goal = Some("Extreme saturation audit".to_owned());
 
@@ -770,7 +770,7 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
 /// must neither blind/swallow subsequent legitimate text nor leak sequence payloads.
 #[test]
 fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     state.current_goal = Some(
         "\x1b]0;title\u{009C}VISIBLE_GOAL \u{009D}8;;https://evil.example\x07CLICK\u{009D}8;;\x07 \u{0090}dcs_payload\u{009C}AFTER_DCS"
@@ -830,7 +830,7 @@ fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
 /// paired with Completed + Proof evidence, or Tier-1 AgentRecorded waiver).
 #[test]
 fn rt_med1_tampered_unverified_proof_and_tier1_waiver_render_unverified() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
 
     // Tampered 1: Completed with Proof { seq: 10 }, but latest_proof_seq == Some(10) is unverified/RED
@@ -887,7 +887,7 @@ fn rt_med1_tampered_unverified_proof_and_tier1_waiver_render_unverified() {
 /// RT-MED-2: Markdown State Summary includes ### Decisions counts (and _None._ when empty).
 #[test]
 fn rt_med2_markdown_state_summary_includes_decision_counts() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let empty_state = SessionState::new_root("2026-12-02-001", "main");
     let empty_md = projector.to_markdown_session(&empty_state, &[]);
     assert!(empty_md.contains("### Decisions\n_None._"));
@@ -938,7 +938,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
 /// forks, halts, and saturation obeys strict YAML 1.2 scalar & structural invariants.
 #[test]
 fn rt_med3_handoff_structural_yaml_invariants() {
-    let projector = TextProjector;
+    let projector = TextProjector::new();
     let mut state = SessionState::new_root("2026-12-02-001", "main");
     state.parent_branch = Some("parent\"\\branch".to_owned());
     state.fork_seq = Some(4);
@@ -1006,4 +1006,90 @@ fn rt_med3_handoff_structural_yaml_invariants() {
             );
         }
     }
+}
+
+/// Slice 11 O1: `parse_tz_offset_secs` accepts strict valid offsets and rejects invalid strings.
+#[test]
+fn o1_parse_tz_offset_valid_and_invalid_matrix() {
+    use arlog::core::domain::parse_tz_offset_secs;
+
+    assert_eq!(parse_tz_offset_secs("UTC").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("utc").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("Z").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("z").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("+00:00").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("-00:00").unwrap(), 0);
+    assert_eq!(parse_tz_offset_secs("+07:00").unwrap(), 7 * 3_600);
+    assert_eq!(parse_tz_offset_secs("+05:30").unwrap(), 5 * 3_600 + 1_800);
+    assert_eq!(parse_tz_offset_secs("+05:45").unwrap(), 5 * 3_600 + 2_700);
+    assert_eq!(parse_tz_offset_secs("+14:00").unwrap(), 14 * 3_600);
+    assert_eq!(parse_tz_offset_secs("-12:00").unwrap(), -12 * 3_600);
+    assert_eq!(
+        parse_tz_offset_secs("-03:30").unwrap(),
+        -(3 * 3_600 + 1_800)
+    );
+
+    for bad in [
+        "",
+        "07:00",
+        "+7:00",
+        "+0700",
+        "+07:60",
+        "+14:01",
+        "-12:01",
+        "+99:00",
+        "Asia/Bangkok",
+        "+07:00\n",
+        "+07:0a",
+    ] {
+        assert!(
+            parse_tz_offset_secs(bad).is_err(),
+            "expected error for invalid tz `{bad}`"
+        );
+    }
+}
+
+/// Slice 11 O2: `TextProjector::with_tz_offset_secs` converts UTC timestamps across tail,
+/// Markdown, and compact handoff (including year rollover) and sanitizes malformed timestamps safely.
+#[test]
+fn o2_projector_converts_tail_markdown_and_handoff_with_rollover() {
+    let projector = TextProjector::with_tz_offset_secs(7 * 3_600);
+    let state = SessionState::new_root("2026-12-31-001", "main");
+
+    let mut ev = make_event(
+        1,
+        "main",
+        "dev",
+        EventDetail::Intent {
+            goal: "New Year rollover".to_owned(),
+        },
+    );
+    ev.ts = "2026-12-31T20:30:00Z".to_owned();
+
+    let mut bad_ev = make_event(
+        2,
+        "main",
+        "dev",
+        EventDetail::Rationale {
+            decision: "Fallback".to_owned(),
+            reason: "Malformed ts".to_owned(),
+        },
+    );
+    bad_ev.ts = "not-a-date\x1b[31m-ts".to_owned();
+
+    let line = projector.format_event_line(&ev);
+    assert!(line.contains("[2027-01-01T03:30:00+07:00]"), "line: {line}");
+
+    let md = projector.to_markdown_session(&state, &[ev.clone(), bad_ev.clone()]);
+    assert!(md.contains("(2027-01-01T03:30:00+07:00)"), "md: {md}");
+    assert!(md.contains("not-a-date-ts"), "md fallback sanitized: {md}");
+    assert!(!md.contains('\x1b'));
+
+    let handoff = projector.to_compact_handoff(&state, &[ev, bad_ev]);
+    assert!(
+        handoff.contains("ts: \"2027-01-01T03:30:00+07:00\""),
+        "handoff: {handoff}"
+    );
+    assert!(handoff.contains("not-a-date-ts"));
+    assert!(!handoff.contains('\x1b'));
 }

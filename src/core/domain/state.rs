@@ -8,7 +8,7 @@ use crate::core::domain::bounds::{
     GENESIS_HASH, LOCK_TIMEOUT_SECS, LOG_ROTATION_BYTES, MAX_ALLOWLIST_RULES,
     MAX_ARG_PREFIXES_PER_RULE, MAX_ID_BYTES, MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES,
     MAX_PROOF_TIMEOUT_SECS, MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW, SAE_WINDOW_SECS,
-    SCHEMA_VERSION_V1, validate_branch_name, validate_identifier,
+    SCHEMA_VERSION_V1, parse_tz_offset_secs, validate_branch_name, validate_identifier,
 };
 use crate::core::domain::event::{
     A2HIntent, AuthorityTier, CompletionEvidence, ProofStage, SecurityViolation, TaskStatus,
@@ -214,6 +214,8 @@ pub struct Config {
     pub custom_redact_patterns: Vec<String>,
     pub lock_timeout_secs: u64,
     pub log_rotation_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_tz: Option<String>,
 }
 
 impl Default for Config {
@@ -224,6 +226,7 @@ impl Default for Config {
             custom_redact_patterns: Vec::new(),
             lock_timeout_secs: LOCK_TIMEOUT_SECS,
             log_rotation_bytes: LOG_ROTATION_BYTES,
+            display_tz: None,
         }
     }
 }
@@ -270,6 +273,9 @@ impl Config {
         }
         for rule in &self.allowlist {
             validate_allowlist_rule(rule)?;
+        }
+        if let Some(tz) = &self.display_tz {
+            parse_tz_offset_secs(tz)?;
         }
         Ok(())
     }

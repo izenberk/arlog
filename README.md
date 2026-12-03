@@ -4,7 +4,7 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools and sessions).
 
-## Highlights (v1.1.1)
+## Highlights (v1.1.2)
 
 - **Proof-Gated Completion:** Agents cannot mark a task `COMPLETED` from self-reported `tool_call` output. Completion requires either an **OS-verified `GREEN` proof** executed directly by `arlog` (`verified_by_os: true`, no shell wrappers) or an explicit **Tier-2 `HumanCli` proof waiver**.
 - **Two-Tier Human Authority (A2H):** MCP agents operate strictly at Tier 1 (`AgentRecorded`)—they can submit blocking `AUTHORIZE` / `ESCALATE` gates and record soft decisions, but only a human at the CLI (Tier 2 `HumanCli`) can set top-level goals, approve blocking gates, issue waivers, revoke decisions, fork branches, or un-halt corrupt ledgers.
@@ -22,13 +22,13 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
 - Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v1.1.1` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v1.1.2` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v1.1.1
+cargo install --git https://github.com/izenberk/arlog --tag v1.1.2
 
 # Or build from a local clone
 cargo build --release
@@ -63,7 +63,8 @@ Proof execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`,
   ],
   "custom_redact_patterns": [],
   "lock_timeout_secs": 5,
-  "log_rotation_bytes": 5242880
+  "log_rotation_bytes": 5242880,
+  "display_tz": "+07:00"
 }
 ```
 
@@ -105,7 +106,7 @@ Add a short instruction to your project's `AGENTS.md` / `CLAUDE.md`:
 
 ## CLI Reference (Tier 2 `HumanCli`)
 
-All commands accept global `--workspace <PATH>` and `--branch <NAME>` overrides (otherwise `.arlog/` is discovered upward up to 64 directories).
+All commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <OFFSET>` overrides (e.g. `--tz +07:00`, or `ARLOG_TZ=+07:00`, or `"display_tz"` in `.arlog/config.json`; storage always remains canonical UTC `Z`). Otherwise `.arlog/` is discovered upward up to 64 directories.
 
 | Command | Example | Description |
 | :--- | :--- | :--- |

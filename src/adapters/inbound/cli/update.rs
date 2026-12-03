@@ -467,6 +467,7 @@ pub(crate) fn handle_update<WOut: Write>(
     args: UpdateArgs,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
+    tz_flag: Option<&str>,
     stdout: &mut WOut,
 ) -> Result<u8, UpdateError> {
     if workspace_override.is_some() {
@@ -477,6 +478,11 @@ pub(crate) fn handle_update<WOut: Write>(
     if branch_override.is_some() {
         return Err(UpdateError::Usage(
             "`--branch` cannot be specified with `update`".to_owned(),
+        ));
+    }
+    if tz_flag.is_some() {
+        return Err(UpdateError::Usage(
+            "`--tz` cannot be specified with `update`".to_owned(),
         ));
     }
 

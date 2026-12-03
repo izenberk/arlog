@@ -8,7 +8,7 @@ use crate::core::domain::{
 use super::sanitize::{sanitize_single_line, yaml_quote};
 use super::{
     MAX_HANDOFF_BYTES, MAX_HANDOFF_MODIFIED_FILES, MAX_IDENTIFIER_DISPLAY_BYTES,
-    MAX_SINGLE_LINE_BYTES, a2h_intent_str, authority_tier_str, proof_stage_str,
+    MAX_SINGLE_LINE_BYTES, a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str,
     security_violation_str, short_hash, sorted_pending_gates, sorted_tasks, task_status_str,
     verification_badge,
 };
@@ -20,7 +20,11 @@ const RESERVE_TASKS: usize = 48; // "tasks: []\n" + "tasks_omitted: <u64>\n"
 const RESERVE_DECISIONS: usize = 108; // "decisions: []\n" + superseded + omitted
 const RESERVE_DELTA_EVENTS: usize = 64; // "delta_events: []\n" + "delta_events_omitted: <u64>\n"
 
-pub(crate) fn render_compact_handoff(state: &SessionState, delta: &[Event]) -> String {
+pub(crate) fn render_compact_handoff(
+    state: &SessionState,
+    delta: &[Event],
+    display_tz_offset_secs: i32,
+) -> String {
     let mut out = String::with_capacity(2048);
 
     // Tier 0: Mandatory Header (never evicted, strictly bounded < 2.5 KB)
@@ -108,7 +112,7 @@ pub(crate) fn render_compact_handoff(state: &SessionState, delta: &[Event]) -> S
     }
 
     // Tier 5: Delta Events (pack newest first within remaining budget, emit in caller order)
-    append_delta_events(&mut out, state, delta);
+    append_delta_events(&mut out, state, delta, display_tz_offset_secs);
 
     out
 }
@@ -239,7 +243,12 @@ fn append_budgeted_list<T, I, F>(
     }
 }
 
-fn append_delta_events(out: &mut String, state: &SessionState, delta: &[Event]) {
+fn append_delta_events(
+    out: &mut String,
+    state: &SessionState,
+    delta: &[Event],
+    display_tz_offset_secs: i32,
+) {
     if delta.is_empty() {
         let line = "delta_events: []\n";
         if out.len().saturating_add(line.len()) <= MAX_HANDOFF_BYTES {
@@ -255,7 +264,7 @@ fn append_delta_events(out: &mut String, state: &SessionState, delta: &[Event]) 
 
     // Pack newest-to-oldest so recent context survives under budget pressure.
     for (rev_idx, event) in delta.iter().rev().enumerate() {
-        let entry = format_delta_event(state, event);
+        let entry = format_delta_event(state, event, display_tz_offset_secs);
         let remaining_older = total.saturating_sub(rev_idx.saturating_add(1));
         let omitted_reserve = if remaining_older > 0 {
             omitted_line_len("delta_events_omitted", remaining_older)
@@ -428,16 +437,13 @@ fn format_decision_entry(decision: &RecordedDecision) -> String {
     out
 }
 
-fn format_delta_event(state: &SessionState, event: &Event) -> String {
+fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_secs: i32) -> String {
     let mut out = String::new();
     let actor = yaml_quote(&sanitize_single_line(
         &event.actor,
         MAX_IDENTIFIER_DISPLAY_BYTES,
     ));
-    let ts = yaml_quote(&sanitize_single_line(
-        &event.ts,
-        MAX_IDENTIFIER_DISPLAY_BYTES,
-    ));
+    let ts = yaml_quote(&format_display_ts(&event.ts, display_tz_offset_secs));
 
     let _ = writeln!(out, "  - seq: {}", event.seq);
     let _ = writeln!(

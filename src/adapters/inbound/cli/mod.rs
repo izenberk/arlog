@@ -10,6 +10,7 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 
+use crate::core::domain::parse_tz_offset_secs;
 use crate::error::ArlogError;
 
 use args::{Cli, Command};
@@ -73,26 +74,41 @@ where
 
     let workspace_override = cli.workspace.as_deref();
     let branch_override = cli.branch.as_deref();
+    let tz_flag = cli.tz.as_deref();
 
     let result = match cli.command {
-        Command::Init(init_args) => {
-            handlers::handle_init(init_args, cwd, workspace_override, branch_override, stdout)
-        }
-        Command::Mcp => {
-            return handlers::handle_mcp(
-                cwd,
-                workspace_override,
-                branch_override,
-                stdin,
-                stdout,
-                stderr,
-            );
-        }
+        Command::Init(init_args) => handlers::handle_init(
+            init_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+        ),
+        Command::Mcp => match resolve_cli_or_env_tz(tz_flag) {
+            Ok(tz_override) => {
+                return handlers::handle_mcp(
+                    cwd,
+                    workspace_override,
+                    branch_override,
+                    tz_override,
+                    stdin,
+                    stdout,
+                    stderr,
+                );
+            }
+            Err(err) => {
+                let code = map_error_to_exit_code(&err);
+                let _ = writeln!(stderr, "error: {err}");
+                return code;
+            }
+        },
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,
                 workspace_override,
                 branch_override,
+                tz_flag,
                 stdout,
             ) {
                 Ok(code) => code,
@@ -102,7 +118,9 @@ where
                 }
             };
         }
-        other => match handlers::open_runtime(cwd, workspace_override) {
+        other => match resolve_cli_or_env_tz(tz_flag)
+            .and_then(|tz_override| handlers::open_runtime(cwd, workspace_override, tz_override))
+        {
             Ok(rt) => match other {
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
                 Command::Prove(a) => handlers::handle_prove(a, &rt, branch_override, stdout),
@@ -132,6 +150,19 @@ where
             code
         }
     }
+}
+
+fn resolve_cli_or_env_tz(cli_tz: Option<&str>) -> Result<Option<i32>, ArlogError> {
+    if let Some(spec) = cli_tz {
+        return parse_tz_offset_secs(spec).map(Some);
+    }
+    if let Ok(env_val) = std::env::var("ARLOG_TZ") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return parse_tz_offset_secs(trimmed).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub fn map_error_to_exit_code(err: &ArlogError) -> u8 {

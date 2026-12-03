@@ -53,12 +53,19 @@ pub(crate) fn handle_init<WOut: Write>(
     cwd: &Path,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
+    tz_flag: Option<&str>,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     if branch_override.is_some() {
         return Err(ArlogError::InvalidInput {
             field: "branch",
             reason: "`--branch` cannot be specified with `init`",
+        });
+    }
+    if tz_flag.is_some() {
+        return Err(ArlogError::InvalidInput {
+            field: "tz",
+            reason: "`--tz` cannot be specified with `init`",
         });
     }
 
@@ -507,6 +514,7 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
     cwd: &Path,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
+    tz_override: Option<i32>,
     stdin: RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
@@ -519,13 +527,21 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
             return EXIT_ERROR;
         }
     };
-    crate::adapters::inbound::mcp::serve_mcp(root, branch_override, stdin, stdout, stderr)
+    crate::adapters::inbound::mcp::serve_mcp_with_tz(
+        root,
+        branch_override,
+        tz_override,
+        stdin,
+        stdout,
+        stderr,
+    )
 }
 
 pub(crate) fn open_runtime(
     cwd: &Path,
     workspace_override: Option<&Path>,
+    tz_override: Option<i32>,
 ) -> Result<WorkspaceRuntime, ArlogError> {
     let root = discover_workspace_root(cwd, workspace_override)?;
-    WorkspaceRuntime::open(root)
+    WorkspaceRuntime::open_with_tz_override(root, tz_override)
 }

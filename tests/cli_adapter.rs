@@ -959,3 +959,79 @@ fn rt_o8_report_uninitialized_and_corrupt_non_halted() {
     assert_eq!(code, EXIT_INTEGRITY, "stderr: {stderr}");
     assert!(!stderr.is_empty());
 }
+
+/// Slice 11 O3 & O4: `display_tz` in `config.json`, `--tz` override precedence, UTC storage
+/// integrity, invalid offset rejection, and `WorkspaceRuntime::reload_config_if_changed()` hot-reload.
+#[test]
+fn o9_display_tz_config_flag_hot_reload_and_utc_storage() {
+    let dir = TempDir::new().unwrap();
+
+    // `--tz` rejected on `init` and `update` with EXIT_USAGE (2)
+    let (code, _, err) = exec_cli(dir.path(), &["--tz", "+07:00", "init"]);
+    assert_eq!(code, EXIT_USAGE, "stderr: {err}");
+    let (code, _, err) = exec_cli(dir.path(), &["--tz", "+07:00", "update", "--check"]);
+    assert_eq!(code, EXIT_USAGE, "stderr: {err}");
+
+    let (code, _, err) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let (code, _, err) = exec_cli(dir.path(), &["goal", "Timezone display check"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    // Configure `"display_tz": "+07:00"` in `.arlog/config.json`
+    let config_path = dir.path().join(".arlog/config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    cfg["display_tz"] = Value::String("+07:00".to_owned());
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    // Text views show +07:00
+    let (code, tail_out, err) = exec_cli(dir.path(), &["tail", "-n", "5"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(tail_out.contains("+07:00]"), "tail: {tail_out}");
+
+    let (code, rep_out, err) = exec_cli(dir.path(), &["report"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(rep_out.contains("+07:00)"), "report: {rep_out}");
+
+    let (code, ho_out, err) = exec_cli(dir.path(), &["status", "--handoff"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(ho_out.contains("+07:00\""), "handoff: {ho_out}");
+
+    // Machine JSON output keeps raw stored UTC (`Z`) and hash chain stays verified
+    let (code, tail_json, err) = exec_cli(dir.path(), &["tail", "-n", "5", "--json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let ev: Event = serde_json::from_str(tail_json.trim()).unwrap();
+    assert!(
+        ev.ts.ends_with('Z'),
+        "stored event ts must stay UTC: {}",
+        ev.ts
+    );
+    let (code, _, err) = exec_cli(dir.path(), &["verify"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    // `--tz -05:00` overrides config.json `+07:00`
+    let (code, override_out, err) = exec_cli(dir.path(), &["--tz", "-05:00", "tail", "-n", "5"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(override_out.contains("-05:00]"), "override: {override_out}");
+
+    // Invalid `--tz` rejected with EXIT_USAGE (2)
+    let (code, _, _) = exec_cli(dir.path(), &["--tz", "+99:00", "tail"]);
+    assert_eq!(code, EXIT_USAGE);
+
+    // Hot-reload picks up new `display_tz` in `WorkspaceRuntime` without reopening
+    let mut rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    assert_eq!(rt.projector.tz_offset_secs(), 7 * 3_600);
+    cfg["display_tz"] = Value::String("+09:00".to_owned());
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    assert!(rt.reload_config_if_changed().unwrap());
+    assert_eq!(rt.projector.tz_offset_secs(), 9 * 3_600);
+    let ho_reloaded = rt.query.get_handoff("main", 5).unwrap();
+    assert!(
+        ho_reloaded.contains("+09:00\""),
+        "reloaded handoff: {ho_reloaded}"
+    );
+
+    // Invalid `display_tz` in config.json fails closed on reload
+    cfg["display_tz"] = Value::String("Asia/Bangkok".to_owned());
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    assert!(rt.reload_config_if_changed().is_err());
+}

@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub branch: Option<String>,
 
+    /// Display timezone offset (e.g. +07:00, -05:00, UTC; overrides ARLOG_TZ and config.json)
+    #[arg(long, global = true, allow_hyphen_values = true)]
+    pub tz: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }

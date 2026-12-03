@@ -34,5 +34,28 @@ where
     WOut: Write,
     WErr: Write,
 {
-    server::run_server(workspace_root, initial_branch, stdin, stdout, stderr)
+    serve_mcp_with_tz(workspace_root, initial_branch, None, stdin, stdout, stderr)
+}
+
+pub fn serve_mcp_with_tz<R, WOut, WErr>(
+    workspace_root: PathBuf,
+    initial_branch: Option<&str>,
+    tz_override: Option<i32>,
+    stdin: R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8
+where
+    R: BufRead,
+    WOut: Write,
+    WErr: Write,
+{
+    server::run_server_with_tz(
+        workspace_root,
+        initial_branch,
+        tz_override,
+        stdin,
+        stdout,
+        stderr,
+    )
 }

@@ -64,9 +64,10 @@ enum WriteOutcome {
     IoError(io::Error),
 }
 
-pub fn run_server<R, WOut, WErr>(
+pub fn run_server_with_tz<R, WOut, WErr>(
     workspace_root: PathBuf,
     initial_branch: Option<&str>,
+    tz_override: Option<i32>,
     mut stdin: R,
     stdout: &mut WOut,
     stderr: &mut WErr,
@@ -76,7 +77,7 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let mut rt = match WorkspaceRuntime::open(workspace_root) {
+    let mut rt = match WorkspaceRuntime::open_with_tz_override(workspace_root, tz_override) {
         Ok(rt) => rt,
         Err(err) => {
             let _ = writeln!(

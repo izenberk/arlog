@@ -22,6 +22,9 @@ pub const MAX_ALLOWLIST_RULES: usize = 128;
 pub const MAX_ARG_PREFIXES_PER_RULE: usize = 32;
 pub const MAX_REDACT_PATTERNS: usize = 64;
 pub const MAX_PATTERN_BYTES: usize = 256;
+pub const MIN_TZ_OFFSET_SECS: i32 = -43_200; // -12:00
+pub const MAX_TZ_OFFSET_SECS: i32 = 50_400; // +14:00
+pub const MAX_TZ_STRING_BYTES: usize = 6;
 
 const RESERVED_DEVICE_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -116,4 +119,67 @@ pub fn validate_serialized_event_size(bytes: &[u8]) -> Result<(), ArlogError> {
         });
     }
     Ok(())
+}
+
+/// Parses a strict fixed UTC display timezone offset (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`)
+/// into signed whole seconds. Pure ASCII validation with zero external dependencies.
+pub fn parse_tz_offset_secs(spec: &str) -> Result<i32, ArlogError> {
+    if spec.is_empty() || spec.len() > MAX_TZ_STRING_BYTES || spec.chars().any(char::is_control) {
+        return Err(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "must be `UTC`, `Z`, or `±HH:MM` within -12:00..=+14:00",
+        });
+    }
+    if spec.eq_ignore_ascii_case("UTC") || spec.eq_ignore_ascii_case("Z") {
+        return Ok(0);
+    }
+
+    let bytes = spec.as_bytes();
+    if bytes.len() != 6 || bytes[3] != b':' {
+        return Err(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "must be `UTC`, `Z`, or `±HH:MM` within -12:00..=+14:00",
+        });
+    }
+    let sign: i32 = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => {
+            return Err(ArlogError::InvalidInput {
+                field: "display_tz",
+                reason: "offset must start with `+` or `-` (expected `±HH:MM`)",
+            });
+        }
+    };
+    if !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+        || !bytes[5].is_ascii_digit()
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "offset hours and minutes must be two ASCII digits each (`±HH:MM`)",
+        });
+    }
+    let hours = i32::from(bytes[1] - b'0') * 10 + i32::from(bytes[2] - b'0');
+    let mins = i32::from(bytes[4] - b'0') * 10 + i32::from(bytes[5] - b'0');
+    if mins > 59 {
+        return Err(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "offset minutes must be between 00 and 59",
+        });
+    }
+    let total = sign
+        .checked_mul(hours * 3_600 + mins * 60)
+        .ok_or(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "offset arithmetic overflow",
+        })?;
+    if !(MIN_TZ_OFFSET_SECS..=MAX_TZ_OFFSET_SECS).contains(&total) {
+        return Err(ArlogError::InvalidInput {
+            field: "display_tz",
+            reason: "offset must be within -12:00..=+14:00",
+        });
+    }
+    Ok(if total == 0 { 0 } else { total })
 }

@@ -5,6 +5,9 @@ mod sanitize;
 
 use std::cmp::Ordering;
 
+use time::format_description::well_known::Rfc3339;
+use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
+
 use crate::core::domain::{
     A2HIntent, AuthorityTier, CompletionEvidence, Event, PendingHumanGate, ProofStage,
     SecurityViolation, SessionState, TaskRecord, TaskStatus,
@@ -21,11 +24,25 @@ pub const MAX_HANDOFF_MODIFIED_FILES: usize = 8;
 pub const SHORT_HASH_DISPLAY_LEN: usize = 12;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct TextProjector;
+pub struct TextProjector {
+    display_tz_offset_secs: i32,
+}
 
 impl TextProjector {
     pub const fn new() -> Self {
-        Self
+        Self {
+            display_tz_offset_secs: 0,
+        }
+    }
+
+    pub const fn with_tz_offset_secs(offset_secs: i32) -> Self {
+        Self {
+            display_tz_offset_secs: offset_secs,
+        }
+    }
+
+    pub const fn tz_offset_secs(&self) -> i32 {
+        self.display_tz_offset_secs
     }
 
     /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
@@ -33,7 +50,7 @@ impl TextProjector {
         use crate::core::domain::EventDetail;
         use sanitize::sanitize_single_line;
 
-        let ts = sanitize_single_line(&event.ts, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let ts = format_display_ts(&event.ts, self.display_tz_offset_secs);
         let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
         let branch = sanitize_single_line(&event.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
 
@@ -185,16 +202,113 @@ impl TextProjector {
 
 impl Projector for TextProjector {
     fn to_markdown_session(&self, state: &SessionState, events: &[Event]) -> String {
-        markdown::render_markdown_session(state, events)
+        markdown::render_markdown_session(state, events, self.display_tz_offset_secs)
     }
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
-        handoff::render_compact_handoff(state, delta)
+        handoff::render_compact_handoff(state, delta, self.display_tz_offset_secs)
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {
         dashboard::render_dashboard(state)
     }
+}
+
+/// Converts a stored RFC 3339 UTC timestamp string to the configured fixed display offset.
+/// When `offset_secs == 0` or the stored string is non-standard, returns the sanitized raw string.
+pub(crate) fn format_display_ts(raw_ts: &str, offset_secs: i32) -> String {
+    if offset_secs == 0 {
+        return sanitize::sanitize_single_line(raw_ts, MAX_IDENTIFIER_DISPLAY_BYTES);
+    }
+    if let Ok(target_offset) = UtcOffset::from_whole_seconds(offset_secs)
+        && let Some(dt) = parse_rfc3339_timestamp(raw_ts.trim())
+        && let Ok(formatted) = dt.to_offset(target_offset).format(&Rfc3339)
+    {
+        return sanitize::sanitize_single_line(&formatted, MAX_IDENTIFIER_DISPLAY_BYTES);
+    }
+    sanitize::sanitize_single_line(raw_ts, MAX_IDENTIFIER_DISPLAY_BYTES)
+}
+
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 9 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_rfc3339_timestamp(s: &str) -> Option<OffsetDateTime> {
+    // Expected: YYYY-MM-DDTHH:MM:SS[.<frac>](Z|z|±HH:MM)
+    let b = s.as_bytes();
+    if b.len() < 20 || b.len() > MAX_IDENTIFIER_DISPLAY_BYTES {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+
+    let year = i32::try_from(parse_ascii_u32(b.get(0..4)?)?).ok()?;
+    let month_u8 = u8::try_from(parse_ascii_u32(b.get(5..7)?)?).ok()?;
+    let day = u8::try_from(parse_ascii_u32(b.get(8..10)?)?).ok()?;
+    let hour = u8::try_from(parse_ascii_u32(b.get(11..13)?)?).ok()?;
+    let minute = u8::try_from(parse_ascii_u32(b.get(14..16)?)?).ok()?;
+    let second = u8::try_from(parse_ascii_u32(b.get(17..19)?)?).ok()?;
+
+    let mut idx = 19usize;
+    let mut nanos: u32 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while let Some(&ch) = b.get(idx) {
+            if ch.is_ascii_digit() {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let frac_len = idx.saturating_sub(frac_start);
+        if frac_len == 0 {
+            return None;
+        }
+        let usable = frac_len.min(9);
+        let mut val = parse_ascii_u32(b.get(frac_start..frac_start + usable)?)?;
+        for _ in usable..9 {
+            val = val.checked_mul(10)?;
+        }
+        nanos = val;
+    }
+
+    let tz_bytes = b.get(idx..)?;
+    let src_offset_secs: i32 = match tz_bytes {
+        [b'Z'] | [b'z'] => 0,
+        [sign_b @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let h = i32::try_from(parse_ascii_u32(&[*h1, *h2])?).ok()?;
+            let m = i32::try_from(parse_ascii_u32(&[*m1, *m2])?).ok()?;
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let total = h * 3_600 + m * 60;
+            if *sign_b == b'-' { -total } else { total }
+        }
+        _ => return None,
+    };
+
+    let month = Month::try_from(month_u8).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms_nano(hour, minute, second, nanos).ok()?;
+    let offset = UtcOffset::from_whole_seconds(src_offset_secs).ok()?;
+    Some(OffsetDateTime::new_in_offset(date, time, offset))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
