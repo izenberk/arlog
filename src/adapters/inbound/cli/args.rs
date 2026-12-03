@@ -56,6 +56,8 @@ pub enum Command {
     Unhalt(UnhaltArgs),
     /// Run the daemonless stdio JSON-RPC 2.0 MCP server
     Mcp,
+    /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -239,4 +241,23 @@ pub struct UnhaltArgs {
     /// Actor recorded on the remediation event
     #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
     pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Pin a specific release tag (e.g. v1.1.1); defaults to latest GitHub Release
+    #[arg(long)]
+    pub version: Option<String>,
+
+    /// Check current vs. target version without downloading or modifying files
+    #[arg(long, conflicts_with_all = ["force", "install_dir"])]
+    pub check: bool,
+
+    /// Reinstall even if already running the target version
+    #[arg(long)]
+    pub force: bool,
+
+    /// Override destination directory instead of replacing the running binary path
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
 }

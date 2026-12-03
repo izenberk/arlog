@@ -1,5 +1,6 @@
 pub mod args;
 mod handlers;
+pub mod update;
 pub mod workspace;
 
 use std::ffi::OsString;
@@ -87,6 +88,20 @@ where
                 stderr,
             );
         }
+        Command::Update(update_args) => {
+            return match update::handle_update(
+                update_args,
+                workspace_override,
+                branch_override,
+                stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    err.exit_code()
+                }
+            };
+        }
         other => match handlers::open_runtime(cwd, workspace_override) {
             Ok(rt) => match other {
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
@@ -103,7 +118,7 @@ where
                 }
                 Command::Revoke(a) => handlers::handle_revoke(a, &rt, branch_override, stdout),
                 Command::Unhalt(a) => handlers::handle_unhalt(a, &rt, branch_override, stdout),
-                Command::Init(_) | Command::Mcp => unreachable!(),
+                Command::Init(_) | Command::Mcp | Command::Update(_) => unreachable!(),
             },
             Err(err) => Err(err),
         },

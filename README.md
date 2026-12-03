@@ -4,7 +4,7 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools and sessions).
 
-## Highlights (v1.0.0)
+## Highlights (v1.1.1)
 
 - **Proof-Gated Completion:** Agents cannot mark a task `COMPLETED` from self-reported `tool_call` output. Completion requires either an **OS-verified `GREEN` proof** executed directly by `arlog` (`verified_by_os: true`, no shell wrappers) or an explicit **Tier-2 `HumanCli` proof waiver**.
 - **Two-Tier Human Authority (A2H):** MCP agents operate strictly at Tier 1 (`AgentRecorded`)—they can submit blocking `AUTHORIZE` / `ESCALATE` gates and record soft decisions, but only a human at the CLI (Tier 2 `HumanCli`) can set top-level goals, approve blocking gates, issue waivers, revoke decisions, fork branches, or un-halt corrupt ledgers.
@@ -22,13 +22,13 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
 - Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v1.0.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v1.1.1` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v1.0.0
+cargo install --git https://github.com/izenberk/arlog --tag v1.1.1
 
 # Or build from a local clone
 cargo build --release
@@ -123,6 +123,7 @@ All commands accept global `--workspace <PATH>` and `--branch <NAME>` overrides 
 | `revoke` | `arlog revoke --seq 12 --reason "Superseded"` | Supersede/revoke a prior decision (Tier 2 only) |
 | `unhalt` | `arlog unhalt --reason "Restored clean log"` | Re-verify full chain under exclusive lock and clear halted state |
 | `mcp` | `arlog mcp` | Run the daemonless stdio JSON-RPC 2.0 MCP server |
+| `update` | `arlog update` | Check (`--check`) or install (`--version <TAG>`, `--force`, `--install-dir <DIR>`) a SHA-256 verified release |
 
 ### Exit Codes
 
