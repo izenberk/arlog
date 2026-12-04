@@ -125,6 +125,10 @@ pub struct TaskRecord {
     pub latest_rationale_seq: Option<u64>,
     pub modified_files: Vec<String>,
     pub attempts: u32,
+    #[serde(default)]
+    pub failed_proofs: u32,
+    #[serde(default)]
+    pub last_updated_seq: u64,
     pub last_error: Option<String>,
     pub completion_evidence: Option<CompletionEvidence>,
 }
@@ -149,6 +153,8 @@ pub struct RecordedDecision {
     pub session_id: String,
     pub is_proof_waiver: bool,
     pub superseded_by: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

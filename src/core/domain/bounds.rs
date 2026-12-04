@@ -22,6 +22,7 @@ pub const MAX_ALLOWLIST_RULES: usize = 128;
 pub const MAX_ARG_PREFIXES_PER_RULE: usize = 32;
 pub const MAX_REDACT_PATTERNS: usize = 64;
 pub const MAX_PATTERN_BYTES: usize = 256;
+pub const MAX_DECISION_SUMMARY_BYTES: usize = 256;
 pub const MIN_TZ_OFFSET_SECS: i32 = -43_200; // -12:00
 pub const MAX_TZ_OFFSET_SECS: i32 = 50_400; // +14:00
 pub const MAX_TZ_STRING_BYTES: usize = 6;
@@ -182,4 +183,35 @@ pub fn parse_tz_offset_secs(spec: &str) -> Result<i32, ArlogError> {
         });
     }
     Ok(if total == 0 { 0 } else { total })
+}
+
+/// Truncates a trimmed summary string cleanly on a UTF-8 character boundary to at most `max_bytes`.
+/// Returns `None` when the trimmed input is empty or `max_bytes == 0`.
+pub fn truncate_utf8_summary(input: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return trimmed
+            .get(..end)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = trimmed.get(..end).unwrap_or("");
+    let mut out = String::with_capacity(prefix.len().saturating_add(3));
+    out.push_str(prefix);
+    out.push_str("...");
+    Some(out)
 }

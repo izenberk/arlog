@@ -117,6 +117,10 @@ pub struct StatusArgs {
     /// Emit raw SessionState as pretty JSON
     #[arg(long, conflicts_with_all = ["handoff", "markdown"])]
     pub json: bool,
+
+    /// Show all historical completed tasks in the dashboard (disables recent-5 window)
+    #[arg(long, conflicts_with_all = ["handoff", "markdown", "json"])]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]

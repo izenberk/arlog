@@ -1,4 +1,5 @@
-use crate::core::domain::event::{AuthorityTier, Event, EventDetail, TaskStatus};
+use crate::core::domain::bounds::{MAX_DECISION_SUMMARY_BYTES, truncate_utf8_summary};
+use crate::core::domain::event::{AuthorityTier, Event, EventDetail, ProofStage, TaskStatus};
 use crate::core::domain::state::{PendingHumanGate, RecordedDecision, SessionState, TaskRecord};
 
 fn default_task_record() -> TaskRecord {
@@ -10,6 +11,8 @@ fn default_task_record() -> TaskRecord {
         latest_rationale_seq: None,
         modified_files: Vec::new(),
         attempts: 0,
+        failed_proofs: 0,
+        last_updated_seq: 0,
         last_error: None,
         completion_evidence: None,
     }
@@ -40,6 +43,10 @@ impl SessionState {
                 record.latest_proof_stage = Some(*stage);
                 record.latest_proof_verified = *verified_by_os && *exit_code == 0;
                 record.attempts = record.attempts.saturating_add(1);
+                if *stage == ProofStage::Red || *exit_code != 0 {
+                    record.failed_proofs = record.failed_proofs.saturating_add(1);
+                }
+                record.last_updated_seq = event.seq;
                 if *exit_code != 0 {
                     record.last_error = Some(format!("proof `{cmd}` failed (exit {exit_code})"));
                 } else {
@@ -57,6 +64,7 @@ impl SessionState {
                     .entry(task.clone())
                     .or_insert_with(default_task_record);
                 record.status = *status;
+                record.last_updated_seq = event.seq;
                 if *status == TaskStatus::Completed {
                     record.completion_evidence = *evidence;
                 }
@@ -92,11 +100,13 @@ impl SessionState {
                     if record.status != TaskStatus::Completed {
                         record.status = TaskStatus::Blocked;
                     }
+                    record.last_updated_seq = event.seq;
                 }
             }
             EventDetail::HumanDecision {
                 request_id,
                 task,
+                decision,
                 authority_tier,
                 session_id,
                 supersedes_seq,
@@ -113,6 +123,7 @@ impl SessionState {
                         session_id: session_id.clone(),
                         is_proof_waiver: *is_proof_waiver,
                         superseded_by: None,
+                        summary: truncate_utf8_summary(decision, MAX_DECISION_SUMMARY_BYTES),
                     },
                 );
                 if let Some(sup_seq) = supersedes_seq
@@ -134,6 +145,7 @@ impl SessionState {
                             && record.status == TaskStatus::Blocked
                         {
                             record.status = TaskStatus::InProgress;
+                            record.last_updated_seq = event.seq;
                         }
                     }
                 }

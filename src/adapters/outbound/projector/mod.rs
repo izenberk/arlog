@@ -18,9 +18,12 @@ pub use sanitize::TRUNCATION_SUFFIX;
 
 pub const MAX_HANDOFF_BYTES: usize = 16_384;
 pub const MAX_SINGLE_LINE_BYTES: usize = 256;
+pub const MAX_HANDOFF_DELTA_FIELD_BYTES: usize = 512;
 pub const MAX_IDENTIFIER_DISPLAY_BYTES: usize = 128;
 pub const MAX_MARKDOWN_PROOF_SNIPPET_BYTES: usize = 16_384;
 pub const MAX_HANDOFF_MODIFIED_FILES: usize = 8;
+pub const MAX_HANDOFF_COMPLETED_TASKS: usize = 5;
+pub const MAX_DASHBOARD_COMPLETED_TASKS: usize = 5;
 pub const SHORT_HASH_DISPLAY_LEN: usize = 12;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,6 +46,14 @@ impl TextProjector {
 
     pub const fn tz_offset_secs(&self) -> i32 {
         self.display_tz_offset_secs
+    }
+
+    pub fn to_dashboard_with_options(
+        &self,
+        state: &SessionState,
+        show_all_completed: bool,
+    ) -> String {
+        dashboard::render_dashboard(state, show_all_completed)
     }
 
     /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
@@ -210,7 +221,7 @@ impl Projector for TextProjector {
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {
-        dashboard::render_dashboard(state)
+        self.to_dashboard_with_options(state, false)
     }
 }
 
@@ -359,15 +370,57 @@ pub(crate) fn task_priority_rank(status: TaskStatus) -> u8 {
     }
 }
 
+pub(crate) fn task_recency_seq(record: &TaskRecord) -> u64 {
+    record
+        .last_updated_seq
+        .max(record.latest_proof_seq.unwrap_or(0))
+}
+
 pub(crate) fn sorted_tasks(state: &SessionState) -> Vec<(&str, &TaskRecord)> {
     let mut items: Vec<(&str, &TaskRecord)> =
         state.tasks.iter().map(|(k, v)| (k.as_str(), v)).collect();
     items.sort_by(|(name_a, rec_a), (name_b, rec_b)| {
         task_priority_rank(rec_a.status)
             .cmp(&task_priority_rank(rec_b.status))
+            .then_with(|| {
+                if rec_a.status == TaskStatus::Completed {
+                    task_recency_seq(rec_b).cmp(&task_recency_seq(rec_a))
+                } else {
+                    Ordering::Equal
+                }
+            })
             .then_with(|| name_a.cmp(name_b))
     });
     items
+}
+
+pub(crate) fn windowed_tasks(
+    state: &SessionState,
+    max_completed: Option<usize>,
+) -> (Vec<(&str, &TaskRecord)>, usize) {
+    let all = sorted_tasks(state);
+    let Some(limit) = max_completed else {
+        return (all, 0);
+    };
+
+    let mut visible = Vec::with_capacity(all.len());
+    let mut completed_seen = 0usize;
+    let mut archived_completed = 0usize;
+
+    for (name, rec) in all {
+        if rec.status == TaskStatus::Completed {
+            if completed_seen < limit {
+                visible.push((name, rec));
+                completed_seen = completed_seen.saturating_add(1);
+            } else {
+                archived_completed = archived_completed.saturating_add(1);
+            }
+        } else {
+            visible.push((name, rec));
+        }
+    }
+
+    (visible, archived_completed)
 }
 
 pub(crate) fn sorted_pending_gates(state: &SessionState) -> Vec<&PendingHumanGate> {

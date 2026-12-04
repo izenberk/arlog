@@ -242,7 +242,18 @@ pub(crate) fn handle_status<WOut: Write>(
         return Ok(EXIT_OK);
     }
 
-    let dashboard = rt.projector.to_dashboard(&state);
+    let mut dashboard = rt.projector.to_dashboard_with_options(&state, args.all);
+    if !state.halted
+        && let Ok(Some(md_seq)) = rt.store.session_markdown_last_seq(&branch)
+        && md_seq < state.last_seq
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            dashboard,
+            "\n[Report Notice]\n  session.md is stale (at seq #{md_seq}, ledger at #{}); run 'arlog report --write' to refresh",
+            state.last_seq
+        );
+    }
     let _ = write_out(stdout, &dashboard)?;
     Ok(EXIT_OK)
 }

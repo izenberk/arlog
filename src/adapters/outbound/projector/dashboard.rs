@@ -4,12 +4,12 @@ use crate::core::domain::{CompletionEvidence, ProofStage, SessionState};
 
 use super::sanitize::sanitize_single_line;
 use super::{
-    MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES, VerificationBadge, a2h_intent_str,
-    authority_tier_str, proof_stage_str, security_violation_str, short_hash, sorted_pending_gates,
-    sorted_tasks, task_status_str, verification_badge,
+    MAX_DASHBOARD_COMPLETED_TASKS, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
+    VerificationBadge, a2h_intent_str, authority_tier_str, proof_stage_str, security_violation_str,
+    short_hash, sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
 };
 
-pub(crate) fn render_dashboard(state: &SessionState) -> String {
+pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -> String {
     let mut out = String::with_capacity(1024);
 
     let session = sanitize_single_line(&state.session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -59,8 +59,13 @@ pub(crate) fn render_dashboard(state: &SessionState) -> String {
     // [Tasks]
     let _ = writeln!(out);
     let _ = writeln!(out, "[Tasks]");
-    let tasks = sorted_tasks(state);
-    if tasks.is_empty() {
+    let max_completed = if show_all_completed {
+        None
+    } else {
+        Some(MAX_DASHBOARD_COMPLETED_TASKS)
+    };
+    let (tasks, archived_completed) = windowed_tasks(state, max_completed);
+    if tasks.is_empty() && archived_completed == 0 {
         let _ = writeln!(out, "  (none)");
     } else {
         for (name, record) in tasks {
@@ -71,7 +76,11 @@ pub(crate) fn render_dashboard(state: &SessionState) -> String {
 
             let proof_summary = format_proof_summary(record, badge);
             let _ = writeln!(out, "    Proof    : {proof_summary}");
-            let _ = writeln!(out, "    Attempts : {}", record.attempts);
+            let _ = writeln!(
+                out,
+                "    Proofs   : {} ({} failed)",
+                record.attempts, record.failed_proofs
+            );
 
             if let Some(err) = &record.last_error {
                 let safe_err = sanitize_single_line(err, MAX_SINGLE_LINE_BYTES);
@@ -87,6 +96,12 @@ pub(crate) fn render_dashboard(state: &SessionState) -> String {
                     .collect();
                 let _ = writeln!(out, "    Files    : {}", files.join(", "));
             }
+        }
+        if archived_completed > 0 {
+            let _ = writeln!(
+                out,
+                "  ... ({archived_completed} older completed tasks archived; run 'arlog status --all' to view all)"
+            );
         }
     }
 
@@ -172,6 +187,12 @@ pub(crate) fn render_dashboard(state: &SessionState) -> String {
                 let _ = write!(out, " task={safe_task}");
             }
             let _ = writeln!(out);
+            if let Some(summary) = &decision.summary {
+                let safe_summary = sanitize_single_line(summary, MAX_SINGLE_LINE_BYTES);
+                if !safe_summary.is_empty() {
+                    let _ = writeln!(out, "    Summary  : {safe_summary}");
+                }
+            }
         }
     }
 

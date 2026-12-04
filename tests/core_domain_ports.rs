@@ -473,6 +473,8 @@ fn o7_root_and_fork_state_initialization() {
             latest_rationale_seq: Some(9),
             modified_files: vec!["src/worker.rs".to_owned()],
             attempts: 1,
+            failed_proofs: 1,
+            last_updated_seq: 10,
             last_error: Some("timeout".to_owned()),
             completion_evidence: None,
         },
@@ -499,6 +501,7 @@ fn o7_root_and_fork_state_initialization() {
             session_id: "2026-10-21-001".to_owned(),
             is_proof_waiver: true,
             superseded_by: None,
+            summary: Some("Waived docs proof".to_owned()),
         },
     );
     root.sae_windows.insert(
@@ -1177,4 +1180,138 @@ fn rt_med2_fork_validation_rejects_missing_or_mismatched_seq() {
             ..
         })
     ));
+}
+
+/// Slice 12 O1: Reducer tracks `failed_proofs`, `last_updated_seq`, UTF-8 bounded decision `summary`,
+/// and legacy v1 `state.json` lacking the new fields deserializes cleanly via defaults.
+#[test]
+fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
+    use arlog::core::domain::MAX_DECISION_SUMMARY_BYTES;
+
+    let mut state = SessionState::new_root("2026-12-04-001", "main");
+
+    let red_ev = Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G0001".to_owned(),
+        seq: 1,
+        ts: "2026-12-04T10:00:00Z".to_owned(),
+        session: "2026-12-04-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: "arlog-verifier".to_owned(),
+        prev_hash: GENESIS_HASH.to_owned(),
+        hash: "1".repeat(64),
+        detail: EventDetail::Proof {
+            task: "slice-12".to_owned(),
+            cmd: "cargo test".to_owned(),
+            exit_code: 101,
+            stage: ProofStage::Red,
+            output_snippet: "failed".to_owned(),
+            verified_by_os: true,
+        },
+    };
+    state.apply_event(&red_ev);
+
+    let green_ev = Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G0002".to_owned(),
+        seq: 2,
+        ts: "2026-12-04T10:01:00Z".to_owned(),
+        session: "2026-12-04-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: "arlog-verifier".to_owned(),
+        prev_hash: "1".repeat(64),
+        hash: "2".repeat(64),
+        detail: EventDetail::Proof {
+            task: "slice-12".to_owned(),
+            cmd: "cargo test".to_owned(),
+            exit_code: 0,
+            stage: ProofStage::Green,
+            output_snippet: "ok".to_owned(),
+            verified_by_os: true,
+        },
+    };
+    state.apply_event(&green_ev);
+
+    let rec = state.tasks.get("slice-12").expect("task present");
+    assert_eq!(rec.attempts, 2);
+    assert_eq!(rec.failed_proofs, 1);
+    assert_eq!(rec.last_updated_seq, 2);
+
+    // Multi-byte UTF-8 decision > 256 bytes truncates cleanly on char boundary
+    let long_thai_decision = "ก".repeat(120); // 360 bytes
+    let dec_ev = Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G0003".to_owned(),
+        seq: 3,
+        ts: "2026-12-04T10:02:00Z".to_owned(),
+        session: "2026-12-04-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: "dev".to_owned(),
+        prev_hash: "2".repeat(64),
+        hash: "3".repeat(64),
+        detail: EventDetail::HumanDecision {
+            request_id: None,
+            task: Some("slice-12".to_owned()),
+            decision: long_thai_decision,
+            rationale: "Keep UTF-8 safe".to_owned(),
+            authority_tier: AuthorityTier::HumanCli,
+            session_id: "2026-12-04-001".to_owned(),
+            supersedes_seq: None,
+            is_proof_waiver: false,
+        },
+    };
+    state.apply_event(&dec_ev);
+
+    let dec = state.decisions.get(&3).expect("decision present");
+    let summary = dec.summary.as_deref().expect("summary stored");
+    assert!(summary.len() <= MAX_DECISION_SUMMARY_BYTES);
+    assert!(summary.ends_with("..."));
+
+    // Legacy v1 state.json missing `failed_proofs`, `last_updated_seq`, and `summary`
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "session_id": "2026-12-02-001",
+        "branch": "main",
+        "parent_branch": null,
+        "fork_seq": null,
+        "anchor_hash": "GENESIS",
+        "last_seq": 10,
+        "last_hash": "abc",
+        "current_goal": "Legacy check",
+        "tasks": {
+            "legacy-task": {
+                "status": "COMPLETED",
+                "latest_proof_seq": 9,
+                "latest_proof_stage": "GREEN",
+                "latest_proof_verified": true,
+                "latest_rationale_seq": null,
+                "modified_files": [],
+                "attempts": 5,
+                "last_error": null,
+                "completion_evidence": { "kind": "proof", "seq": 9 }
+            }
+        },
+        "pending_gates": {},
+        "decisions": {
+            "3": {
+                "seq": 3,
+                "request_id": null,
+                "task": null,
+                "authority_tier": "AGENT_RECORDED",
+                "session_id": "2026-12-02-001",
+                "is_proof_waiver": false,
+                "superseded_by": null
+            }
+        },
+        "sae_windows": {},
+        "halted": false,
+        "halt_reason": null
+    }"#;
+    let parsed: SessionState =
+        serde_json::from_str(legacy_json).expect("legacy v1 state.json must deserialize");
+    let legacy_task = parsed.tasks.get("legacy-task").unwrap();
+    assert_eq!(legacy_task.attempts, 5);
+    assert_eq!(legacy_task.failed_proofs, 0);
+    assert_eq!(legacy_task.last_updated_seq, 0);
+    assert_eq!(parsed.decisions.get(&3).unwrap().summary, None);
 }

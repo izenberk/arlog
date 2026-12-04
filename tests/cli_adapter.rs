@@ -1035,3 +1035,145 @@ fn o9_display_tz_config_flag_hot_reload_and_utc_storage() {
     fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     assert!(rt.reload_config_if_changed().is_err());
 }
+
+/// Slice 12 O4: `arlog status --all` disables completed-task windowing, rejects conflicting flags
+/// with `EXIT_USAGE`, and CLI `arlog status` warns on stale `session.md` without polluting JSON/handoff.
+#[test]
+fn o10_cli_status_all_flag_and_stale_session_md_notice() {
+    use arlog::core::domain::{AuthorityTier, CompletionEvidence, EventDetail, TaskStatus};
+
+    let dir = TempDir::new().unwrap();
+    let (code, _, err) = exec_cli(dir.path(), &["init"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    // Reject `--all` combined with `--handoff` or `--json`
+    let (code, _, _) = exec_cli(dir.path(), &["status", "--all", "--handoff"]);
+    assert_eq!(code, EXIT_USAGE);
+    let (code, _, _) = exec_cli(dir.path(), &["status", "--all", "--json"]);
+    assert_eq!(code, EXIT_USAGE);
+
+    // Record a Tier-2 governance decision whose summary must appear in dashboard & handoff
+    let (code, _, err) = exec_cli(
+        dir.path(),
+        &[
+            "decide",
+            "--decision",
+            "Waive test tasks",
+            "--rationale",
+            "Deterministic status windowing test",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    for i in 1..=7u32 {
+        let task = format!("completed-task-{i:02}");
+        let waiver_ev = rt
+            .command
+            .record_human_decision(
+                "main",
+                "dev",
+                arlog::core::domain::HumanDecisionInput {
+                    request_id: None,
+                    task: Some(task.clone()),
+                    decision: zeroize::Zeroizing::new(format!("Waive {task}")),
+                    rationale: zeroize::Zeroizing::new("Test fixture".to_owned()),
+                    authority_tier: AuthorityTier::HumanCli,
+                    supersedes_seq: None,
+                    is_proof_waiver: true,
+                },
+            )
+            .unwrap();
+        rt.command
+            .append_event(
+                "main",
+                "agent-test",
+                AuthorityTier::AgentRecorded,
+                EventDetail::StateUpdate {
+                    task,
+                    status: TaskStatus::Completed,
+                    evidence: Some(CompletionEvidence::HumanWaiver {
+                        decision_seq: waiver_ev.seq,
+                    }),
+                    note: Some(format!("Finished task {i}")),
+                },
+            )
+            .unwrap();
+    }
+
+    // Default `arlog status` shows newest 5 completed tasks + archived count (2) + decision summary
+    let (code, dash_default, err) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(dash_default.contains("- completed-task-07 [COMPLETED]"));
+    assert!(dash_default.contains("- completed-task-03 [COMPLETED]"));
+    assert!(!dash_default.contains("- completed-task-01 [COMPLETED]"));
+    assert!(dash_default.contains("2 older completed tasks archived"));
+    assert!(dash_default.contains("Summary  : Waive test tasks"));
+    assert!(!dash_default.contains("[Report Notice]"));
+
+    // `arlog status --all` shows all 7 completed tasks and no archived footer
+    let (code, dash_all, err) = exec_cli(dir.path(), &["status", "--all"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(dash_all.contains("- completed-task-01 [COMPLETED]"));
+    assert!(dash_all.contains("- completed-task-07 [COMPLETED]"));
+    assert!(!dash_all.contains("older completed tasks archived"));
+
+    // Write session.md at current seq (#15) -> fresh, no stale notice
+    let (code, _, err) = exec_cli(dir.path(), &["report", "--write"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let (code, dash_fresh, err) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(!dash_fresh.contains("[Report Notice]"));
+
+    // Advance ledger to seq #16 -> `arlog status` warns stale session.md, while `--json` and `--handoff` stay clean
+    let (code, _, err) = exec_cli(dir.path(), &["goal", "Advance past session.md"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    let (code, dash_stale, err) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(
+        dash_stale.contains("[Report Notice]"),
+        "expected stale notice: {dash_stale}"
+    );
+    assert!(dash_stale.contains("at seq #15, ledger at #16"));
+
+    let (code, status_json, err) = exec_cli(dir.path(), &["status", "--json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(!status_json.contains("[Report Notice]"));
+    assert!(serde_json::from_str::<Value>(&status_json).is_ok());
+
+    let (code, status_ho, err) = exec_cli(dir.path(), &["status", "--handoff"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(!status_ho.contains("[Report Notice]"));
+    assert!(status_ho.contains("completed_tasks_archived: 2\n"));
+    assert!(status_ho.contains("summary: \"Waive test tasks\""));
+
+    // Refresh via `arlog report --write` -> stale notice clears
+    let (code, _, err) = exec_cli(dir.path(), &["report", "--write"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let (code, dash_refreshed, err) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(!dash_refreshed.contains("[Report Notice]"));
+
+    // Symlinked session.md is safely ignored without failing `arlog status`
+    #[cfg(unix)]
+    {
+        let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+        let md_path = dir
+            .path()
+            .join(".arlog/sessions")
+            .join(&session_id)
+            .join("branches/main/session.md");
+        let outside = dir.path().join("outside-target.md");
+        fs::write(&outside, "- **Last Seq:** `1`\n").unwrap();
+        fs::remove_file(&md_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &md_path).unwrap();
+
+        let (code, dash_sym, err) = exec_cli(dir.path(), &["status"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(
+            !dash_sym.contains("[Report Notice]"),
+            "symlinked session.md must be ignored"
+        );
+    }
+}

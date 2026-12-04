@@ -180,6 +180,52 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         Ok(target)
     }
 
+    /// Reads at most the first 1,024 bytes of a regular-file `session.md` in `branch`
+    /// and extracts its recorded `Last Seq` header, ignoring missing files and symlinks.
+    pub fn session_markdown_last_seq(&self, branch: &str) -> Result<Option<u64>, ArlogError> {
+        const MAX_SESSION_MD_HEADER_READ_BYTES: u64 = 1_024;
+        const LAST_SEQ_PREFIX: &str = "- **Last Seq:** `";
+
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let target = self.branch_dir(&head.session_id, branch).join("session.md");
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+        if !meta.file_type().is_file() {
+            return Ok(None);
+        }
+
+        let Ok(file) = fs::File::open(&target) else {
+            return Ok(None);
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(None);
+        }
+        let mut buf = Vec::with_capacity(MAX_SESSION_MD_HEADER_READ_BYTES as usize);
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_SESSION_MD_HEADER_READ_BYTES),
+            &mut buf,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+
+        let header = String::from_utf8_lossy(&buf);
+        for line in header.lines() {
+            if let Some(rest) = line.strip_prefix(LAST_SEQ_PREFIX)
+                && let Some(num_str) = rest.split('`').next()
+                && let Ok(seq) = num_str.parse::<u64>()
+            {
+                return Ok(Some(seq));
+            }
+        }
+        Ok(Some(0))
+    }
+
     fn derive_initial_session_id(&self) -> String {
         let ts = self.clock.utc_rfc3339();
         let date_prefix = ts.get(..10).unwrap_or("session");

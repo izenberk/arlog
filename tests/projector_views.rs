@@ -42,6 +42,8 @@ fn task_record(status: TaskStatus) -> TaskRecord {
         latest_rationale_seq: None,
         modified_files: Vec::new(),
         attempts: 0,
+        failed_proofs: 0,
+        last_updated_seq: 0,
         last_error: None,
         completion_evidence: None,
     }
@@ -117,6 +119,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: true,
             superseded_by: None,
+            summary: None,
         },
     );
     let mut waived = task_record(TaskStatus::Completed);
@@ -134,6 +137,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: true,
             superseded_by: Some(17),
+            summary: None,
         },
     );
     state.decisions.insert(
@@ -146,6 +150,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: false,
             superseded_by: None,
+            summary: None,
         },
     );
     let mut revoked = task_record(TaskStatus::Completed);
@@ -500,6 +505,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 session_id: "2026-12-02-001".to_owned(),
                 is_proof_waiver: false,
                 superseded_by: Some(seq + 100),
+                summary: None,
             },
         );
     }
@@ -514,6 +520,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 session_id: "2026-12-02-001".to_owned(),
                 is_proof_waiver: false,
                 superseded_by: None,
+                summary: None,
             },
         );
     }
@@ -551,16 +558,17 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
     assert!(!handoff.contains(secret_marker));
     // UTF-8 multi-byte goal truncated cleanly with suffix
     assert!(handoff.contains(TRUNCATION_SUFFIX));
-    // Urgent tasks come first before completed tasks
+    // Urgent tasks come first before newest completed tasks (windowed to K=5)
     let blocked_pos = handoff.find("z-blocked-urgent").unwrap();
     let failed_pos = handoff.find("y-failed-urgent").unwrap();
     let in_prog_pos = handoff.find("x-in-progress").unwrap();
-    let completed_pos = handoff.find("completed-0000").unwrap();
+    let completed_pos = handoff.find("completed-0399").unwrap();
     assert!(blocked_pos < failed_pos);
     assert!(failed_pos < in_prog_pos);
     assert!(in_prog_pos < completed_pos);
-    // Omission counters emitted
-    assert!(handoff.contains("tasks_omitted: "));
+    assert!(!handoff.contains("completed-0000"));
+    // Archived completed & superseded decision counters emitted
+    assert!(handoff.contains("completed_tasks_archived: 395\n"));
     assert!(handoff.contains("decisions_superseded_omitted: 50\n"));
 
     // Separate check when tasks fit but delta events overflow: newest delta survive in caller order.
@@ -701,6 +709,7 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
                 session_id: "2026-12-02-001".to_owned(),
                 is_proof_waiver: false,
                 superseded_by: None,
+                summary: None,
             },
         );
     }
@@ -757,7 +766,13 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
     assert!(gates_omitted > 0);
 
     let (tasks_kept, tasks_omitted) = count_section("tasks", "tasks_omitted");
-    assert_eq!(tasks_kept + tasks_omitted, 5_000);
+    let tasks_archived = handoff
+        .lines()
+        .find_map(|line| line.strip_prefix("completed_tasks_archived: "))
+        .map(|val| val.parse::<usize>().expect("valid archived integer"))
+        .unwrap_or(0);
+    assert_eq!(tasks_kept + tasks_omitted + tasks_archived, 5_000);
+    assert_eq!(tasks_archived, 4_995);
 
     let (dec_kept, dec_omitted) = count_section("decisions", "decisions_omitted");
     assert_eq!(dec_kept + dec_omitted, 500);
@@ -859,6 +874,7 @@ fn rt_med1_tampered_unverified_proof_and_tier1_waiver_render_unverified() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: true,
             superseded_by: None,
+            summary: None,
         },
     );
     let mut tampered_waiver = task_record(TaskStatus::Completed);
@@ -903,6 +919,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: true,
             superseded_by: None,
+            summary: None,
         },
     );
     state.decisions.insert(
@@ -915,6 +932,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: false,
             superseded_by: Some(3),
+            summary: None,
         },
     );
     state.decisions.insert(
@@ -927,6 +945,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             session_id: "2026-12-02-001".to_owned(),
             is_proof_waiver: false,
             superseded_by: None,
+            summary: None,
         },
     );
 
@@ -1092,4 +1111,140 @@ fn o2_projector_converts_tail_markdown_and_handoff_with_rollover() {
     );
     assert!(handoff.contains("not-a-date-ts"));
     assert!(!handoff.contains('\x1b'));
+}
+
+/// Slice 12 O2: Completed-task windowing orders completed tasks newest-first, preserves all active
+/// tasks, reports archived count, and `to_dashboard_with_options(..., true)` disables windowing.
+#[test]
+fn o2_windowing_orders_completed_newest_first_and_preserves_active() {
+    let projector = TextProjector::new();
+    let mut state = SessionState::new_root("2026-12-04-001", "main");
+
+    state.tasks.insert(
+        "active-pending".to_owned(),
+        task_record(TaskStatus::Pending),
+    );
+    state.tasks.insert(
+        "active-inprog".to_owned(),
+        task_record(TaskStatus::InProgress),
+    );
+
+    for i in 1..=8u64 {
+        let mut rec = task_record(TaskStatus::Completed);
+        rec.attempts = 3;
+        rec.failed_proofs = if i == 8 { 1 } else { 0 };
+        rec.last_updated_seq = i * 10;
+        rec.latest_proof_seq = Some(i * 10 - 1);
+        rec.latest_proof_stage = Some(ProofStage::Green);
+        rec.latest_proof_verified = true;
+        rec.completion_evidence = Some(CompletionEvidence::Proof { seq: i * 10 - 1 });
+        state.tasks.insert(format!("done-{i:02}"), rec);
+    }
+
+    let handoff = projector.to_compact_handoff(&state, &[]);
+    assert!(handoff.contains("active-inprog"));
+    assert!(handoff.contains("active-pending"));
+    // 5 newest completed tasks (08..=04) present in newest-first order; 01..=03 archived
+    for n in 4..=8 {
+        assert!(handoff.contains(&format!("done-{n:02}")));
+    }
+    for n in 1..=3 {
+        assert!(!handoff.contains(&format!("done-{n:02}")));
+    }
+    assert!(handoff.find("done-08").unwrap() < handoff.find("done-04").unwrap());
+    assert!(handoff.contains("completed_tasks_archived: 3\n"));
+    assert!(handoff.contains("proofs: 3\n"));
+    assert!(handoff.contains("failed_proofs: 1\n"));
+    assert!(handoff.contains("failed_proofs: 0\n"));
+
+    let dash_default = projector.to_dashboard(&state);
+    assert!(dash_default.contains("active-inprog"));
+    assert!(dash_default.contains("active-pending"));
+    assert!(dash_default.contains("done-08"));
+    assert!(dash_default.contains("Proofs   : 3 (1 failed)"));
+    assert!(!dash_default.contains("done-01"));
+    assert!(dash_default.contains("3 older completed tasks archived"));
+
+    let dash_all = projector.to_dashboard_with_options(&state, true);
+    for n in 1..=8 {
+        assert!(dash_all.contains(&format!("done-{n:02}")));
+    }
+    assert!(!dash_all.contains("older completed tasks archived"));
+}
+
+/// Slice 12 O3: Decision summaries render sanitized in handoff & dashboard, and handoff delta
+/// prose fields allow up to 512 bytes before truncating cleanly.
+#[test]
+fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
+    let projector = TextProjector::new();
+    let mut state = SessionState::new_root("2026-12-04-001", "main");
+    state.decisions.insert(
+        4,
+        RecordedDecision {
+            seq: 4,
+            request_id: None,
+            task: Some("arch".to_owned()),
+            authority_tier: AuthorityTier::HumanCli,
+            session_id: "2026-12-04-001".to_owned(),
+            is_proof_waiver: false,
+            superseded_by: None,
+            summary: Some("Lock hexagonal\x1b[31m\nboundary".to_owned()),
+        },
+    );
+
+    let note_400 = "N".repeat(400);
+    let reason_400 = "R".repeat(400);
+    let reason_700 = "X".repeat(700);
+    let delta = vec![
+        make_event(
+            5,
+            "main",
+            "antigravity",
+            EventDetail::Rationale {
+                decision: "Medium rationale".to_owned(),
+                reason: reason_400.clone(),
+            },
+        ),
+        make_event(
+            6,
+            "main",
+            "antigravity",
+            EventDetail::StateUpdate {
+                task: "t1".to_owned(),
+                status: TaskStatus::InProgress,
+                evidence: None,
+                note: Some(note_400.clone()),
+            },
+        ),
+        make_event(
+            7,
+            "main",
+            "antigravity",
+            EventDetail::Rationale {
+                decision: "Very long rationale".to_owned(),
+                reason: reason_700,
+            },
+        ),
+    ];
+
+    let handoff = projector.to_compact_handoff(&state, &delta);
+    assert!(handoff.len() <= MAX_HANDOFF_BYTES);
+    assert!(handoff.contains("summary: \"Lock hexagonal boundary\""));
+    assert!(!handoff.contains('\x1b'));
+    assert!(
+        handoff.contains(&reason_400),
+        "400B reason must survive untruncated"
+    );
+    assert!(
+        handoff.contains(&note_400),
+        "400B note must survive untruncated"
+    );
+    assert!(
+        handoff.contains(TRUNCATION_SUFFIX),
+        "700B reason must truncate cleanly"
+    );
+
+    let dash = projector.to_dashboard(&state);
+    assert!(dash.contains("Summary  : Lock hexagonal boundary"));
+    assert!(!dash.contains('\x1b'));
 }

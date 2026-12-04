@@ -7,16 +7,16 @@ use crate::core::domain::{
 
 use super::sanitize::{sanitize_single_line, yaml_quote};
 use super::{
-    MAX_HANDOFF_BYTES, MAX_HANDOFF_MODIFIED_FILES, MAX_IDENTIFIER_DISPLAY_BYTES,
-    MAX_SINGLE_LINE_BYTES, a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str,
-    security_violation_str, short_hash, sorted_pending_gates, sorted_tasks, task_status_str,
-    verification_badge,
+    MAX_HANDOFF_BYTES, MAX_HANDOFF_COMPLETED_TASKS, MAX_HANDOFF_DELTA_FIELD_BYTES,
+    MAX_HANDOFF_MODIFIED_FILES, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
+    a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str, security_violation_str,
+    short_hash, sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
 };
 
 // Worst-case empty section + omission footer reservations (in UTF-8 bytes)
 // for sections not yet emitted so total output never exceeds MAX_HANDOFF_BYTES.
 const RESERVE_SECURITY_ALERTS: usize = 68; // "security_alerts: []\n" + "security_alerts_omitted: <u64>\n"
-const RESERVE_TASKS: usize = 48; // "tasks: []\n" + "tasks_omitted: <u64>\n"
+const RESERVE_TASKS: usize = 96; // "tasks: []\n" + "tasks_omitted: <u64>\n" + "completed_tasks_archived: <u64>\n"
 const RESERVE_DECISIONS: usize = 108; // "decisions: []\n" + superseded + omitted
 const RESERVE_DELTA_EVENTS: usize = 64; // "delta_events: []\n" + "delta_events_omitted: <u64>\n"
 
@@ -64,9 +64,16 @@ pub(crate) fn render_compact_handoff(
         reserve_after_alerts,
     );
 
-    // Tier 3: Tasks (Blocked -> Failed -> InProgress -> Pending -> Completed, formatted lazily)
-    let tasks = sorted_tasks(state);
-    let reserve_after_tasks = RESERVE_DECISIONS.saturating_add(RESERVE_DELTA_EVENTS);
+    // Tier 3: Tasks (all active + newest K completed, formatted lazily)
+    let (tasks, archived_completed) = windowed_tasks(state, Some(MAX_HANDOFF_COMPLETED_TASKS));
+    let archived_line = if archived_completed > 0 {
+        format!("completed_tasks_archived: {archived_completed}\n")
+    } else {
+        String::new()
+    };
+    let reserve_after_tasks = RESERVE_DECISIONS
+        .saturating_add(RESERVE_DELTA_EVENTS)
+        .saturating_add(archived_line.len());
     append_budgeted_list(
         &mut out,
         "tasks",
@@ -75,6 +82,16 @@ pub(crate) fn render_compact_handoff(
         |(name, rec)| format_task_entry(name, rec, state),
         reserve_after_tasks,
     );
+    if !archived_line.is_empty()
+        && out
+            .len()
+            .saturating_add(archived_line.len())
+            .saturating_add(RESERVE_DECISIONS)
+            .saturating_add(RESERVE_DELTA_EVENTS)
+            <= MAX_HANDOFF_BYTES
+    {
+        out.push_str(&archived_line);
+    }
 
     // Tier 4: Active Decisions (non-superseded, newest-first, formatted lazily)
     let mut active_decisions: Vec<&RecordedDecision> = Vec::new();
@@ -369,7 +386,8 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
         yaml_quote(task_status_str(record.status))
     );
     let _ = writeln!(out, "    verification: {}", yaml_quote(badge.as_str()));
-    let _ = writeln!(out, "    attempts: {}", record.attempts);
+    let _ = writeln!(out, "    proofs: {}", record.attempts);
+    let _ = writeln!(out, "    failed_proofs: {}", record.failed_proofs);
 
     if let Some(proof_seq) = record.latest_proof_seq {
         let _ = writeln!(out, "    latest_proof_seq: {proof_seq}");
@@ -434,6 +452,12 @@ fn format_decision_entry(decision: &RecordedDecision) -> String {
         let safe_task = yaml_quote(&sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES));
         let _ = writeln!(out, "    task: {safe_task}");
     }
+    if let Some(summary) = &decision.summary {
+        let safe_summary = sanitize_single_line(summary, MAX_SINGLE_LINE_BYTES);
+        if !safe_summary.is_empty() {
+            let _ = writeln!(out, "    summary: {}", yaml_quote(&safe_summary));
+        }
+    }
     out
 }
 
@@ -467,19 +491,22 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    goal: {}",
-                yaml_quote(&sanitize_single_line(goal, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(goal, MAX_HANDOFF_DELTA_FIELD_BYTES))
             );
         }
         EventDetail::Rationale { decision, reason } => {
             let _ = writeln!(
                 out,
                 "    decision: {}",
-                yaml_quote(&sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    decision,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
             let _ = writeln!(
                 out,
                 "    reason: {}",
-                yaml_quote(&sanitize_single_line(reason, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(reason, MAX_HANDOFF_DELTA_FIELD_BYTES))
             );
         }
         EventDetail::ToolCall {
@@ -515,13 +542,16 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    summary: {}",
-                yaml_quote(&sanitize_single_line(summary, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    summary,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
             if let Some(err) = err {
                 let _ = writeln!(
                     out,
                     "    err: {}",
-                    yaml_quote(&sanitize_single_line(err, MAX_SINGLE_LINE_BYTES))
+                    yaml_quote(&sanitize_single_line(err, MAX_HANDOFF_DELTA_FIELD_BYTES))
                 );
             }
         }
@@ -541,7 +571,10 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    summary: {}",
-                yaml_quote(&sanitize_single_line(summary, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    summary,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
         }
         EventDetail::Proof {
@@ -592,7 +625,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                 let _ = writeln!(
                     out,
                     "    note: {}",
-                    yaml_quote(&sanitize_single_line(note, MAX_SINGLE_LINE_BYTES))
+                    yaml_quote(&sanitize_single_line(note, MAX_HANDOFF_DELTA_FIELD_BYTES))
                 );
             }
         }
@@ -622,7 +655,10 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    question: {}",
-                yaml_quote(&sanitize_single_line(question, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    question,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
         }
         EventDetail::HumanDecision {
@@ -663,12 +699,18 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    decision: {}",
-                yaml_quote(&sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    decision,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
             let _ = writeln!(
                 out,
                 "    rationale: {}",
-                yaml_quote(&sanitize_single_line(rationale, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(
+                    rationale,
+                    MAX_HANDOFF_DELTA_FIELD_BYTES
+                ))
             );
         }
         EventDetail::SecurityAudit {
@@ -693,7 +735,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(
                 out,
                 "    reason: {}",
-                yaml_quote(&sanitize_single_line(reason, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(reason, MAX_HANDOFF_DELTA_FIELD_BYTES))
             );
             if let Some(sup) = suppressed_count {
                 let _ = writeln!(out, "    suppressed_count: {sup}");
