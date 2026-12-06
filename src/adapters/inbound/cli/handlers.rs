@@ -114,7 +114,22 @@ pub(crate) fn handle_goal<WOut: Write>(
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
-    let event = rt.command.set_goal(&branch, Zeroizing::new(args.text))?;
+    if args.clear {
+        let event = rt.command.clear_goal(&branch)?;
+        let line = format!(
+            "Cleared goal on branch `{}` (seq #{})",
+            event.branch, event.seq
+        );
+        let _ = writeln_out(stdout, &line)?;
+        return Ok(EXIT_OK);
+    }
+    let Some(text) = args.text else {
+        return Err(ArlogError::InvalidInput {
+            field: "goal",
+            reason: "must provide goal text or `--clear`",
+        });
+    };
+    let event = rt.command.set_goal(&branch, Zeroizing::new(text))?;
     let line = format!(
         "Recorded goal on branch `{}` (seq #{})",
         event.branch, event.seq

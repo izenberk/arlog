@@ -1096,6 +1096,7 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                         decision_seq: waiver_ev.seq,
                     }),
                     note: Some(format!("Finished task {i}")),
+                    artifacts: Vec::new(),
                 },
             )
             .unwrap();
@@ -1325,4 +1326,71 @@ fn o5_cli_prove_suite_and_report_flags() {
         let (code, _, err) = exec_cli(dir.path(), &["verify"]);
         assert_eq!(code, EXIT_OK, "stderr: {err}");
     }
+}
+
+#[test]
+fn s14_o6_cli_goal_clear_flags_idempotency_and_halted_branch() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, err) = exec_cli(dir.path(), &["init", "--no-mcp-json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    // 1. Set goal -> verify present
+    let (code, out, err) = exec_cli(dir.path(), &["goal", "Ship Slice 14"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("Recorded goal on branch `main` (seq #1)"));
+
+    let (code, status_json, err) = exec_cli(dir.path(), &["status", "--json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let v: Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(v["current_goal"], "Ship Slice 14");
+
+    // 2. Clear goal -> verify null in JSON, (none) in dashboard, goal: null in handoff
+    let (code, out, err) = exec_cli(dir.path(), &["goal", "--clear"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("Cleared goal on branch `main` (seq #2)"));
+
+    let (code, status_json, err) = exec_cli(dir.path(), &["status", "--json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let v: Value = serde_json::from_str(&status_json).unwrap();
+    assert!(v["current_goal"].is_null());
+
+    let (code, dash, err) = exec_cli(dir.path(), &["status"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(dash.contains("Goal    : (none)"));
+
+    let (code, handoff, err) = exec_cli(dir.path(), &["status", "--handoff"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(handoff.contains("goal: null"));
+    assert!(handoff.contains("cleared: true"));
+
+    // 3. Idempotent second clear succeeds
+    let (code, out, err) = exec_cli(dir.path(), &["goal", "--clear"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("Cleared goal on branch `main` (seq #3)"));
+
+    // 4. Invalid CLI combinations exit 2
+    let (code, _, _) = exec_cli(dir.path(), &["goal"]);
+    assert_eq!(code, EXIT_USAGE);
+    let (code, _, _) = exec_cli(dir.path(), &["goal", "--clear", "conflict"]);
+    assert_eq!(code, EXIT_USAGE);
+
+    // 5. Chain verifies cleanly
+    let (code, _, err) = exec_cli(dir.path(), &["verify"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    // 6. Halted branch rejects `arlog goal --clear` with EXIT_INTEGRITY (3)
+    let rt = WorkspaceRuntime::open(dir.path().to_path_buf()).unwrap();
+    let (session_id, _) = rt.store.active_session_and_branch().unwrap();
+    let state_path = dir
+        .path()
+        .join(".arlog/sessions")
+        .join(&session_id)
+        .join("branches/main/state.json");
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["halted"] = Value::Bool(true);
+    state["halt_reason"] = Value::String("tamper detected".to_owned());
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    let (code, _, err) = exec_cli(dir.path(), &["goal", "--clear"]);
+    assert_eq!(code, EXIT_INTEGRITY, "stderr: {err}");
 }

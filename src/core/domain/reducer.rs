@@ -1,6 +1,14 @@
-use crate::core::domain::bounds::{MAX_DECISION_SUMMARY_BYTES, truncate_utf8_summary};
+use crate::core::domain::bounds::{
+    MAX_DECISION_SUMMARY_BYTES, MAX_TASK_MODIFIED_FILES, truncate_utf8_summary,
+};
 use crate::core::domain::event::{AuthorityTier, Event, EventDetail, ProofStage, TaskStatus};
 use crate::core::domain::state::{PendingHumanGate, RecordedDecision, SessionState, TaskRecord};
+
+fn push_unique_bounded_file(files: &mut Vec<String>, path: &str) {
+    if files.len() < MAX_TASK_MODIFIED_FILES && !files.iter().any(|existing| existing == path) {
+        files.push(path.to_owned());
+    }
+}
 
 fn default_task_record() -> TaskRecord {
     TaskRecord {
@@ -25,8 +33,12 @@ impl SessionState {
         self.last_hash = event.hash.clone();
 
         match &event.detail {
-            EventDetail::Intent { goal } => {
-                self.current_goal = Some(goal.clone());
+            EventDetail::Intent { goal, cleared } => {
+                if *cleared || goal.trim().is_empty() {
+                    self.current_goal = None;
+                } else {
+                    self.current_goal = Some(goal.clone());
+                }
             }
             EventDetail::Proof {
                 task,
@@ -60,6 +72,7 @@ impl SessionState {
                 status,
                 evidence,
                 note,
+                artifacts,
             } => {
                 let record = self
                     .tasks
@@ -69,9 +82,14 @@ impl SessionState {
                 record.last_updated_seq = event.seq;
                 if *status == TaskStatus::Completed {
                     record.completion_evidence = evidence.clone();
+                } else if *status == TaskStatus::Cancelled {
+                    record.completion_evidence = None;
                 }
                 if *status == TaskStatus::Failed {
                     record.last_error = note.clone();
+                }
+                for artifact in artifacts {
+                    push_unique_bounded_file(&mut record.modified_files, artifact);
                 }
             }
             EventDetail::HumanRequest {
@@ -99,7 +117,7 @@ impl SessionState {
                         .tasks
                         .entry(task.clone())
                         .or_insert_with(default_task_record);
-                    if record.status != TaskStatus::Completed {
+                    if !matches!(record.status, TaskStatus::Completed | TaskStatus::Cancelled) {
                         record.status = TaskStatus::Blocked;
                     }
                     record.last_updated_seq = event.seq;
@@ -152,9 +170,31 @@ impl SessionState {
                     }
                 }
             }
-            EventDetail::Rationale { .. }
+            EventDetail::Rationale {
+                task: Some(task), ..
+            } => {
+                let record = self
+                    .tasks
+                    .entry(task.clone())
+                    .or_insert_with(default_task_record);
+                record.latest_rationale_seq = Some(event.seq);
+                record.last_updated_seq = event.seq;
+            }
+            EventDetail::FileDiff {
+                task: Some(task),
+                path,
+                ..
+            } => {
+                let record = self
+                    .tasks
+                    .entry(task.clone())
+                    .or_insert_with(default_task_record);
+                push_unique_bounded_file(&mut record.modified_files, path);
+                record.last_updated_seq = event.seq;
+            }
+            EventDetail::Rationale { task: None, .. }
             | EventDetail::ToolCall { .. }
-            | EventDetail::FileDiff { .. }
+            | EventDetail::FileDiff { task: None, .. }
             | EventDetail::SecurityAudit { .. } => {}
         }
     }

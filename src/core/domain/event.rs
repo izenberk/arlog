@@ -2,10 +2,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
-    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS, SCHEMA_VERSION_V1,
-    validate_branch_name, validate_identifier,
+    MAX_ARTIFACT_PATH_BYTES, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
+    MAX_PROOF_SET_SEQS, MAX_STATE_UPDATE_ARTIFACTS, SCHEMA_VERSION_V1, validate_branch_name,
+    validate_identifier,
 };
 use crate::error::ArlogError;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -27,8 +32,12 @@ pub struct Event {
 pub enum EventDetail {
     Intent {
         goal: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cleared: bool,
     },
     Rationale {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
         decision: String,
         reason: String,
     },
@@ -41,6 +50,8 @@ pub enum EventDetail {
         err: Option<String>,
     },
     FileDiff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
         path: String,
         added: u32,
         removed: u32,
@@ -65,6 +76,8 @@ pub enum EventDetail {
         status: TaskStatus,
         evidence: Option<CompletionEvidence>,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<String>,
     },
     HumanRequest {
         request_id: String,
@@ -136,6 +149,7 @@ pub enum TaskStatus {
     Completed,
     Blocked,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,13 +264,34 @@ impl Event {
 impl EventDetail {
     pub fn validate(&self) -> Result<(), ArlogError> {
         match self {
-            Self::Intent { .. } | Self::Rationale { .. } | Self::SecurityAudit { .. } => Ok(()),
+            Self::Intent { goal, cleared } => {
+                if *cleared && !goal.is_empty() {
+                    return Err(ArlogError::InvalidInput {
+                        field: "goal",
+                        reason: "cleared intent must have an empty goal string",
+                    });
+                }
+                Ok(())
+            }
+            Self::Rationale { task, .. } => {
+                if let Some(task_name) = task {
+                    validate_identifier("task", task_name)?;
+                }
+                Ok(())
+            }
+            Self::SecurityAudit { .. } => Ok(()),
             Self::ToolCall { tool, .. } => validate_identifier("tool", tool),
-            Self::FileDiff { path, .. } => {
-                if path.is_empty() || path.chars().any(char::is_control) {
+            Self::FileDiff { task, path, .. } => {
+                if let Some(task_name) = task {
+                    validate_identifier("task", task_name)?;
+                }
+                if path.is_empty()
+                    || path.len() > MAX_ARTIFACT_PATH_BYTES
+                    || path.chars().any(char::is_control)
+                {
                     return Err(ArlogError::InvalidInput {
                         field: "path",
-                        reason: "must be non-empty without control characters",
+                        reason: "must be 1..=512 bytes without control characters",
                     });
                 }
                 Ok(())
@@ -289,9 +324,35 @@ impl EventDetail {
                 task,
                 status,
                 evidence,
-                ..
+                note,
+                artifacts,
             } => {
                 validate_identifier("task", task)?;
+                if artifacts.len() > MAX_STATE_UPDATE_ARTIFACTS {
+                    return Err(ArlogError::InvalidInput {
+                        field: "artifacts",
+                        reason: "exceeds maximum of 32 artifacts",
+                    });
+                }
+                for artifact in artifacts {
+                    if artifact.is_empty()
+                        || artifact.len() > MAX_ARTIFACT_PATH_BYTES
+                        || artifact.chars().any(char::is_control)
+                    {
+                        return Err(ArlogError::InvalidInput {
+                            field: "artifacts",
+                            reason: "each artifact must be 1..=512 bytes without control characters",
+                        });
+                    }
+                }
+                if *status == TaskStatus::Cancelled
+                    && note.as_deref().is_none_or(|n| n.trim().is_empty())
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "note",
+                        reason: "CANCELLED state_update requires a non-empty note explaining why",
+                    });
+                }
                 match (*status == TaskStatus::Completed, evidence) {
                     (true, None) => {
                         Err(ArlogError::MissingVerificationProof { task: task.clone() })
@@ -364,8 +425,15 @@ impl EventDetail {
 
     pub fn zeroize_sensitive(&mut self) {
         match self {
-            Self::Intent { goal } => goal.zeroize(),
-            Self::Rationale { decision, reason } => {
+            Self::Intent { goal, .. } => goal.zeroize(),
+            Self::Rationale {
+                task,
+                decision,
+                reason,
+            } => {
+                if let Some(t) = task {
+                    t.zeroize();
+                }
                 decision.zeroize();
                 reason.zeroize();
             }
@@ -389,7 +457,15 @@ impl EventDetail {
                     v.zeroize();
                 }
             }
-            Self::FileDiff { path, summary, .. } => {
+            Self::FileDiff {
+                task,
+                path,
+                summary,
+                ..
+            } => {
+                if let Some(t) = task {
+                    t.zeroize();
+                }
                 path.zeroize();
                 summary.zeroize();
             }
@@ -403,10 +479,18 @@ impl EventDetail {
                 cmd.zeroize();
                 output_snippet.zeroize();
             }
-            Self::StateUpdate { task, note, .. } => {
+            Self::StateUpdate {
+                task,
+                note,
+                artifacts,
+                ..
+            } => {
                 task.zeroize();
                 if let Some(v) = note {
                     v.zeroize();
+                }
+                for artifact in artifacts {
+                    artifact.zeroize();
                 }
             }
             Self::HumanRequest {

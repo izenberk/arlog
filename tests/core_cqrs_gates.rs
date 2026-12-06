@@ -186,6 +186,7 @@ impl MemStore {
             .expect("event exists");
         ev.detail = EventDetail::Intent {
             goal: new_goal.to_owned(),
+            cleared: false,
         };
     }
 
@@ -520,6 +521,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: None,
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::MissingVerificationProof { .. })
@@ -536,6 +538,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: tc.seq }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -566,6 +569,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: red_ev.seq }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -596,6 +600,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -626,6 +631,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -672,8 +678,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 evidence: Some(CompletionEvidence::Proof {
                     seq: fresh_green.seq
                 }),
-                note: None,
-            },
+                note: None, artifacts: Vec::new() },
         ),
         Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. }) if request_id == "REQ-01"
     ));
@@ -708,6 +713,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                     seq: fresh_green.seq,
                 }),
                 note: None,
+                artifacts: Vec::new(),
             },
         )
         .expect("completion succeeds after proof & gate clearance");
@@ -778,6 +784,7 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                     decision_seq: waiver.seq,
                 }),
                 note: None,
+                artifacts: Vec::new(),
             },
         )
         .expect("completion with waiver");
@@ -811,6 +818,7 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                     decision_seq: waiver.seq,
                 }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -953,6 +961,7 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             VERIFIER_ACTOR,
             AuthorityTier::HumanCli,
             EventDetail::Rationale {
+                task: None,
                 decision: "d".to_owned(),
                 reason: "r".to_owned(),
             },
@@ -1016,7 +1025,7 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
         .expect("goal");
     assert_eq!(goal_ev.actor, "dev");
     match &goal_ev.detail {
-        EventDetail::Intent { goal } => {
+        EventDetail::Intent { goal, .. } => {
             assert!(!goal.contains(secret));
             assert!(goal.contains("[REDACTED:GITHUB_TOKEN]"));
         }
@@ -1265,6 +1274,7 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                     seq: post_fork_main_proof.seq
                 }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1281,6 +1291,7 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: proof_ev.seq }),
                 note: None,
+                artifacts: Vec::new(),
             },
         )
         .expect("ancestor proof accepted on fork");
@@ -1391,6 +1402,7 @@ fn o8_end_to_end_integration_with_real_outbound_adapters() {
             status: TaskStatus::Completed,
             evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
             note: None,
+            artifacts: Vec::new(),
         },
     )
     .expect("complete task");
@@ -1450,7 +1462,10 @@ impl Redactor for SpyRedactor {
     }
 
     fn sanitize_payload(&self, payload: &mut EventDetail) {
-        if let EventDetail::Rationale { decision, reason } = payload {
+        if let EventDetail::Rationale {
+            decision, reason, ..
+        } = payload
+        {
             self.max_seen_len
                 .fetch_max(decision.len() + reason.len(), Ordering::SeqCst);
         }
@@ -1507,6 +1522,7 @@ fn rt_high1_oversized_raw_input_rejected_before_redaction() {
             "agent-1",
             AuthorityTier::AgentRecorded,
             EventDetail::Rationale {
+                task: None,
                 decision: "d".to_owned(),
                 reason: huge.clone(),
             },
@@ -1581,8 +1597,7 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                     task: "deploy".to_owned(),
                     status: disallowed,
                     evidence: None,
-                    note: None,
-                },
+                    note: None, artifacts: Vec::new() },
             ),
             Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. })
                 if request_id == "REQ-BLOCK"
@@ -1600,6 +1615,7 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                 status: TaskStatus::Blocked,
                 evidence: None,
                 note: Some("waiting for human".to_owned()),
+                artifacts: Vec::new(),
             },
         )
         .expect("blocked annotation permitted");
@@ -1774,6 +1790,7 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![pre_fail_green_seq, post_green.seq],
                 }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1792,6 +1809,7 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![red_seq, post_green.seq],
                 }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1829,6 +1847,7 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![seqs[0], seqs[1]],
                 }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1845,6 +1864,7 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
                 note: None,
+                artifacts: Vec::new()
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1862,6 +1882,7 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
                 note: Some("All 3 gates verified".to_owned()),
+                artifacts: Vec::new(),
             },
         )
         .expect("proof_set completion");
@@ -1882,4 +1903,194 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
         Err(ArlogError::BranchHalted { .. })
     ));
     assert_eq!(rig.runner.call_count(), calls_before_halt);
+}
+
+#[test]
+fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
+    let rig = new_rig();
+
+    // 1. Set goal, verify active, then clear goal and verify idempotency + replay
+    let set_ev = rig
+        .cmd
+        .set_goal("main", Zeroizing::new("Ship Slice 14".to_owned()))
+        .expect("set goal");
+    assert_eq!(
+        rig.query.get_state("main").unwrap().current_goal.as_deref(),
+        Some("Ship Slice 14")
+    );
+
+    let clear_ev = rig.cmd.clear_goal("main").expect("clear goal");
+    assert!(matches!(
+        clear_ev.detail,
+        EventDetail::Intent {
+            ref goal,
+            cleared: true
+        } if goal.is_empty()
+    ));
+    assert_eq!(rig.query.get_state("main").unwrap().current_goal, None);
+    // Idempotent second clear
+    let clear_ev2 = rig.cmd.clear_goal("main").expect("idempotent clear");
+    assert_eq!(rig.query.get_state("main").unwrap().current_goal, None);
+
+    // Deterministic replay at set_ev restores goal, at clear_ev clears it
+    assert_eq!(
+        rig.query
+            .replay_at("main", set_ev.seq)
+            .unwrap()
+            .current_goal
+            .as_deref(),
+        Some("Ship Slice 14")
+    );
+    assert_eq!(
+        rig.query
+            .replay_at("main", clear_ev.seq)
+            .unwrap()
+            .current_goal,
+        None
+    );
+    assert_eq!(clear_ev2.seq, clear_ev.seq + 1);
+
+    // 2. Open blocking AUTHORIZE gate -> CANCELLED must be rejected with TaskBlockedByHumanGate
+    rig.cmd
+        .request_human(
+            "main",
+            "agent-1",
+            HumanRequestInput {
+                request_id: "REQ-S14-BLOCK".to_owned(),
+                task: "gated-task".to_owned(),
+                intent: A2HIntent::Authorize,
+                question: Zeroizing::new("Proceed with pivot?".to_owned()),
+                options: vec![
+                    Zeroizing::new("Approve".to_owned()),
+                    Zeroizing::new("Reject".to_owned()),
+                ],
+                blocking: true,
+            },
+        )
+        .expect("request human");
+
+    let blocked_cancel = rig.cmd.append_event(
+        "main",
+        "agent-1",
+        AuthorityTier::AgentRecorded,
+        EventDetail::StateUpdate {
+            task: "gated-task".to_owned(),
+            status: TaskStatus::Cancelled,
+            evidence: None,
+            note: Some("Trying to evade blocking gate".to_owned()),
+            artifacts: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        blocked_cancel,
+        Err(ArlogError::TaskBlockedByHumanGate { .. })
+    ));
+
+    // Resolve blocking gate at Tier 2 -> CANCELLED now succeeds and redacts secrets in artifacts
+    rig.cmd
+        .record_human_decision(
+            "main",
+            "human-cli",
+            HumanDecisionInput {
+                request_id: Some("REQ-S14-BLOCK".to_owned()),
+                task: Some("gated-task".to_owned()),
+                decision: Zeroizing::new("Approve cancellation".to_owned()),
+                rationale: Zeroizing::new("Pivoting roadmap".to_owned()),
+                authority_tier: AuthorityTier::HumanCli,
+                supersedes_seq: None,
+                is_proof_waiver: false,
+            },
+        )
+        .expect("tier2 approve");
+
+    let cancel_ev = rig
+        .cmd
+        .append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "gated-task".to_owned(),
+                status: TaskStatus::Cancelled,
+                evidence: None,
+                note: Some("Cancelled after pivot".to_owned()),
+                artifacts: vec![
+                    "docs/briefs/14-task-lifecycle-wiring.md".to_owned(),
+                    "leak-sk-ant-1234567890abcdef1234.txt".to_owned(),
+                ],
+            },
+        )
+        .expect("cancel succeeds after gate resolved");
+
+    match &cancel_ev.detail {
+        EventDetail::StateUpdate { artifacts, .. } => {
+            assert_eq!(artifacts[0], "docs/briefs/14-task-lifecycle-wiring.md");
+            assert!(
+                !artifacts[1].contains("sk-ant-1234567890abcdef1234"),
+                "secret must be redacted in artifacts: {:?}",
+                artifacts
+            );
+            assert!(artifacts[1].contains("[REDACTED:API_KEY]"));
+        }
+        other => panic!("expected StateUpdate, got {other:?}"),
+    }
+
+    let state = rig.query.get_state("main").unwrap();
+    let rec = state.tasks.get("gated-task").unwrap();
+    assert_eq!(rec.status, TaskStatus::Cancelled);
+    assert_eq!(rec.modified_files.len(), 2);
+    assert!(rec.modified_files[1].contains("[REDACTED:API_KEY]"));
+
+    // 3. Chain verifies cleanly and halted branch rejects clear_goal
+    let verified = rig.query.verify_chain("main").expect("verify");
+    assert_eq!(verified, cancel_ev.seq);
+
+    // RT-MED-2: Tier-1 append_event cannot mutate or clear branch goal (UnauthorizedAuthority + SAE)
+    let tier1_clear = rig.cmd.append_event(
+        "main",
+        "agent-1",
+        AuthorityTier::AgentRecorded,
+        EventDetail::Intent {
+            goal: String::new(),
+            cleared: true,
+        },
+    );
+    assert!(matches!(
+        tier1_clear,
+        Err(ArlogError::UnauthorizedAuthority {
+            required: AuthorityTier::HumanCli,
+            actual: AuthorityTier::AgentRecorded,
+        })
+    ));
+
+    // RT-HIGH-1: Artifact that expands past 512 B after secret redaction fails closed without persisting
+    let seq_before = rig.query.get_state("main").unwrap().last_seq;
+    let expanding_artifact = format!("{}/Bearer 12345678", "a".repeat(492)); // 508 B -> 524 B post-redaction
+    assert!(expanding_artifact.len() <= 512);
+    let expand_err = rig.cmd.append_event(
+        "main",
+        "agent-1",
+        AuthorityTier::AgentRecorded,
+        EventDetail::StateUpdate {
+            task: "gated-task".to_owned(),
+            status: TaskStatus::InProgress,
+            evidence: None,
+            note: None,
+            artifacts: vec![expanding_artifact],
+        },
+    );
+    assert!(matches!(
+        expand_err,
+        Err(ArlogError::InvalidInput {
+            field: "artifacts",
+            ..
+        })
+    ));
+    assert_eq!(rig.query.get_state("main").unwrap().last_seq, seq_before);
+
+    rig.store.halt_branch("main", "simulated tamper");
+    assert!(matches!(
+        rig.cmd.clear_goal("main"),
+        Err(ArlogError::BranchHalted { .. })
+    ));
 }

@@ -404,6 +404,23 @@ where
             events,
         })
     }
+
+    pub fn clear_goal(&self, branch: &str) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                DEFAULT_GOAL_ACTOR,
+                EventDetail::Intent {
+                    goal: String::new(),
+                    cleared: true,
+                },
+                "clear_goal",
+            )
+        })
+    }
 }
 
 impl<S, C, R, H, V> CommandPort for CommandService<S, C, R, H, V>
@@ -445,7 +462,10 @@ where
                 tx,
                 &mut state,
                 DEFAULT_GOAL_ACTOR,
-                EventDetail::Intent { goal: clean_goal },
+                EventDetail::Intent {
+                    goal: clean_goal,
+                    cleared: false,
+                },
                 "set_goal",
             )
         })
@@ -455,7 +475,7 @@ where
         &self,
         branch: &str,
         actor: &str,
-        _caller_tier: AuthorityTier,
+        caller_tier: AuthorityTier,
         payload: EventDetail,
     ) -> Result<Event, ArlogError> {
         let mut guard = ZeroizeDetailGuard::new(payload);
@@ -503,6 +523,21 @@ where
                 );
             }
 
+            if matches!(detail, EventDetail::Intent { .. }) && caller_tier != AuthorityTier::HumanCli
+            {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "append_event:intent",
+                    "Tier 1 caller attempted to mutate branch goal via append_event",
+                    ArlogError::UnauthorizedAuthority {
+                        required: AuthorityTier::HumanCli,
+                        actual: caller_tier,
+                    },
+                );
+            }
+
             let raw_bytes = raw_detail_bytes(detail);
             if raw_bytes > MAX_RAW_INPUT_BYTES {
                 let reason = format!(
@@ -532,7 +567,10 @@ where
             {
                 if matches!(
                     status,
-                    TaskStatus::Completed | TaskStatus::InProgress | TaskStatus::Pending
+                    TaskStatus::Completed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Pending
+                        | TaskStatus::Cancelled
                 ) {
                     ensure_no_blocking_gate(&state, task)?;
                 }
@@ -932,11 +970,15 @@ fn load_unhalted_state<Tx: LedgerWriteTx>(tx: &mut Tx) -> Result<SessionState, A
 fn validate_appendable_payload(detail: &EventDetail) -> Result<(), ArlogError> {
     detail.validate()?;
     match detail {
-        EventDetail::Intent { goal } if goal.trim().is_empty() => Err(ArlogError::InvalidInput {
-            field: "goal",
-            reason: "must not be empty",
-        }),
-        EventDetail::Rationale { decision, reason } => {
+        EventDetail::Intent { goal, cleared } if !*cleared && goal.trim().is_empty() => {
+            Err(ArlogError::InvalidInput {
+                field: "goal",
+                reason: "must not be empty",
+            })
+        }
+        EventDetail::Rationale {
+            decision, reason, ..
+        } => {
             if decision.trim().is_empty() {
                 return Err(ArlogError::InvalidInput {
                     field: "decision",
@@ -969,8 +1011,16 @@ fn validate_appendable_payload(detail: &EventDetail) -> Result<(), ArlogError> {
 
 fn raw_detail_bytes(detail: &EventDetail) -> usize {
     match detail {
-        EventDetail::Intent { goal } => goal.len(),
-        EventDetail::Rationale { decision, reason } => decision.len().saturating_add(reason.len()),
+        EventDetail::Intent { goal, .. } => goal.len(),
+        EventDetail::Rationale {
+            task,
+            decision,
+            reason,
+        } => task
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(decision.len())
+            .saturating_add(reason.len()),
         EventDetail::ToolCall {
             tool,
             target,
@@ -984,10 +1034,26 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
             .saturating_add(cmd.as_ref().map_or(0, String::len))
             .saturating_add(summary.len())
             .saturating_add(err.as_ref().map_or(0, String::len)),
-        EventDetail::FileDiff { path, summary, .. } => path.len().saturating_add(summary.len()),
-        EventDetail::StateUpdate { task, note, .. } => task
-            .len()
-            .saturating_add(note.as_ref().map_or(0, String::len)),
+        EventDetail::FileDiff {
+            task,
+            path,
+            summary,
+            ..
+        } => task
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(path.len())
+            .saturating_add(summary.len()),
+        EventDetail::StateUpdate {
+            task,
+            note,
+            artifacts,
+            ..
+        } => artifacts.iter().fold(
+            task.len()
+                .saturating_add(note.as_ref().map_or(0, String::len)),
+            |acc, a| acc.saturating_add(a.len()),
+        ),
         EventDetail::Proof {
             task,
             cmd,

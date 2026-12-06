@@ -86,18 +86,37 @@ impl TextProjector {
         let branch = sanitize_single_line(&event.branch, MAX_IDENTIFIER_DISPLAY_BYTES);
 
         let (kind, detail_summary) = match &event.detail {
-            EventDetail::Intent { goal } => (
+            EventDetail::Intent { goal, cleared } => (
                 "INTENT",
-                format!("goal={}", sanitize_single_line(goal, MAX_SINGLE_LINE_BYTES)),
+                if *cleared || goal.trim().is_empty() {
+                    "cleared=true".to_owned()
+                } else {
+                    format!("goal={}", sanitize_single_line(goal, MAX_SINGLE_LINE_BYTES))
+                },
             ),
-            EventDetail::Rationale { decision, reason } => (
-                "RATIONALE",
-                format!(
-                    "decision={} reason={}",
-                    sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES),
-                    sanitize_single_line(reason, MAX_SINGLE_LINE_BYTES)
-                ),
-            ),
+            EventDetail::Rationale {
+                task,
+                decision,
+                reason,
+            } => {
+                let task_s = task
+                    .as_deref()
+                    .map(|t| {
+                        format!(
+                            "task={} ",
+                            sanitize_single_line(t, MAX_IDENTIFIER_DISPLAY_BYTES)
+                        )
+                    })
+                    .unwrap_or_default();
+                (
+                    "RATIONALE",
+                    format!(
+                        "{task_s}decision={} reason={}",
+                        sanitize_single_line(decision, MAX_SINGLE_LINE_BYTES),
+                        sanitize_single_line(reason, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
             EventDetail::ToolCall {
                 tool,
                 exit_code,
@@ -115,17 +134,29 @@ impl TextProjector {
                 )
             }
             EventDetail::FileDiff {
+                task,
                 path,
                 added,
                 removed,
                 ..
-            } => (
-                "FILE_DIFF",
-                format!(
-                    "{} (+{added}/-{removed})",
-                    sanitize_single_line(path, MAX_SINGLE_LINE_BYTES)
-                ),
-            ),
+            } => {
+                let task_s = task
+                    .as_deref()
+                    .map(|t| {
+                        format!(
+                            "task={} ",
+                            sanitize_single_line(t, MAX_IDENTIFIER_DISPLAY_BYTES)
+                        )
+                    })
+                    .unwrap_or_default();
+                (
+                    "FILE_DIFF",
+                    format!(
+                        "{task_s}{} (+{added}/-{removed})",
+                        sanitize_single_line(path, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
             EventDetail::Proof {
                 task,
                 cmd,
@@ -393,6 +424,7 @@ pub(crate) fn task_priority_rank(status: TaskStatus) -> u8 {
         TaskStatus::InProgress => 2,
         TaskStatus::Pending => 3,
         TaskStatus::Completed => 4,
+        TaskStatus::Cancelled => 5,
     }
 }
 
@@ -409,7 +441,7 @@ pub(crate) fn sorted_tasks(state: &SessionState) -> Vec<(&str, &TaskRecord)> {
         task_priority_rank(rec_a.status)
             .cmp(&task_priority_rank(rec_b.status))
             .then_with(|| {
-                if rec_a.status == TaskStatus::Completed {
+                if matches!(rec_a.status, TaskStatus::Completed | TaskStatus::Cancelled) {
                     task_recency_seq(rec_b).cmp(&task_recency_seq(rec_a))
                 } else {
                     Ordering::Equal
@@ -420,33 +452,54 @@ pub(crate) fn sorted_tasks(state: &SessionState) -> Vec<(&str, &TaskRecord)> {
     items
 }
 
+pub(crate) struct WindowedTasks<'a> {
+    pub(crate) visible: Vec<(&'a str, &'a TaskRecord)>,
+    pub(crate) archived_completed: usize,
+    pub(crate) archived_cancelled: usize,
+}
+
 pub(crate) fn windowed_tasks(
     state: &SessionState,
     max_completed: Option<usize>,
-) -> (Vec<(&str, &TaskRecord)>, usize) {
+) -> WindowedTasks<'_> {
     let all = sorted_tasks(state);
     let Some(limit) = max_completed else {
-        return (all, 0);
+        return WindowedTasks {
+            visible: all,
+            archived_completed: 0,
+            archived_cancelled: 0,
+        };
     };
 
     let mut visible = Vec::with_capacity(all.len());
     let mut completed_seen = 0usize;
     let mut archived_completed = 0usize;
+    let mut archived_cancelled = 0usize;
 
     for (name, rec) in all {
-        if rec.status == TaskStatus::Completed {
-            if completed_seen < limit {
-                visible.push((name, rec));
-                completed_seen = completed_seen.saturating_add(1);
-            } else {
-                archived_completed = archived_completed.saturating_add(1);
+        match rec.status {
+            TaskStatus::Completed => {
+                if completed_seen < limit {
+                    visible.push((name, rec));
+                    completed_seen = completed_seen.saturating_add(1);
+                } else {
+                    archived_completed = archived_completed.saturating_add(1);
+                }
             }
-        } else {
-            visible.push((name, rec));
+            TaskStatus::Cancelled => {
+                archived_cancelled = archived_cancelled.saturating_add(1);
+            }
+            _ => {
+                visible.push((name, rec));
+            }
         }
     }
 
-    (visible, archived_completed)
+    WindowedTasks {
+        visible,
+        archived_completed,
+        archived_cancelled,
+    }
 }
 
 pub(crate) fn sorted_pending_gates(state: &SessionState) -> Vec<&PendingHumanGate> {
@@ -484,6 +537,7 @@ pub(crate) const fn task_status_str(status: TaskStatus) -> &'static str {
         TaskStatus::Completed => "COMPLETED",
         TaskStatus::Blocked => "BLOCKED",
         TaskStatus::Failed => "FAILED",
+        TaskStatus::Cancelled => "CANCELLED",
     }
 }
 

@@ -78,7 +78,12 @@ pub struct InitArgs {
 #[derive(Debug, Args)]
 pub struct GoalArgs {
     /// Goal description for the active branch
-    pub text: String,
+    #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+    pub text: Option<String>,
+
+    /// Clear the active branch goal (sets current_goal to null)
+    #[arg(long, conflicts_with = "text")]
+    pub clear: bool,
 }
 
 #[derive(Debug, Args)]

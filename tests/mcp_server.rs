@@ -1349,3 +1349,130 @@ fn o6_mcp_run_proof_suite_and_proof_set_completion() {
     assert_eq!(verify_val["verified"], true);
     assert_eq!(verify_val["verified_events"], 5);
 }
+
+#[test]
+fn s14_o7_mcp_append_event_cancelled_task_links_and_artifacts() {
+    let dir = TempDir::new().unwrap();
+    init_workspace(dir.path());
+
+    let (code, resps, stderr) = run_mcp_session(
+        dir.path(),
+        None,
+        &[
+            init_frame(1, "2025-03-26", "test-client"),
+            initialized_notif(),
+            tool_call_frame(
+                2,
+                "arlog_append_event",
+                json!({
+                    "type": "rationale",
+                    "payload": {
+                        "task": "s14-task",
+                        "decision": "Wire task links",
+                        "reason": "Close dead schema fields"
+                    }
+                }),
+            ),
+            tool_call_frame(
+                3,
+                "arlog_append_event",
+                json!({
+                    "type": "file_diff",
+                    "payload": {
+                        "task": "s14-task",
+                        "path": "src/core/domain/event.rs",
+                        "added": 20,
+                        "removed": 2,
+                        "summary": "Add Cancelled and task links"
+                    }
+                }),
+            ),
+            // CANCELLED without note -> tool error
+            tool_call_frame(
+                4,
+                "arlog_append_event",
+                json!({
+                    "type": "state_update",
+                    "payload": {
+                        "task": "s14-task",
+                        "status": "CANCELLED"
+                    }
+                }),
+            ),
+            // Valid CANCELLED with note + artifacts (one containing secret)
+            tool_call_frame(
+                5,
+                "arlog_append_event",
+                json!({
+                    "type": "state_update",
+                    "payload": {
+                        "task": "s14-task",
+                        "status": "CANCELLED",
+                        "note": "Superseded by newer design",
+                        "artifacts": [
+                            "docs/briefs/14-task-lifecycle-wiring.md",
+                            "token-sk-ant-1234567890abcdef1234.txt"
+                        ]
+                    }
+                }),
+            ),
+            // Unknown field inside payload -> JSON-RPC -32602
+            tool_call_frame(
+                6,
+                "arlog_append_event",
+                json!({
+                    "type": "rationale",
+                    "payload": {
+                        "task": "s14-task",
+                        "decision": "d",
+                        "reason": "r",
+                        "extra_unknown": true
+                    }
+                }),
+            ),
+            tool_call_frame(7, "arlog_get_state", json!({ "format": "json" })),
+            tool_call_frame(8, "arlog_get_state", json!({ "format": "handoff" })),
+            tool_call_frame(9, "arlog_verify_chain", json!({})),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert_eq!(resps.len(), 9);
+
+    // 1 & 2: rationale + file_diff succeeded
+    assert_eq!(resps[1]["result"]["isError"], false);
+    assert_eq!(resps[2]["result"]["isError"], false);
+
+    // 3: CANCELLED without note returned INVALID_INPUT tool error
+    assert_eq!(resps[3]["result"]["isError"], true);
+    let err_val: Value =
+        serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_val["code"], "INVALID_INPUT");
+
+    // 4: Valid CANCELLED succeeded with redacted artifact
+    assert_eq!(resps[4]["result"]["isError"], false);
+
+    // 5: Unknown field rejected with JSON-RPC -32602
+    assert_eq!(resps[5]["error"]["code"], -32602);
+
+    // 6: JSON state reflects latest_rationale_seq, deduplicated/redacted modified_files, CANCELLED
+    let state_val: Value =
+        serde_json::from_str(resps[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let task_rec = &state_val["tasks"]["s14-task"];
+    assert_eq!(task_rec["status"], "CANCELLED");
+    assert_eq!(task_rec["latest_rationale_seq"], 1);
+    let files = task_rec["modified_files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0], "src/core/domain/event.rs");
+    assert_eq!(files[1], "docs/briefs/14-task-lifecycle-wiring.md");
+    assert!(files[2].as_str().unwrap().contains("[REDACTED:API_KEY]"));
+
+    // 7: Handoff archives cancelled task out of tasks: and emits cancelled_tasks_archived: 1
+    let handoff = resps[7]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(handoff.contains("cancelled_tasks_archived: 1"));
+
+    // 8: Chain verified (3 persisted events)
+    let verify_val: Value =
+        serde_json::from_str(resps[8]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(verify_val["verified"], true);
+    assert_eq!(verify_val["verified_events"], 3);
+}

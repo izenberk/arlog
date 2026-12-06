@@ -26,6 +26,7 @@ fn sample_event() -> Event {
         hash: String::new(),
         detail: EventDetail::Intent {
             goal: "Ship deterministic hasher".to_owned(),
+            cleared: false,
         },
     }
 }
@@ -95,6 +96,7 @@ fn o1_deterministic_canonical_hash_and_tamper_sensitivity() {
     let mut tampered_detail = event.clone();
     tampered_detail.detail = EventDetail::Intent {
         goal: "Ship deterministic hasher!".to_owned(),
+        cleared: false,
     };
     assert!(
         !hasher
@@ -380,6 +382,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
 
     // FileDiff: preserve path, redact summary
     let mut diff = EventDetail::FileDiff {
+        task: None,
         path: "src/INTERNAL_TOKEN.rs".to_owned(),
         added: 5,
         removed: 1,
@@ -389,6 +392,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
     assert_eq!(
         diff,
         EventDetail::FileDiff {
+            task: None,
             path: "src/INTERNAL_TOKEN.rs".to_owned(),
             added: 5,
             removed: 1,
@@ -423,6 +427,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         status: TaskStatus::InProgress,
         evidence: None,
         note: Some("note INTERNAL_TOKEN".to_owned()),
+        artifacts: Vec::new(),
     };
     redactor.sanitize_payload(&mut state_upd);
     assert_eq!(
@@ -432,6 +437,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             status: TaskStatus::InProgress,
             evidence: None,
             note: Some("note [REDACTED:CUSTOM]".to_owned()),
+            artifacts: Vec::new()
         }
     );
 

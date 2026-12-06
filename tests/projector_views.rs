@@ -348,6 +348,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
             "dev",
             EventDetail::Intent {
                 goal: "Ship projector".to_owned(),
+                cleared: false,
             },
         ),
         make_event(
@@ -355,6 +356,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
             "main",
             "agent-coder",
             EventDetail::Rationale {
+                task: None,
                 decision: "Use pure std sanitizer".to_owned(),
                 reason: "O(n) linear scan without regex allocations".to_owned(),
             },
@@ -377,6 +379,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
             "main",
             "agent-coder",
             EventDetail::FileDiff {
+                task: None,
                 path: "src/adapters/outbound/projector/mod.rs".to_owned(),
                 added: 120,
                 removed: 0,
@@ -408,6 +411,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: 5 }),
                 note: Some("All unit tests green".to_owned()),
+                artifacts: Vec::new(),
             },
         ),
         make_event(
@@ -594,6 +598,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 "main",
                 "agent-coder",
                 EventDetail::Rationale {
+                    task: None,
                     decision: format!("decision-{seq:03}"),
                     reason: "R".repeat(200),
                 },
@@ -623,6 +628,7 @@ fn o7_unsorted_cross_branch_and_query_service_integration() {
         "agent-coder",
         EventDetail::Intent {
             goal: "Later seq from other branch".to_owned(),
+            cleared: false,
         },
     );
     let e_early = make_event(
@@ -631,6 +637,7 @@ fn o7_unsorted_cross_branch_and_query_service_integration() {
         "dev",
         EventDetail::Intent {
             goal: "Earlier seq on main".to_owned(),
+            cleared: false,
         },
     );
 
@@ -733,6 +740,7 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
                 "main",
                 "agent-coder",
                 EventDetail::Rationale {
+                    task: None,
                     decision: format!("d-{seq}"),
                     reason: "reason".to_owned(),
                 },
@@ -1097,6 +1105,7 @@ fn o2_projector_converts_tail_markdown_and_handoff_with_rollover() {
         "dev",
         EventDetail::Intent {
             goal: "New Year rollover".to_owned(),
+            cleared: false,
         },
     );
     ev.ts = "2026-12-31T20:30:00Z".to_owned();
@@ -1106,6 +1115,7 @@ fn o2_projector_converts_tail_markdown_and_handoff_with_rollover() {
         "main",
         "dev",
         EventDetail::Rationale {
+            task: None,
             decision: "Fallback".to_owned(),
             reason: "Malformed ts".to_owned(),
         },
@@ -1217,6 +1227,7 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
             "main",
             "antigravity",
             EventDetail::Rationale {
+                task: None,
                 decision: "Medium rationale".to_owned(),
                 reason: reason_400.clone(),
             },
@@ -1230,6 +1241,7 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
                 status: TaskStatus::InProgress,
                 evidence: None,
                 note: Some(note_400.clone()),
+                artifacts: Vec::new(),
             },
         ),
         make_event(
@@ -1237,6 +1249,7 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
             "main",
             "antigravity",
             EventDetail::Rationale {
+                task: None,
                 decision: "Very long rationale".to_owned(),
                 reason: reason_700,
             },
@@ -1328,6 +1341,7 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::ProofSet { seqs: vec![2, 3] }),
                 note: Some("Suite verified".to_owned()),
+                artifacts: Vec::new(),
             },
         ),
     ];
@@ -1372,4 +1386,149 @@ fn o4_projector_report_modes_and_proof_set_views() {
 
     let tail_line = projector.format_event_line(&events[1]);
     assert!(tail_line.contains("duration=850ms"));
+}
+
+#[test]
+fn s14_o3_cancelled_windowing_handoff_ceiling_and_new_fields_rendering() {
+    let projector = TextProjector::new();
+    let mut state = SessionState::new_root("2026-12-06-001", "main");
+    state.current_goal = None;
+    state.last_seq = 30;
+    state.last_hash = "b".repeat(64);
+
+    // 1 active task with rationale + modified_files
+    let mut active = task_record(TaskStatus::InProgress);
+    active.latest_rationale_seq = Some(12);
+    active.modified_files = vec!["src/core/domain/event.rs".to_owned()];
+    state.tasks.insert("active-slice".to_owned(), active);
+
+    // 7 completed tasks
+    for i in 1..=7u64 {
+        let mut rec = task_record(TaskStatus::Completed);
+        rec.last_updated_seq = i;
+        state.tasks.insert(format!("done-{i:02}"), rec);
+    }
+
+    // 10 cancelled tasks
+    for i in 1..=10u64 {
+        let mut rec = task_record(TaskStatus::Cancelled);
+        rec.last_updated_seq = 10 + i;
+        state.tasks.insert(format!("drop-{i:02}"), rec);
+    }
+
+    let delta = vec![
+        make_event(
+            21,
+            "main",
+            "human-cli",
+            EventDetail::Intent {
+                goal: String::new(),
+                cleared: true,
+            },
+        ),
+        make_event(
+            22,
+            "main",
+            "agent-mcp",
+            EventDetail::Rationale {
+                task: Some("active-slice".to_owned()),
+                decision: "Keep Slice 14 lean".to_owned(),
+                reason: "Defer GitStateBinding to Slice 15".to_owned(),
+            },
+        ),
+        make_event(
+            23,
+            "main",
+            "agent-mcp",
+            EventDetail::FileDiff {
+                task: Some("active-slice".to_owned()),
+                path: "src/core/domain/event.rs".to_owned(),
+                added: 40,
+                removed: 5,
+                summary: "Add Cancelled & task links".to_owned(),
+            },
+        ),
+        make_event(
+            24,
+            "main",
+            "agent-mcp",
+            EventDetail::StateUpdate {
+                task: "drop-10".to_owned(),
+                status: TaskStatus::Cancelled,
+                evidence: None,
+                note: Some("Superseded by Slice 15".to_owned()),
+                artifacts: vec!["docs/specs/14-task-lifecycle-wiring.md".to_owned()],
+            },
+        ),
+    ];
+
+    // 1. Default dashboard omits all 10 cancelled tasks, shows archived footer + Rationale seq
+    let dash = projector.to_dashboard(&state);
+    assert!(dash.contains("Goal    : (none)"));
+    assert!(dash.contains("active-slice [IN_PROGRESS]"));
+    assert!(dash.contains("Rationale: #12"));
+    assert!(!dash.contains("drop-01"));
+    assert!(!dash.contains("drop-10"));
+    assert!(dash.contains("2 older completed tasks archived"));
+    assert!(dash.contains("10 cancelled tasks archived"));
+
+    // 2. Dashboard --all shows all completed + all cancelled sorted after completed (newest first)
+    let dash_all = projector.to_dashboard_with_options(&state, true);
+    assert!(dash_all.contains("drop-10 [CANCELLED]"));
+    assert!(dash_all.contains("drop-01 [CANCELLED]"));
+    assert!(!dash_all.contains("cancelled tasks archived"));
+    let pos_done_01 = dash_all.find("done-01 [COMPLETED]").unwrap();
+    let pos_drop_10 = dash_all.find("drop-10 [CANCELLED]").unwrap();
+    let pos_drop_01 = dash_all.find("drop-01 [CANCELLED]").unwrap();
+    assert!(pos_done_01 < pos_drop_10);
+    assert!(pos_drop_10 < pos_drop_01);
+
+    // 3. Compact handoff omits cancelled tasks from tasks:, emits cancelled_tasks_archived, renders delta
+    let handoff = projector.to_compact_handoff(&state, &delta);
+    assert!(handoff.len() <= MAX_HANDOFF_BYTES);
+    assert!(handoff.contains("goal: null"));
+    assert!(handoff.contains("latest_rationale_seq: 12"));
+    assert!(handoff.contains("completed_tasks_archived: 2"));
+    assert!(handoff.contains("cancelled_tasks_archived: 10"));
+    assert!(handoff.contains("cleared: true"));
+    assert!(handoff.contains("artifacts: [\"docs/specs/14-task-lifecycle-wiring.md\"]"));
+    let tasks_section = handoff.split("delta_events:").next().unwrap();
+    assert!(!tasks_section.contains("drop-10"));
+
+    // 4. Markdown report renders all cancelled tasks, latest rationale, modified files, cleared intent
+    let md = projector.to_markdown_session(&state, &delta);
+    assert!(md.contains("latest rationale: #12"));
+    assert!(md.contains("Modified files: `src/core/domain/event.rs`"));
+    assert!(md.contains("`drop-10` `[CANCELLED]`"));
+    assert!(md.contains("- **Goal:** _(cleared)_"));
+    assert!(md.contains("- **Task:** `active-slice`"));
+    assert!(md.contains("- **Artifacts:** `docs/specs/14-task-lifecycle-wiring.md`"));
+
+    // 5. Tail event formatting
+    assert!(
+        projector
+            .format_event_line(&delta[0])
+            .contains("INTENT: cleared=true")
+    );
+    assert!(
+        projector
+            .format_event_line(&delta[1])
+            .contains("RATIONALE: task=active-slice decision=Keep Slice 14 lean")
+    );
+    assert!(
+        projector
+            .format_event_line(&delta[2])
+            .contains("FILE_DIFF: task=active-slice src/core/domain/event.rs (+40/-5)")
+    );
+
+    // 6. Stress test: 10,000 cancelled tasks still stay strictly under MAX_HANDOFF_BYTES
+    let mut huge = SessionState::new_root("2026-12-06-001", "main");
+    for i in 0..10_000u64 {
+        let mut rec = task_record(TaskStatus::Cancelled);
+        rec.last_updated_seq = i + 1;
+        huge.tasks.insert(format!("cancelled-{i:05}"), rec);
+    }
+    let huge_handoff = projector.to_compact_handoff(&huge, &[]);
+    assert!(huge_handoff.len() <= MAX_HANDOFF_BYTES);
+    assert!(huge_handoff.contains("cancelled_tasks_archived: 10000"));
 }

@@ -70,12 +70,17 @@ struct AppendEventArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RationalePayload {
+    #[serde(default)]
+    task: Option<String>,
     decision: String,
     reason: String,
 }
 
 impl Drop for RationalePayload {
     fn drop(&mut self) {
+        if let Some(t) = &mut self.task {
+            t.zeroize();
+        }
         self.decision.zeroize();
         self.reason.zeroize();
     }
@@ -111,6 +116,8 @@ impl Drop for ToolCallPayload {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileDiffPayload {
+    #[serde(default)]
+    task: Option<String>,
     path: String,
     added: u32,
     removed: u32,
@@ -119,6 +126,9 @@ struct FileDiffPayload {
 
 impl Drop for FileDiffPayload {
     fn drop(&mut self) {
+        if let Some(t) = &mut self.task {
+            t.zeroize();
+        }
         self.path.zeroize();
         self.summary.zeroize();
     }
@@ -131,6 +141,8 @@ struct StateUpdatePayload {
     status: TaskStatus,
     evidence: Option<CompletionEvidence>,
     note: Option<String>,
+    #[serde(default)]
+    artifacts: Vec<String>,
 }
 
 impl Drop for StateUpdatePayload {
@@ -138,6 +150,9 @@ impl Drop for StateUpdatePayload {
         self.task.zeroize();
         if let Some(v) = &mut self.note {
             v.zeroize();
+        }
+        for artifact in &mut self.artifacts {
+            artifact.zeroize();
         }
     }
 }
@@ -377,6 +392,7 @@ fn handle_append_event(
                 Err(out) => return out,
             };
             EventDetail::Rationale {
+                task: p.task.take(),
                 decision: std::mem::take(&mut p.decision),
                 reason: std::mem::take(&mut p.reason),
             }
@@ -401,6 +417,7 @@ fn handle_append_event(
                 Err(out) => return out,
             };
             EventDetail::FileDiff {
+                task: p.task.take(),
                 path: std::mem::take(&mut p.path),
                 added: p.added,
                 removed: p.removed,
@@ -417,6 +434,7 @@ fn handle_append_event(
                 status: p.status,
                 evidence: p.evidence.take(),
                 note: p.note.take(),
+                artifacts: std::mem::take(&mut p.artifacts),
             }
         }
     };
@@ -653,7 +671,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "arlog_append_event",
-                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
+                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). rationale and file_diff accept optional `task`; state_update accepts optional `artifacts` and status `CANCELLED` (requires non-empty `note`, forbids `evidence`). Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,

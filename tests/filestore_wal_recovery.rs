@@ -53,6 +53,7 @@ fn append_intent(
             hash: String::new(),
             detail: EventDetail::Intent {
                 goal: goal.to_owned(),
+                cleared: false,
             },
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
@@ -413,13 +414,15 @@ fn o7_cow_fork_ancestry_isolation_and_cycle_guard() {
     assert_eq!(
         fork_chain[3].detail,
         EventDetail::Intent {
-            goal: "f4".to_owned()
+            goal: "f4".to_owned(),
+            cleared: false
         }
     );
     assert_eq!(
         fork_chain[4].detail,
         EventDetail::Intent {
-            goal: "f5".to_owned()
+            goal: "f5".to_owned(),
+            cleared: false
         }
     );
 
@@ -560,6 +563,7 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             hash: String::new(),
             detail: EventDetail::Intent {
                 goal: "bad-seq".to_owned(),
+                cleared: false,
             },
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
@@ -585,6 +589,7 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             hash: String::new(),
             detail: EventDetail::Intent {
                 goal: "bad-prev".to_owned(),
+                cleared: false,
             },
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
@@ -610,12 +615,14 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             hash: String::new(),
             detail: EventDetail::Intent {
                 goal: "good".to_owned(),
+                cleared: false,
             },
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
         let mut different = ev.clone();
         different.detail = EventDetail::Intent {
             goal: "tampered".to_owned(),
+            cleared: false,
         };
         let mismatched_line = serde_json::to_vec(&different).expect("serialize");
         tx.append_event(&ev, &mismatched_line)

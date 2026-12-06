@@ -103,6 +103,9 @@ pub(crate) fn render_markdown_session(
                     .unwrap_or("UNKNOWN");
                 let _ = write!(out, ", latest proof: #{seq} {stage}");
             }
+            if let Some(rat_seq) = record.latest_rationale_seq {
+                let _ = write!(out, ", latest rationale: #{rat_seq}");
+            }
             if let Some(ev) = &record.completion_evidence {
                 match ev {
                     CompletionEvidence::Proof { seq } => {
@@ -123,6 +126,16 @@ pub(crate) fn render_markdown_session(
                 if !safe_err.is_empty() {
                     let _ = writeln!(out, "  - Last error: {safe_err}");
                 }
+            }
+            if !record.modified_files.is_empty() {
+                let safe_files: Vec<String> = record
+                    .modified_files
+                    .iter()
+                    .map(|f| {
+                        markdown_inline_code(&sanitize_single_line(f, MAX_MARKDOWN_FIELD_BYTES))
+                    })
+                    .collect();
+                let _ = writeln!(out, "  - Modified files: {}", safe_files.join(", "));
             }
         }
     }
@@ -256,11 +269,23 @@ fn render_event(
     }
 
     match &event.detail {
-        EventDetail::Intent { goal } => {
-            let safe_goal = sanitize_single_line(goal, MAX_MARKDOWN_FIELD_BYTES);
-            let _ = writeln!(out, "- **Goal:** {safe_goal}");
+        EventDetail::Intent { goal, cleared } => {
+            if *cleared || goal.trim().is_empty() {
+                let _ = writeln!(out, "- **Goal:** _(cleared)_");
+            } else {
+                let safe_goal = sanitize_single_line(goal, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Goal:** {safe_goal}");
+            }
         }
-        EventDetail::Rationale { decision, reason } => {
+        EventDetail::Rationale {
+            task,
+            decision,
+            reason,
+        } => {
+            if let Some(task_name) = task {
+                let safe_task = sanitize_single_line(task_name, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let _ = writeln!(out, "- **Task:** {}", markdown_inline_code(&safe_task));
+            }
             let safe_dec = sanitize_single_line(decision, MAX_MARKDOWN_FIELD_BYTES);
             let safe_reason = sanitize_single_line(reason, MAX_MARKDOWN_FIELD_BYTES);
             let _ = writeln!(out, "- **Decision:** {safe_dec}");
@@ -295,11 +320,16 @@ fn render_event(
             }
         }
         EventDetail::FileDiff {
+            task,
             path,
             added,
             removed,
             summary,
         } => {
+            if let Some(task_name) = task {
+                let safe_task = sanitize_single_line(task_name, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let _ = writeln!(out, "- **Task:** {}", markdown_inline_code(&safe_task));
+            }
             let safe_path = sanitize_single_line(path, MAX_MARKDOWN_FIELD_BYTES);
             let safe_summary = sanitize_single_line(summary, MAX_MARKDOWN_FIELD_BYTES);
             let _ = writeln!(
@@ -388,6 +418,7 @@ fn render_event(
             status,
             evidence,
             note,
+            artifacts,
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let _ = writeln!(
@@ -413,6 +444,15 @@ fn render_event(
             if let Some(note) = note {
                 let safe_note = sanitize_single_line(note, MAX_MARKDOWN_FIELD_BYTES);
                 let _ = writeln!(out, "- **Note:** {safe_note}");
+            }
+            if !artifacts.is_empty() {
+                let safe_artifacts: Vec<String> = artifacts
+                    .iter()
+                    .map(|a| {
+                        markdown_inline_code(&sanitize_single_line(a, MAX_MARKDOWN_FIELD_BYTES))
+                    })
+                    .collect();
+                let _ = writeln!(out, "- **Artifacts:** {}", safe_artifacts.join(", "));
             }
         }
         EventDetail::HumanRequest {

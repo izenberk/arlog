@@ -38,8 +38,10 @@ fn o1_event_jsonl_round_trip_all_variants() {
     let details = vec![
         EventDetail::Intent {
             goal: "Refactor auth module".to_owned(),
+            cleared: false,
         },
         EventDetail::Rationale {
+            task: None,
             decision: "Use mock fallback".to_owned(),
             reason: "Avoid flaky external redis".to_owned(),
         },
@@ -52,6 +54,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
             err: None,
         },
         EventDetail::FileDiff {
+            task: None,
             path: "src/worker.rs".to_owned(),
             added: 12,
             removed: 3,
@@ -73,12 +76,14 @@ fn o1_event_jsonl_round_trip_all_variants() {
             status: TaskStatus::Completed,
             evidence: Some(CompletionEvidence::Proof { seq: 104 }),
             note: Some("Verified fix".to_owned()),
+            artifacts: Vec::new(),
         },
         EventDetail::StateUpdate {
             task: "Write Architecture Doc".to_owned(),
             status: TaskStatus::Completed,
             evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 108 }),
             note: None,
+            artifacts: Vec::new(),
         },
         EventDetail::HumanRequest {
             request_id: "REQ-01".to_owned(),
@@ -181,6 +186,7 @@ fn o3_state_update_completion_evidence_invariant() {
         status: TaskStatus::Completed,
         evidence: Some(CompletionEvidence::Proof { seq: 10 }),
         note: None,
+        artifacts: Vec::new(),
     };
     assert!(valid_proof.validate().is_ok());
 
@@ -189,6 +195,7 @@ fn o3_state_update_completion_evidence_invariant() {
         status: TaskStatus::Completed,
         evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 11 }),
         note: None,
+        artifacts: Vec::new(),
     };
     assert!(valid_waiver.validate().is_ok());
 
@@ -197,6 +204,7 @@ fn o3_state_update_completion_evidence_invariant() {
         status: TaskStatus::Completed,
         evidence: None,
         note: None,
+        artifacts: Vec::new(),
     };
     assert!(matches!(
         missing_proof.validate(),
@@ -214,6 +222,7 @@ fn o3_state_update_completion_evidence_invariant() {
             status,
             evidence: None,
             note: None,
+            artifacts: Vec::new(),
         };
         assert!(valid_non_completed.validate().is_ok());
 
@@ -222,6 +231,7 @@ fn o3_state_update_completion_evidence_invariant() {
             status,
             evidence: Some(CompletionEvidence::Proof { seq: 10 }),
             note: None,
+            artifacts: Vec::new(),
         };
         assert!(matches!(
             illegal_evidence.validate(),
@@ -236,6 +246,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         1,
         EventDetail::Intent {
             goal: "Test".to_owned(),
+            cleared: false,
         },
     );
     bad_schema.schema_version = 2;
@@ -251,6 +262,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         0,
         EventDetail::Intent {
             goal: "Test".to_owned(),
+            cleared: false,
         },
     );
     assert!(matches!(
@@ -797,7 +809,10 @@ where
             actor: "dev".to_owned(),
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
-            detail: EventDetail::Intent { goal },
+            detail: EventDetail::Intent {
+                goal,
+                cleared: false,
+            },
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
         assert!(hasher.verify_event_hash(&ev)?);
@@ -995,6 +1010,7 @@ fn rt_high2_secret_debug_redaction_and_event_zeroize() {
     assert!(dec_dbg.contains("[REDACTED_INPUT]"));
 
     let mut detail = EventDetail::Rationale {
+        task: None,
         decision: "use fallback".to_owned(),
         reason: "postgres://user:pass@db".to_owned(),
     };
@@ -1002,6 +1018,7 @@ fn rt_high2_secret_debug_redaction_and_event_zeroize() {
     assert_eq!(
         detail,
         EventDetail::Rationale {
+            task: None,
             decision: String::new(),
             reason: String::new(),
         }
@@ -1014,6 +1031,7 @@ fn rt_high3_envelope_hash_and_identifier_bounds() {
         1,
         EventDetail::Intent {
             goal: "ok".to_owned(),
+            cleared: false,
         },
     );
     huge_prev.prev_hash = "a".repeat(MAX_ID_BYTES + 1);
@@ -1029,6 +1047,7 @@ fn rt_high3_envelope_hash_and_identifier_bounds() {
         1,
         EventDetail::Intent {
             goal: "ok".to_owned(),
+            cleared: false,
         },
     );
     bad_hash.hash = "abc\ndef".to_owned();
@@ -1041,6 +1060,7 @@ fn rt_high3_envelope_hash_and_identifier_bounds() {
         1,
         EventDetail::Intent {
             goal: "ok".to_owned(),
+            cleared: false,
         },
     );
     ctrl_actor.actor = "agent\0evil".to_owned();
@@ -1058,6 +1078,7 @@ fn rt_med1_illegal_domain_states_rejected() {
         status: TaskStatus::Completed,
         evidence: Some(CompletionEvidence::Proof { seq: 0 }),
         note: None,
+        artifacts: Vec::new(),
     };
     assert!(matches!(
         zero_ev.validate(),
@@ -1072,6 +1093,7 @@ fn rt_med1_illegal_domain_states_rejected() {
             status: TaskStatus::Completed,
             evidence: Some(CompletionEvidence::Proof { seq: 10 }),
             note: None,
+            artifacts: Vec::new(),
         },
     );
     assert!(matches!(
@@ -1148,6 +1170,7 @@ fn rt_med1_illegal_domain_states_rejected() {
     ));
 
     let empty_path = EventDetail::FileDiff {
+        task: None,
         path: String::new(),
         added: 1,
         removed: 0,
@@ -1482,6 +1505,7 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             status: TaskStatus::Completed,
             evidence: Some(CompletionEvidence::ProofSet { seqs: bad_seqs }),
             note: None,
+            artifacts: Vec::new(),
         };
         assert!(matches!(
             su.validate(),
@@ -1496,6 +1520,7 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             seqs: vec![2, 3, 4],
         }),
         note: None,
+        artifacts: Vec::new(),
     };
     assert!(valid_set.validate().is_ok());
 
@@ -1537,5 +1562,315 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
                 ..
             })
         ));
+    }
+}
+
+#[test]
+fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
+    // Missing note on CANCELLED rejected
+    let missing_note = EventDetail::StateUpdate {
+        task: "old-task".to_owned(),
+        status: TaskStatus::Cancelled,
+        evidence: None,
+        note: None,
+        artifacts: Vec::new(),
+    };
+    assert!(matches!(
+        missing_note.validate(),
+        Err(ArlogError::InvalidInput { field: "note", .. })
+    ));
+
+    // Whitespace-only note on CANCELLED rejected
+    let blank_note = EventDetail::StateUpdate {
+        task: "old-task".to_owned(),
+        status: TaskStatus::Cancelled,
+        evidence: None,
+        note: Some("  \t\n ".to_owned()),
+        artifacts: Vec::new(),
+    };
+    assert!(matches!(
+        blank_note.validate(),
+        Err(ArlogError::InvalidInput { field: "note", .. })
+    ));
+
+    // Evidence on CANCELLED rejected
+    let with_ev = EventDetail::StateUpdate {
+        task: "old-task".to_owned(),
+        status: TaskStatus::Cancelled,
+        evidence: Some(CompletionEvidence::Proof { seq: 1 }),
+        note: Some("Pivoted away".to_owned()),
+        artifacts: Vec::new(),
+    };
+    assert!(matches!(
+        with_ev.validate(),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Valid CANCELLED passes
+    let valid_cancelled = EventDetail::StateUpdate {
+        task: "old-task".to_owned(),
+        status: TaskStatus::Cancelled,
+        evidence: None,
+        note: Some("Superseded by v1.2 roadmap".to_owned()),
+        artifacts: Vec::new(),
+    };
+    assert!(valid_cancelled.validate().is_ok());
+
+    // Cleared intent with non-empty goal rejected; empty goal accepted
+    let bad_clear = EventDetail::Intent {
+        goal: "still here".to_owned(),
+        cleared: true,
+    };
+    assert!(matches!(
+        bad_clear.validate(),
+        Err(ArlogError::InvalidInput { field: "goal", .. })
+    ));
+    let good_clear = EventDetail::Intent {
+        goal: String::new(),
+        cleared: true,
+    };
+    assert!(good_clear.validate().is_ok());
+}
+
+#[test]
+fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
+    use arlog::core::domain::{
+        MAX_ARTIFACT_PATH_BYTES, MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_MODIFIED_FILES,
+    };
+
+    // Invalid task identifiers on Rationale & FileDiff rejected
+    let bad_rat = EventDetail::Rationale {
+        task: Some("bad\x00task".to_owned()),
+        decision: "d".to_owned(),
+        reason: "r".to_owned(),
+    };
+    assert!(matches!(
+        bad_rat.validate(),
+        Err(ArlogError::InvalidInput { field: "task", .. })
+    ));
+
+    let bad_diff = EventDetail::FileDiff {
+        task: Some(String::new()),
+        path: "src/lib.rs".to_owned(),
+        added: 1,
+        removed: 0,
+        summary: "edit".to_owned(),
+    };
+    assert!(matches!(
+        bad_diff.validate(),
+        Err(ArlogError::InvalidInput { field: "task", .. })
+    ));
+
+    // RT-HIGH-1: Oversized FileDiff.path (>512 B) rejected to prevent state.json amplification
+    let huge_diff_path = EventDetail::FileDiff {
+        task: Some("t1".to_owned()),
+        path: "a".repeat(MAX_ARTIFACT_PATH_BYTES + 1),
+        added: 1,
+        removed: 0,
+        summary: "edit".to_owned(),
+    };
+    assert!(matches!(
+        huge_diff_path.validate(),
+        Err(ArlogError::InvalidInput { field: "path", .. })
+    ));
+
+    // StateUpdate.artifacts bounds (>32 items, empty, >512 bytes, control char)
+    let too_many_artifacts = EventDetail::StateUpdate {
+        task: "t1".to_owned(),
+        status: TaskStatus::InProgress,
+        evidence: None,
+        note: None,
+        artifacts: (0..=MAX_STATE_UPDATE_ARTIFACTS)
+            .map(|i| format!("src/f{i}.rs"))
+            .collect(),
+    };
+    assert!(matches!(
+        too_many_artifacts.validate(),
+        Err(ArlogError::InvalidInput {
+            field: "artifacts",
+            ..
+        })
+    ));
+
+    for bad_art in [
+        String::new(),
+        "a".repeat(MAX_ARTIFACT_PATH_BYTES + 1),
+        "src/\nfoo.rs".to_owned(),
+    ] {
+        let su = EventDetail::StateUpdate {
+            task: "t1".to_owned(),
+            status: TaskStatus::InProgress,
+            evidence: None,
+            note: None,
+            artifacts: vec![bad_art],
+        };
+        assert!(matches!(
+            su.validate(),
+            Err(ArlogError::InvalidInput {
+                field: "artifacts",
+                ..
+            })
+        ));
+    }
+
+    // Reducer wiring: Rationale.task preserves existing Pending status, sets latest_rationale_seq
+    let mut state = SessionState::new_root("2026-12-06-001", "main");
+    let mk = |seq: u64, detail: EventDetail| Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: format!("01ARZ3NDEKTSV4RRFFQ69G{seq:04}"),
+        seq,
+        ts: "2026-12-06T10:00:00Z".to_owned(),
+        session: "2026-12-06-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: "agent-1".to_owned(),
+        prev_hash: GENESIS_HASH.to_owned(),
+        hash: "a".repeat(64),
+        detail,
+    };
+
+    state.apply_event(&mk(
+        1,
+        EventDetail::StateUpdate {
+            task: "t1".to_owned(),
+            status: TaskStatus::Pending,
+            evidence: None,
+            note: None,
+            artifacts: vec!["docs/briefs/14.md".to_owned()],
+        },
+    ));
+    state.apply_event(&mk(
+        2,
+        EventDetail::Rationale {
+            task: Some("t1".to_owned()),
+            decision: "Freeze brief".to_owned(),
+            reason: "All axes settled".to_owned(),
+        },
+    ));
+    // Duplicate FileDiff path and StateUpdate artifact deduplicate cleanly
+    state.apply_event(&mk(
+        3,
+        EventDetail::FileDiff {
+            task: Some("t1".to_owned()),
+            path: "src/a.rs".to_owned(),
+            added: 10,
+            removed: 2,
+            summary: "init".to_owned(),
+        },
+    ));
+    state.apply_event(&mk(
+        4,
+        EventDetail::FileDiff {
+            task: Some("t1".to_owned()),
+            path: "src/a.rs".to_owned(),
+            added: 1,
+            removed: 0,
+            summary: "dup".to_owned(),
+        },
+    ));
+
+    let rec = state.tasks.get("t1").expect("t1");
+    assert_eq!(rec.status, TaskStatus::Pending);
+    assert_eq!(rec.latest_rationale_seq, Some(2));
+    assert_eq!(rec.last_updated_seq, 4);
+    assert_eq!(
+        rec.modified_files,
+        vec!["docs/briefs/14.md".to_owned(), "src/a.rs".to_owned()]
+    );
+
+    // Cap modified_files at MAX_TASK_MODIFIED_FILES (64) across 80 distinct paths
+    for i in 0..80u64 {
+        state.apply_event(&mk(
+            10 + i,
+            EventDetail::FileDiff {
+                task: Some("t-cap".to_owned()),
+                path: format!("src/mod_{i}.rs"),
+                added: 1,
+                removed: 0,
+                summary: "touch".to_owned(),
+            },
+        ));
+    }
+    let cap_rec = state.tasks.get("t-cap").expect("t-cap");
+    assert_eq!(cap_rec.modified_files.len(), MAX_TASK_MODIFIED_FILES);
+    assert_eq!(cap_rec.modified_files[0], "src/mod_0.rs");
+    assert_eq!(cap_rec.modified_files[63], "src/mod_63.rs");
+
+    // Cancelled clears prior completion_evidence and stays Cancelled on blocking HumanRequest
+    state.apply_event(&mk(
+        100,
+        EventDetail::StateUpdate {
+            task: "t-done".to_owned(),
+            status: TaskStatus::Completed,
+            evidence: Some(CompletionEvidence::Proof { seq: 1 }),
+            note: None,
+            artifacts: Vec::new(),
+        },
+    ));
+    assert!(
+        state
+            .tasks
+            .get("t-done")
+            .unwrap()
+            .completion_evidence
+            .is_some()
+    );
+    state.apply_event(&mk(
+        101,
+        EventDetail::StateUpdate {
+            task: "t-done".to_owned(),
+            status: TaskStatus::Cancelled,
+            evidence: None,
+            note: Some("Reverted feature".to_owned()),
+            artifacts: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        state.tasks.get("t-done").unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(state.tasks.get("t-done").unwrap().completion_evidence, None);
+
+    state.apply_event(&mk(
+        102,
+        EventDetail::HumanRequest {
+            request_id: "REQ-AFTER-CANCEL".to_owned(),
+            task: "t-done".to_owned(),
+            intent: A2HIntent::Authorize,
+            question: "Still cancelled?".to_owned(),
+            options: vec!["Yes".to_owned()],
+            blocking: true,
+        },
+    ));
+    assert_eq!(
+        state.tasks.get("t-done").unwrap().status,
+        TaskStatus::Cancelled
+    );
+}
+
+#[test]
+fn s14_o8_v1_blake3_hash_backward_compatibility() {
+    use arlog::adapters::outbound::Blake3Hasher;
+    use arlog::core::ports::Hasher;
+
+    let hasher = Blake3Hasher;
+
+    let legacy_jsons = [
+        r#"{"schema_version":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","seq":1,"ts":"2026-12-06T00:00:00Z","session":"2026-12-06-001","branch":"main","actor":"human-cli","prev_hash":"GENESIS","hash":"","type":"intent","payload":{"goal":"Ship v1"}}"#,
+        r#"{"schema_version":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAW","seq":2,"ts":"2026-12-06T00:00:01Z","session":"2026-12-06-001","branch":"main","actor":"agent-1","prev_hash":"abc","hash":"","type":"rationale","payload":{"decision":"D","reason":"R"}}"#,
+        r#"{"schema_version":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAX","seq":3,"ts":"2026-12-06T00:00:02Z","session":"2026-12-06-001","branch":"main","actor":"agent-1","prev_hash":"def","hash":"","type":"file_diff","payload":{"path":"src/lib.rs","added":5,"removed":1,"summary":"update"}}"#,
+        r#"{"schema_version":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAY","seq":4,"ts":"2026-12-06T00:00:03Z","session":"2026-12-06-001","branch":"main","actor":"agent-1","prev_hash":"ghi","hash":"","type":"state_update","payload":{"task":"t1","status":"IN_PROGRESS","evidence":null,"note":null}}"#,
+    ];
+
+    for raw in legacy_jsons {
+        let ev: Event = serde_json::from_str(raw).expect("deserialize legacy v1 event");
+        let reserialized = serde_json::to_string(&ev).expect("reserialize");
+        assert_eq!(reserialized, raw, "must not emit absent Slice 14 fields");
+        assert!(!reserialized.contains("\"cleared\""));
+        assert!(!reserialized.contains("\"artifacts\""));
+
+        let h1 = hasher.compute_event_hash(&ev).expect("hash");
+        let ev_again: Event = serde_json::from_str(&reserialized).unwrap();
+        let h2 = hasher.compute_event_hash(&ev_again).expect("hash2");
+        assert_eq!(h1, h2);
     }
 }

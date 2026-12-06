@@ -171,10 +171,12 @@ impl Redactor for RegexRedactor {
 
     fn sanitize_payload(&self, payload: &mut EventDetail) {
         match payload {
-            EventDetail::Intent { goal } => {
+            EventDetail::Intent { goal, .. } => {
                 self.redact_field_in_place(goal);
             }
-            EventDetail::Rationale { decision, reason } => {
+            EventDetail::Rationale {
+                decision, reason, ..
+            } => {
                 self.redact_field_in_place(decision);
                 self.redact_field_in_place(reason);
             }
@@ -201,8 +203,13 @@ impl Redactor for RegexRedactor {
                 self.redact_field_in_place(cmd);
                 self.redact_field_in_place(output_snippet);
             }
-            EventDetail::StateUpdate { note, .. } => {
+            EventDetail::StateUpdate {
+                note, artifacts, ..
+            } => {
                 self.redact_opt_field_in_place(note);
+                for artifact in artifacts {
+                    self.redact_field_in_place(artifact);
+                }
             }
             EventDetail::HumanRequest {
                 question, options, ..

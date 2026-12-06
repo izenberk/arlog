@@ -64,11 +64,14 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
     } else {
         Some(MAX_DASHBOARD_COMPLETED_TASKS)
     };
-    let (tasks, archived_completed) = windowed_tasks(state, max_completed);
-    if tasks.is_empty() && archived_completed == 0 {
+    let windowed = windowed_tasks(state, max_completed);
+    if windowed.visible.is_empty()
+        && windowed.archived_completed == 0
+        && windowed.archived_cancelled == 0
+    {
         let _ = writeln!(out, "  (none)");
     } else {
-        for (name, record) in tasks {
+        for (name, record) in windowed.visible {
             let safe_name = sanitize_single_line(name, MAX_IDENTIFIER_DISPLAY_BYTES);
             let status = task_status_str(record.status);
             let badge = verification_badge(record, state);
@@ -82,6 +85,9 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
                 record.attempts, record.failed_proofs
             );
 
+            if let Some(rat_seq) = record.latest_rationale_seq {
+                let _ = writeln!(out, "    Rationale: #{rat_seq}");
+            }
             if let Some(err) = &record.last_error {
                 let safe_err = sanitize_single_line(err, MAX_SINGLE_LINE_BYTES);
                 if !safe_err.is_empty() {
@@ -97,10 +103,18 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
                 let _ = writeln!(out, "    Files    : {}", files.join(", "));
             }
         }
-        if archived_completed > 0 {
+        if windowed.archived_completed > 0 {
             let _ = writeln!(
                 out,
-                "  ... ({archived_completed} older completed tasks archived; run 'arlog status --all' to view all)"
+                "  ... ({} older completed tasks archived; run 'arlog status --all' to view all)",
+                windowed.archived_completed
+            );
+        }
+        if windowed.archived_cancelled > 0 {
+            let _ = writeln!(
+                out,
+                "  ... ({} cancelled tasks archived; run 'arlog status --all' to view all)",
+                windowed.archived_cancelled
             );
         }
     }

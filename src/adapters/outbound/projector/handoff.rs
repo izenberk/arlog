@@ -16,7 +16,7 @@ use super::{
 // Worst-case empty section + omission footer reservations (in UTF-8 bytes)
 // for sections not yet emitted so total output never exceeds MAX_HANDOFF_BYTES.
 const RESERVE_SECURITY_ALERTS: usize = 68; // "security_alerts: []\n" + "security_alerts_omitted: <u64>\n"
-const RESERVE_TASKS: usize = 96; // "tasks: []\n" + "tasks_omitted: <u64>\n" + "completed_tasks_archived: <u64>\n"
+const RESERVE_TASKS: usize = 144; // "tasks: []\n" + "tasks_omitted: <u64>\n" + "completed_tasks_archived: <u64>\n" + "cancelled_tasks_archived: <u64>\n"
 const RESERVE_DECISIONS: usize = 108; // "decisions: []\n" + superseded + omitted
 const RESERVE_DELTA_EVENTS: usize = 64; // "delta_events: []\n" + "delta_events_omitted: <u64>\n"
 
@@ -64,21 +64,33 @@ pub(crate) fn render_compact_handoff(
         reserve_after_alerts,
     );
 
-    // Tier 3: Tasks (all active + newest K completed, formatted lazily)
-    let (tasks, archived_completed) = windowed_tasks(state, Some(MAX_HANDOFF_COMPLETED_TASKS));
-    let archived_line = if archived_completed > 0 {
-        format!("completed_tasks_archived: {archived_completed}\n")
+    // Tier 3: Tasks (all active + newest K completed; cancelled tasks archived, formatted lazily)
+    let windowed = windowed_tasks(state, Some(MAX_HANDOFF_COMPLETED_TASKS));
+    let archived_line = if windowed.archived_completed > 0 {
+        format!(
+            "completed_tasks_archived: {}\n",
+            windowed.archived_completed
+        )
+    } else {
+        String::new()
+    };
+    let cancelled_line = if windowed.archived_cancelled > 0 {
+        format!(
+            "cancelled_tasks_archived: {}\n",
+            windowed.archived_cancelled
+        )
     } else {
         String::new()
     };
     let reserve_after_tasks = RESERVE_DECISIONS
         .saturating_add(RESERVE_DELTA_EVENTS)
-        .saturating_add(archived_line.len());
+        .saturating_add(archived_line.len())
+        .saturating_add(cancelled_line.len());
     append_budgeted_list(
         &mut out,
         "tasks",
         "tasks_omitted",
-        tasks.into_iter(),
+        windowed.visible.into_iter(),
         |(name, rec)| format_task_entry(name, rec, state),
         reserve_after_tasks,
     );
@@ -86,11 +98,22 @@ pub(crate) fn render_compact_handoff(
         && out
             .len()
             .saturating_add(archived_line.len())
+            .saturating_add(cancelled_line.len())
             .saturating_add(RESERVE_DECISIONS)
             .saturating_add(RESERVE_DELTA_EVENTS)
             <= MAX_HANDOFF_BYTES
     {
         out.push_str(&archived_line);
+    }
+    if !cancelled_line.is_empty()
+        && out
+            .len()
+            .saturating_add(cancelled_line.len())
+            .saturating_add(RESERVE_DECISIONS)
+            .saturating_add(RESERVE_DELTA_EVENTS)
+            <= MAX_HANDOFF_BYTES
+    {
+        out.push_str(&cancelled_line);
     }
 
     // Tier 4: Active Decisions (non-superseded, newest-first, formatted lazily)
@@ -399,6 +422,9 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
             yaml_quote(proof_stage_str(stage))
         );
     }
+    if let Some(rat_seq) = record.latest_rationale_seq {
+        let _ = writeln!(out, "    latest_rationale_seq: {rat_seq}");
+    }
     if let Some(ev) = &record.completion_evidence {
         let ev_str = format_completion_evidence(ev);
         let _ = writeln!(
@@ -486,14 +512,32 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
     }
 
     match &event.detail {
-        EventDetail::Intent { goal } => {
-            let _ = writeln!(
-                out,
-                "    goal: {}",
-                yaml_quote(&sanitize_single_line(goal, MAX_HANDOFF_DELTA_FIELD_BYTES))
-            );
+        EventDetail::Intent { goal, cleared } => {
+            if *cleared || goal.trim().is_empty() {
+                let _ = writeln!(out, "    cleared: true");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    goal: {}",
+                    yaml_quote(&sanitize_single_line(goal, MAX_HANDOFF_DELTA_FIELD_BYTES))
+                );
+            }
         }
-        EventDetail::Rationale { decision, reason } => {
+        EventDetail::Rationale {
+            task,
+            decision,
+            reason,
+        } => {
+            if let Some(task_name) = task {
+                let _ = writeln!(
+                    out,
+                    "    task: {}",
+                    yaml_quote(&sanitize_single_line(
+                        task_name,
+                        MAX_IDENTIFIER_DISPLAY_BYTES
+                    ))
+                );
+            }
             let _ = writeln!(
                 out,
                 "    decision: {}",
@@ -555,11 +599,22 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             }
         }
         EventDetail::FileDiff {
+            task,
             path,
             added,
             removed,
             summary,
         } => {
+            if let Some(task_name) = task {
+                let _ = writeln!(
+                    out,
+                    "    task: {}",
+                    yaml_quote(&sanitize_single_line(
+                        task_name,
+                        MAX_IDENTIFIER_DISPLAY_BYTES
+                    ))
+                );
+            }
             let _ = writeln!(
                 out,
                 "    path: {}",
@@ -613,6 +668,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             status,
             evidence,
             note,
+            artifacts,
         } => {
             let _ = writeln!(
                 out,
@@ -634,6 +690,18 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                     "    note: {}",
                     yaml_quote(&sanitize_single_line(note, MAX_HANDOFF_DELTA_FIELD_BYTES))
                 );
+            }
+            if !artifacts.is_empty() {
+                let mut items: Vec<String> = artifacts
+                    .iter()
+                    .take(MAX_HANDOFF_MODIFIED_FILES)
+                    .map(|a| yaml_quote(&sanitize_single_line(a, MAX_SINGLE_LINE_BYTES)))
+                    .collect();
+                if artifacts.len() > MAX_HANDOFF_MODIFIED_FILES {
+                    let extra = artifacts.len().saturating_sub(MAX_HANDOFF_MODIFIED_FILES);
+                    items.push(yaml_quote(&format!("... (+{extra} more)")));
+                }
+                let _ = writeln!(out, "    artifacts: [{}]", items.join(", "));
             }
         }
         EventDetail::HumanRequest {
