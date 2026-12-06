@@ -27,6 +27,7 @@ pub(crate) struct BoundedCapture {
     tail_pos: usize,
     tail_wrapped: bool,
     total_bytes: u64,
+    hasher: blake3::Hasher,
     flood_exceeded: bool,
 }
 
@@ -47,6 +48,7 @@ impl BoundedCapture {
             tail_pos: 0,
             tail_wrapped: false,
             total_bytes: 0,
+            hasher: blake3::Hasher::new(),
             flood_exceeded: false,
         }
     }
@@ -61,6 +63,7 @@ impl BoundedCapture {
             return false;
         }
         self.total_bytes = next_total;
+        self.hasher.update(chunk);
 
         let head_rem = self.head_raw_cap.saturating_sub(self.head.len());
         if head_rem > 0 {
@@ -147,26 +150,35 @@ impl BoundedCapture {
         out
     }
 
-    pub(crate) fn finalize<R: Redactor>(self, redactor: &R) -> (String, bool) {
+    pub(crate) fn finalize<R: Redactor>(
+        self,
+        redactor: &R,
+        effective_max_output_bytes: usize,
+    ) -> (String, bool, u64, Option<String>) {
+        let cap = effective_max_output_bytes.min(self.max_output_bytes);
+        if cap == 0 {
+            if self.total_bytes == 0 {
+                return (String::new(), false, 0, None);
+            }
+            let digest = self.hasher.finalize().to_hex().as_str().to_owned();
+            return (String::new(), true, self.total_bytes, Some(digest));
+        }
+
         if self.total_bytes <= self.head_raw_cap as u64 {
             // `self.head` holds 100% of raw stream bytes without dropping the middle.
             let raw_all = Zeroizing::new(String::from_utf8_lossy(&self.head).into_owned());
             let redacted = redactor.sanitize_text(raw_all);
-            if redacted.len() <= self.max_output_bytes {
-                return (redacted, false);
+            if redacted.len() <= cap {
+                return (redacted, false, self.total_bytes, None);
             }
-            let assembled = assemble_truncated(
-                &redacted,
-                &redacted,
-                redacted.len() as u64,
-                self.max_output_bytes,
-            );
-            return (assembled, true);
+            let assembled = assemble_truncated(&redacted, &redacted, redacted.len() as u64, cap);
+            let digest = self.hasher.finalize().to_hex().as_str().to_owned();
+            return (assembled, true, self.total_bytes, Some(digest));
         }
 
         // True overflow: limit head slice to `head_budget + overlap` so head cannot
         // bleed into bytes already owned by `tail_ring` if head redaction shrinks heavily.
-        let head_slice_cap = (self.max_output_bytes / 4).saturating_add(CAPTURE_OVERLAP_BYTES);
+        let head_slice_cap = (cap / 4).saturating_add(CAPTURE_OVERLAP_BYTES);
         let head_slice = self
             .head
             .get(..head_slice_cap.min(self.head.len()))
@@ -184,13 +196,9 @@ impl BoundedCapture {
             redacted_tail
         };
 
-        let assembled = assemble_truncated(
-            &redacted_head,
-            &redacted_tail,
-            self.total_bytes,
-            self.max_output_bytes,
-        );
-        (assembled, true)
+        let assembled = assemble_truncated(&redacted_head, &redacted_tail, self.total_bytes, cap);
+        let digest = self.hasher.finalize().to_hex().as_str().to_owned();
+        (assembled, true, self.total_bytes, Some(digest))
     }
 }
 
@@ -351,8 +359,13 @@ mod tests {
         for chunk in payload.chunks(1_024) {
             assert!(cap.push_chunk(chunk));
         }
-        let (snippet, truncated) = cap.finalize(&redactor);
+        let (snippet, truncated, total_bytes, digest) = cap.finalize(&redactor, 16_384);
         assert!(truncated);
+        assert_eq!(total_bytes, payload.len() as u64);
+        assert_eq!(
+            digest.as_deref(),
+            Some(blake3::hash(&payload).to_hex().as_str())
+        );
         assert!(snippet.len() <= 16_384);
         assert!(!snippet.contains(token));
         assert!(!snippet.contains("ghp_"));
@@ -366,7 +379,7 @@ mod tests {
         }
         assert!(short_secrets.len() <= 256);
         assert!(cap_expand.push_chunk(short_secrets.as_bytes()));
-        let (snippet2, truncated2) = cap_expand.finalize(&redactor);
+        let (snippet2, truncated2, _, _) = cap_expand.finalize(&redactor, 256);
         assert!(truncated2);
         assert!(snippet2.len() <= 256);
         assert!(!snippet2.contains("u:p@"));
@@ -384,7 +397,7 @@ mod tests {
         for chunk in data.chunks(137) {
             assert!(cap.push_chunk(chunk));
         }
-        let (snippet, truncated) = cap.finalize(&redactor);
+        let (snippet, truncated, _, _) = cap.finalize(&redactor, 256);
         assert!(truncated);
         assert!(snippet.len() <= 256);
         assert!(snippet.ends_with('🦀'));
@@ -417,7 +430,7 @@ mod tests {
         for chunk in payload.chunks(1_024) {
             assert!(cap.push_chunk(chunk));
         }
-        let (snippet, truncated) = cap.finalize(&redactor);
+        let (snippet, truncated, _, _) = cap.finalize(&redactor, 16_384);
         assert!(truncated);
         assert!(snippet.len() <= 16_384);
         assert!(snippet.contains("[REDACTED:PRIVATE_KEY]"));
@@ -435,7 +448,7 @@ mod tests {
         let long_bearer = format!("PRE Bearer {} POST", "A".repeat(280));
         assert!(long_bearer.len() > 256);
         assert!(cap_small.push_chunk(long_bearer.as_bytes()));
-        let (snippet, truncated) = cap_small.finalize(&redactor);
+        let (snippet, truncated, _, _) = cap_small.finalize(&redactor, 256);
         assert!(!truncated, "shrunk output fits within cap: {snippet}");
         assert_eq!(snippet, "PRE Bearer [REDACTED:BEARER_TOKEN] POST");
 
@@ -456,7 +469,7 @@ mod tests {
         for chunk in stream.chunks(1_024) {
             assert!(cap_large.push_chunk(chunk));
         }
-        let (snippet_large, truncated_large) = cap_large.finalize(&redactor);
+        let (snippet_large, truncated_large, _, _) = cap_large.finalize(&redactor, 16_384);
         assert!(truncated_large);
         assert!(snippet_large.len() <= 16_384);
         assert_eq!(

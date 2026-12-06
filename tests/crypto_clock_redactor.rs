@@ -307,6 +307,9 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         stage: ProofStage::Green,
         output_snippet: "ok sk-live-1234567890abcdef1234".to_owned(),
         verified_by_os: true,
+        duration_ms: None,
+        output_bytes: None,
+        output_blake3: None,
     };
     redactor.sanitize_payload(&mut proof);
     assert_eq!(
@@ -318,6 +321,9 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             stage: ProofStage::Green,
             output_snippet: "ok [REDACTED:API_KEY]".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         }
     );
 

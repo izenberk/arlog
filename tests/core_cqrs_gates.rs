@@ -89,6 +89,7 @@ enum MockProofOutcome {
 
 struct FakeProofRunner {
     outcome: Mutex<MockProofOutcome>,
+    queue: Mutex<std::collections::VecDeque<MockProofOutcome>>,
     calls: AtomicUsize,
 }
 
@@ -96,12 +97,18 @@ impl FakeProofRunner {
     fn new(outcome: MockProofOutcome) -> Self {
         Self {
             outcome: Mutex::new(outcome),
+            queue: Mutex::new(std::collections::VecDeque::new()),
             calls: AtomicUsize::new(0),
         }
     }
 
     fn set_outcome(&self, outcome: MockProofOutcome) {
         *self.outcome.lock().expect("lock") = outcome;
+    }
+
+    fn push_outcomes(&self, outcomes: impl IntoIterator<Item = MockProofOutcome>) {
+        let mut q = self.queue.lock().expect("lock");
+        q.extend(outcomes);
     }
 
     fn call_count(&self) -> usize {
@@ -118,7 +125,13 @@ impl ProofRunner for FakeProofRunner {
         _max_output_bytes: usize,
     ) -> Result<ProofExecutionResult, ArlogError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        match self.outcome.lock().expect("lock").clone() {
+        let next = self
+            .queue
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or_else(|| self.outcome.lock().expect("lock").clone());
+        match next {
             MockProofOutcome::Result(res) => Ok(res),
             MockProofOutcome::AllowlistDenied(cmd) => Err(ArlogError::AllowlistDenied { cmd }),
             MockProofOutcome::ExecutionFailed(cmd, reason) => {
@@ -445,6 +458,9 @@ fn new_rig() -> TestRig {
             output_snippet: "ok".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 5,
+            output_bytes: 2,
+            output_blake3: None,
         },
     )));
 
@@ -532,6 +548,9 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             output_snippet: "failed".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 10,
+            output_bytes: 6,
+            output_blake3: None,
         }));
     let red_ev = rig
         .cmd
@@ -559,6 +578,9 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             output_snippet: "ok".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 12,
+            output_bytes: 2,
+            output_blake3: None,
         }));
     let green_ev = rig
         .cmd
@@ -586,6 +608,9 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             output_snippet: "regression".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 8,
+            output_bytes: 10,
+            output_blake3: None,
         }));
     let _newer_red = rig
         .cmd
@@ -613,6 +638,9 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             output_snippet: "fixed".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 9,
+            output_bytes: 5,
+            output_blake3: None,
         }));
     let fresh_green = rig
         .cmd
@@ -941,6 +969,9 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             stage: ProofStage::Green,
             output_snippet: "ok".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::ProofFailed,
@@ -1004,6 +1035,9 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             output_snippet: "test failed".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 15,
+            output_bytes: 11,
+            output_blake3: None,
         }));
     let red = rig
         .cmd
@@ -1027,6 +1061,9 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             output_snippet: "4 passed".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 20,
+            output_bytes: 8,
+            output_blake3: None,
         }));
     let green = rig
         .cmd
@@ -1049,6 +1086,9 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             output_snippet: "hung on test_deadlock".to_owned(),
             timed_out: true,
             truncated: false,
+            duration_ms: 60_000,
+            output_bytes: 21,
+            output_blake3: None,
         }));
     assert!(matches!(
         rig.cmd.run_proof("main", "bug-1", "cargo", &["test"]),
@@ -1441,6 +1481,9 @@ fn rt_high1_oversized_raw_input_rejected_before_redaction() {
             output_snippet: "ok".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 5,
+            output_bytes: 2,
+            output_blake3: None,
         },
     )));
     let cmd = CommandService::new(
@@ -1644,4 +1687,199 @@ fn rt_med2_empty_hash_and_blank_request_option_rejected() {
         verify_event_chain("main", &[ev], &PermissiveHasher),
         Err(ArlogError::HashChainMismatch { seq: 1, .. })
     ));
+}
+
+/// Slice 13 Oracle O2: Multi-proof CompletionEvidence::ProofSet (including anti-stale guard
+/// against pre-failure proofs) and sequential fail-fast run_proof_suite.
+#[test]
+fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
+    use arlog::core::domain::ProofSuiteStep;
+
+    let rig = new_rig();
+    let green_res = |ms: u64| {
+        MockProofOutcome::Result(ProofExecutionResult {
+            exit_code: 0,
+            output_snippet: "ok".to_owned(),
+            timed_out: false,
+            truncated: false,
+            duration_ms: ms,
+            output_bytes: 2,
+            output_blake3: None,
+        })
+    };
+    let red_res = |ms: u64| {
+        MockProofOutcome::Result(ProofExecutionResult {
+            exit_code: 1,
+            output_snippet: "failed".to_owned(),
+            timed_out: false,
+            truncated: false,
+            duration_ms: ms,
+            output_bytes: 6,
+            output_blake3: None,
+        })
+    };
+
+    let steps = vec![
+        ProofSuiteStep {
+            program: "cargo".to_owned(),
+            args: vec!["fmt".to_owned()],
+            timeout_secs: Some(30),
+        },
+        ProofSuiteStep {
+            program: "cargo".to_owned(),
+            args: vec!["clippy".to_owned()],
+            timeout_secs: Some(60),
+        },
+        ProofSuiteStep {
+            program: "cargo".to_owned(),
+            args: vec!["test".to_owned()],
+            timeout_secs: None,
+        },
+    ];
+
+    // 1. Mid-suite RED stops before step 3 (fail-fast)
+    rig.runner
+        .push_outcomes([green_res(11), red_res(22), green_res(33)]);
+    let fail_run = rig
+        .cmd
+        .run_proof_suite("main", "slice-13", &steps)
+        .expect("suite returns Ok with passed=false on RED");
+    assert!(!fail_run.passed);
+    assert_eq!(fail_run.total_steps, 3);
+    assert_eq!(fail_run.failed_step, Some(2));
+    assert_eq!(fail_run.events.len(), 2);
+    assert_eq!(rig.runner.call_count(), 2);
+    // Drain the unused 3rd queued outcome
+    rig.runner.queue.lock().expect("lock").clear();
+
+    let pre_fail_green_seq = fail_run.events[0].seq;
+    let red_seq = fail_run.events[1].seq;
+
+    // 2. Run a fresh single GREEN proof after the RED failure -> citing [pre_fail_green_seq, post_green]
+    //    must be REJECTED because pre_fail_green_seq predates the RED failure!
+    rig.runner.push_outcomes([green_res(15)]);
+    let post_green = rig
+        .cmd
+        .run_proof("main", "slice-13", "cargo", &["test"])
+        .expect("post green");
+    assert!(matches!(
+        rig.cmd.append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "slice-13".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet {
+                    seqs: vec![pre_fail_green_seq, post_green.seq],
+                }),
+                note: None,
+            },
+        ),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Citing a RED seq inside ProofSet -> rejected
+    assert!(matches!(
+        rig.cmd.append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "slice-13".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet {
+                    seqs: vec![red_seq, post_green.seq],
+                }),
+                note: None,
+            },
+        ),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // 3. Re-run full 3-step suite all GREEN -> all 3 seqs > red_seq -> ProofSet completes cleanly
+    rig.runner
+        .push_outcomes([green_res(10), green_res(20), green_res(30)]);
+    let ok_run = rig
+        .cmd
+        .run_proof_suite("main", "slice-13", &steps)
+        .expect("all green suite");
+    assert!(ok_run.passed);
+    assert_eq!(ok_run.failed_step, None);
+    assert_eq!(ok_run.events.len(), 3);
+    let seqs: Vec<u64> = ok_run.events.iter().map(|e| e.seq).collect();
+    assert!(matches!(
+        ok_run.events[2].detail,
+        EventDetail::Proof {
+            duration_ms: Some(30),
+            ..
+        }
+    ));
+
+    // Missing latest proof in ProofSet -> rejected
+    assert!(matches!(
+        rig.cmd.append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "slice-13".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet {
+                    seqs: vec![seqs[0], seqs[1]],
+                }),
+                note: None,
+            },
+        ),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Cross-task ProofSet -> rejected
+    assert!(matches!(
+        rig.cmd.append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "other-task".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
+                note: None,
+            },
+        ),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Valid ProofSet completes cleanly
+    let done = rig
+        .cmd
+        .append_event(
+            "main",
+            "agent-1",
+            AuthorityTier::AgentRecorded,
+            EventDetail::StateUpdate {
+                task: "slice-13".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
+                note: Some("All 3 gates verified".to_owned()),
+            },
+        )
+        .expect("proof_set completion");
+    let state = rig.query.get_state("main").expect("state");
+    let rec = state.tasks.get("slice-13").expect("task");
+    assert_eq!(rec.status, TaskStatus::Completed);
+    assert_eq!(
+        rec.completion_evidence,
+        Some(CompletionEvidence::ProofSet { seqs })
+    );
+    assert_eq!(rec.last_updated_seq, done.seq);
+
+    // 4. Halted branch pre-flight check prevents spawning any suite step
+    let calls_before_halt = rig.runner.call_count();
+    rig.store.halt_branch("main", "simulated tamper");
+    assert!(matches!(
+        rig.cmd.run_proof_suite("main", "slice-13", &steps),
+        Err(ArlogError::BranchHalted { .. })
+    ));
+    assert_eq!(rig.runner.call_count(), calls_before_halt);
 }

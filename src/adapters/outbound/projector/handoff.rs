@@ -399,14 +399,13 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
             yaml_quote(proof_stage_str(stage))
         );
     }
-    if let Some(ev) = record.completion_evidence {
-        let ev_str = match ev {
-            CompletionEvidence::Proof { seq } => format!("proof:#{seq}"),
-            CompletionEvidence::HumanWaiver { decision_seq } => {
-                format!("waiver:#{decision_seq}")
-            }
-        };
-        let _ = writeln!(out, "    evidence: {}", yaml_quote(&ev_str));
+    if let Some(ev) = &record.completion_evidence {
+        let ev_str = format_completion_evidence(ev);
+        let _ = writeln!(
+            out,
+            "    evidence: {}",
+            yaml_quote(&sanitize_single_line(&ev_str, MAX_SINGLE_LINE_BYTES))
+        );
     }
     if let Some(err) = &record.last_error {
         let safe_err = sanitize_single_line(err, MAX_SINGLE_LINE_BYTES);
@@ -584,6 +583,9 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             stage,
             output_snippet: _,
             verified_by_os,
+            duration_ms,
+            output_bytes,
+            output_blake3: _,
         } => {
             // Raw output_snippet is strictly omitted in compact handoff (90% token saving).
             let _ = writeln!(
@@ -599,6 +601,12 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             let _ = writeln!(out, "    exit_code: {exit_code}");
             let _ = writeln!(out, "    stage: {}", yaml_quote(proof_stage_str(*stage)));
             let _ = writeln!(out, "    verified_by_os: {verified_by_os}");
+            if let Some(ms) = duration_ms {
+                let _ = writeln!(out, "    duration_ms: {ms}");
+            }
+            if let Some(bytes) = output_bytes {
+                let _ = writeln!(out, "    output_bytes: {bytes}");
+            }
         }
         EventDetail::StateUpdate {
             task,
@@ -613,13 +621,12 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             );
             let _ = writeln!(out, "    status: {}", yaml_quote(task_status_str(*status)));
             if let Some(ev) = evidence {
-                let ev_str = match ev {
-                    CompletionEvidence::Proof { seq } => format!("proof:#{seq}"),
-                    CompletionEvidence::HumanWaiver { decision_seq } => {
-                        format!("waiver:#{decision_seq}")
-                    }
-                };
-                let _ = writeln!(out, "    evidence: {}", yaml_quote(&ev_str));
+                let ev_str = format_completion_evidence(ev);
+                let _ = writeln!(
+                    out,
+                    "    evidence: {}",
+                    yaml_quote(&sanitize_single_line(&ev_str, MAX_SINGLE_LINE_BYTES))
+                );
             }
             if let Some(note) = note {
                 let _ = writeln!(
@@ -744,6 +751,31 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
     }
 
     out
+}
+
+fn format_completion_evidence(ev: &CompletionEvidence) -> String {
+    use crate::core::domain::MAX_PROOF_SET_SEQS;
+
+    match ev {
+        CompletionEvidence::Proof { seq } => format!("proof:#{seq}"),
+        CompletionEvidence::ProofSet { seqs } => {
+            let mut out = String::from("proof_set:");
+            for (idx, seq) in seqs.iter().take(MAX_PROOF_SET_SEQS).enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "#{seq}");
+            }
+            if seqs.len() > MAX_PROOF_SET_SEQS {
+                let extra = seqs.len().saturating_sub(MAX_PROOF_SET_SEQS);
+                let _ = write!(out, ",...(+{extra})");
+            }
+            out
+        }
+        CompletionEvidence::HumanWaiver { decision_seq } => {
+            format!("waiver:#{decision_seq}")
+        }
+    }
 }
 
 fn event_type_snake(detail: &EventDetail) -> &'static str {

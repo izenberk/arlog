@@ -226,12 +226,29 @@ fn format_proof_summary(
 ) -> String {
     match (
         badge,
-        record.completion_evidence,
+        &record.completion_evidence,
         record.latest_proof_seq,
         record.latest_proof_stage,
     ) {
         (VerificationBadge::Waived, Some(CompletionEvidence::HumanWaiver { decision_seq }), ..) => {
             format!("WAIVED (decision #{decision_seq})")
+        }
+        (VerificationBadge::Proven, Some(CompletionEvidence::ProofSet { seqs }), ..)
+            if record.latest_proof_verified =>
+        {
+            use crate::core::domain::MAX_PROOF_SET_SEQS;
+            let mut joined = String::new();
+            for (idx, seq) in seqs.iter().take(MAX_PROOF_SET_SEQS).enumerate() {
+                if idx > 0 {
+                    joined.push_str(", ");
+                }
+                let _ = write!(joined, "#{seq}");
+            }
+            if seqs.len() > MAX_PROOF_SET_SEQS {
+                let extra = seqs.len().saturating_sub(MAX_PROOF_SET_SEQS);
+                let _ = write!(joined, ", ... (+{extra} more)");
+            }
+            format!("OS-VERIFIED GREEN (proof_set: {joined})")
         }
         (VerificationBadge::Proven, _, Some(seq), Some(ProofStage::Green))
             if record.latest_proof_verified =>

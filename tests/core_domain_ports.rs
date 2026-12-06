@@ -64,6 +64,9 @@ fn o1_event_jsonl_round_trip_all_variants() {
             stage: ProofStage::Green,
             output_snippet: "test result: ok. 4 passed; 0 failed".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
         EventDetail::StateUpdate {
             task: "Fix Redis Timeout".to_owned(),
@@ -262,6 +265,9 @@ fn o4_bounds_and_schema_version_enforcement() {
         stage: ProofStage::Green,
         output_snippet: "x".repeat(MAX_PROOF_OUTPUT_BYTES),
         verified_by_os: true,
+        duration_ms: None,
+        output_bytes: None,
+        output_blake3: None,
     };
     assert!(exact_snippet.validate().is_ok());
 
@@ -272,6 +278,9 @@ fn o4_bounds_and_schema_version_enforcement() {
         stage: ProofStage::Green,
         output_snippet: "x".repeat(MAX_PROOF_OUTPUT_BYTES + 1),
         verified_by_os: true,
+        duration_ms: None,
+        output_bytes: None,
+        output_blake3: None,
     };
     assert!(matches!(
         oversize_snippet.validate(),
@@ -474,6 +483,7 @@ fn o7_root_and_fork_state_initialization() {
             modified_files: vec!["src/worker.rs".to_owned()],
             attempts: 1,
             failed_proofs: 1,
+            last_failed_proof_seq: Some(10),
             last_updated_seq: 10,
             last_error: Some("timeout".to_owned()),
             completion_evidence: None,
@@ -745,6 +755,9 @@ impl ProofRunner for MockRunner {
             output_snippet: "ok".to_owned(),
             timed_out: false,
             truncated: false,
+            duration_ms: 1,
+            output_bytes: 2,
+            output_blake3: None,
         })
     }
 }
@@ -1207,6 +1220,9 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             stage: ProofStage::Red,
             output_snippet: "failed".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
     };
     state.apply_event(&red_ev);
@@ -1228,6 +1244,9 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             stage: ProofStage::Green,
             output_snippet: "ok".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
     };
     state.apply_event(&green_ev);
@@ -1312,6 +1331,211 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
     let legacy_task = parsed.tasks.get("legacy-task").unwrap();
     assert_eq!(legacy_task.attempts, 5);
     assert_eq!(legacy_task.failed_proofs, 0);
+    assert_eq!(legacy_task.last_failed_proof_seq, None);
     assert_eq!(legacy_task.last_updated_seq, 0);
     assert_eq!(parsed.decisions.get(&3).unwrap().summary, None);
+}
+
+/// Slice 13 Oracle O1: Legacy v1 Proof BLAKE3 hash compatibility, Config proof_suites &
+/// green_output_max_bytes bounds, CompletionEvidence::ProofSet bounds, and output_blake3 format.
+#[test]
+fn o1_v1_proof_hash_compat_and_proof_set_validation() {
+    use arlog::adapters::outbound::Blake3Hasher;
+    use arlog::core::domain::{
+        MAX_PROOF_SET_SEQS, MAX_PROOF_SUITE_STEPS, MAX_PROOF_SUITES, ProofSuiteStep, VERIFIER_ACTOR,
+    };
+
+    // 1. Legacy v1 Proof JSON (lacking duration_ms / output_bytes / output_blake3)
+    //    must deserialize cleanly and preserve canonical BLAKE3 hash parity.
+    let v1_detail_json = r#"{"type":"proof","payload":{"task":"legacy-t","cmd":"cargo test","exit_code":0,"stage":"GREEN","output_snippet":"ok","verified_by_os":true}}"#;
+    let detail: EventDetail = serde_json::from_str(v1_detail_json).expect("v1 proof detail");
+    // Re-serialization must NOT inject null/zero duration_ms/output_bytes/output_blake3
+    let reserialized = serde_json::to_string(&detail).expect("reserialize v1 proof");
+    assert_eq!(reserialized, v1_detail_json);
+
+    let mut legacy_ev = Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G0010".to_owned(),
+        seq: 1,
+        ts: "2026-12-02T10:00:00Z".to_owned(),
+        session: "2026-12-02-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: VERIFIER_ACTOR.to_owned(),
+        prev_hash: GENESIS_HASH.to_owned(),
+        hash: String::new(),
+        detail,
+    };
+    let hasher = Blake3Hasher;
+    legacy_ev.hash = hasher.compute_event_hash(&legacy_ev).expect("compute hash");
+    let raw_event_json = serde_json::to_string(&legacy_ev).expect("serialize legacy event");
+    assert!(!raw_event_json.contains("duration_ms"));
+    assert!(!raw_event_json.contains("output_bytes"));
+    assert!(!raw_event_json.contains("output_blake3"));
+    let parsed_ev: Event = serde_json::from_str(&raw_event_json).expect("parse legacy event");
+    assert!(
+        hasher.verify_event_hash(&parsed_ev).expect("verify"),
+        "v1 Proof event hash must verify identically"
+    );
+
+    // 2. Config validation for proof_suites and green_output_max_bytes
+    let mut cfg = Config::default();
+    cfg.proof_suites.insert(
+        "quality-gates".to_owned(),
+        vec![ProofSuiteStep {
+            program: "cargo".to_owned(),
+            args: vec!["test".to_owned(), "--all-targets".to_owned()],
+            timeout_secs: Some(300),
+        }],
+    );
+    cfg.green_output_max_bytes = Some(2048);
+    assert!(cfg.validate().is_ok());
+
+    // green_output_max_bytes == 0 (omit) and 16384 (max) are valid; 1..=255 and >16384 rejected
+    cfg.green_output_max_bytes = Some(0);
+    assert!(cfg.validate().is_ok());
+    cfg.green_output_max_bytes = Some(MAX_PROOF_OUTPUT_BYTES);
+    assert!(cfg.validate().is_ok());
+    for bad_cap in [1usize, 128, 255, MAX_PROOF_OUTPUT_BYTES + 1] {
+        cfg.green_output_max_bytes = Some(bad_cap);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArlogError::InvalidInput {
+                field: "green_output_max_bytes",
+                ..
+            })
+        ));
+    }
+    cfg.green_output_max_bytes = None;
+
+    // Shell wrappers forbidden in proof_suites
+    for shell in ["sh", "/bin/bash", "env", "xargs", "powershell.exe"] {
+        let mut bad_cfg = Config::default();
+        bad_cfg.proof_suites.insert(
+            "bad".to_owned(),
+            vec![ProofSuiteStep {
+                program: shell.to_owned(),
+                args: vec!["-c".to_owned(), "echo hi".to_owned()],
+                timeout_secs: None,
+            }],
+        );
+        assert!(matches!(
+            bad_cfg.validate(),
+            Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                ..
+            })
+        ));
+    }
+
+    // Empty suite, >32 steps, >32 suites, whitespace in suite name rejected
+    let mut empty_suite = Config::default();
+    empty_suite.proof_suites.insert("empty".to_owned(), vec![]);
+    assert!(empty_suite.validate().is_err());
+
+    let mut ws_suite = Config::default();
+    ws_suite.proof_suites.insert(
+        "bad name".to_owned(),
+        vec![ProofSuiteStep {
+            program: "cargo".to_owned(),
+            args: vec![],
+            timeout_secs: None,
+        }],
+    );
+    assert!(ws_suite.validate().is_err());
+
+    let mut too_many_steps = Config::default();
+    too_many_steps.proof_suites.insert(
+        "many".to_owned(),
+        vec![
+            ProofSuiteStep {
+                program: "cargo".to_owned(),
+                args: vec![],
+                timeout_secs: None,
+            };
+            MAX_PROOF_SUITE_STEPS + 1
+        ],
+    );
+    assert!(too_many_steps.validate().is_err());
+
+    let mut too_many_suites = Config::default();
+    for i in 0..=MAX_PROOF_SUITES {
+        too_many_suites.proof_suites.insert(
+            format!("suite-{i}"),
+            vec![ProofSuiteStep {
+                program: "cargo".to_owned(),
+                args: vec![],
+                timeout_secs: None,
+            }],
+        );
+    }
+    assert!(too_many_suites.validate().is_err());
+
+    // 3. ProofSet validation bounds (empty, zero, duplicate, >32, forward seq)
+    for bad_seqs in [
+        vec![],
+        vec![0],
+        vec![1, 2, 1],
+        (1..=(MAX_PROOF_SET_SEQS as u64 + 1)).collect(),
+    ] {
+        let su = EventDetail::StateUpdate {
+            task: "t".to_owned(),
+            status: TaskStatus::Completed,
+            evidence: Some(CompletionEvidence::ProofSet { seqs: bad_seqs }),
+            note: None,
+        };
+        assert!(matches!(
+            su.validate(),
+            Err(ArlogError::InvalidCompletionEvidence { .. })
+        ));
+    }
+
+    let valid_set = EventDetail::StateUpdate {
+        task: "t".to_owned(),
+        status: TaskStatus::Completed,
+        evidence: Some(CompletionEvidence::ProofSet {
+            seqs: vec![2, 3, 4],
+        }),
+        note: None,
+    };
+    assert!(valid_set.validate().is_ok());
+
+    // Forward seq in ProofSet rejected by validate_envelope
+    let forward_ev = Event {
+        schema_version: SCHEMA_VERSION_V1,
+        id: "01ARZ3NDEKTSV4RRFFQ69G0011".to_owned(),
+        seq: 4,
+        ts: "2026-12-06T10:00:00Z".to_owned(),
+        session: "2026-12-06-001".to_owned(),
+        branch: "main".to_owned(),
+        actor: "agent-1".to_owned(),
+        prev_hash: GENESIS_HASH.to_owned(),
+        hash: "a".repeat(64),
+        detail: valid_set,
+    };
+    assert!(matches!(
+        forward_ev.validate_envelope(),
+        Err(ArlogError::InvalidCompletionEvidence { .. })
+    ));
+
+    // Malformed output_blake3 rejected
+    for bad_hex in ["abc", &"Z".repeat(64), &"A".repeat(64)] {
+        let bad_proof = EventDetail::Proof {
+            task: "t".to_owned(),
+            cmd: "cargo test".to_owned(),
+            exit_code: 0,
+            stage: ProofStage::Green,
+            output_snippet: String::new(),
+            verified_by_os: true,
+            duration_ms: Some(10),
+            output_bytes: Some(100),
+            output_blake3: Some(bad_hex.to_owned()),
+        };
+        assert!(matches!(
+            bad_proof.validate(),
+            Err(ArlogError::InvalidInput {
+                field: "output_blake3",
+                ..
+            })
+        ));
+    }
 }

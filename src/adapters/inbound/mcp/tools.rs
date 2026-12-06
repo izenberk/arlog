@@ -164,6 +164,21 @@ impl Drop for RunProofArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RunProofSuiteArgs {
+    branch: Option<String>,
+    task: String,
+    suite: String,
+}
+
+impl Drop for RunProofSuiteArgs {
+    fn drop(&mut self) {
+        self.task.zeroize();
+        self.suite.zeroize();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequestHumanArgs {
     branch: Option<String>,
     actor: Option<String>,
@@ -239,6 +254,7 @@ pub fn dispatch_tool_call(
         "arlog_get_recent_events" => handle_get_recent_events(args_val, active_branch, rt),
         "arlog_append_event" => handle_append_event(args_val, default_actor, active_branch, rt),
         "arlog_run_proof" => handle_run_proof(args_val, active_branch, rt),
+        "arlog_run_proof_suite" => handle_run_proof_suite(args_val, active_branch, rt),
         "arlog_request_human" => handle_request_human(args_val, default_actor, active_branch, rt),
         "arlog_record_decision" => {
             handle_record_decision(args_val, default_actor, active_branch, rt)
@@ -399,7 +415,7 @@ fn handle_append_event(
             EventDetail::StateUpdate {
                 task: std::mem::take(&mut p.task),
                 status: p.status,
-                evidence: p.evidence,
+                evidence: p.evidence.take(),
                 note: p.note.take(),
             }
         }
@@ -438,6 +454,43 @@ fn handle_run_proof(
         .run_proof(branch, &args.task, &args.program, &arg_refs)
     {
         Ok(event) => encode_json_result(&event, "serialize proof event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_run_proof_suite(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: RunProofSuiteArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let steps = match rt.proof_suite(&args.suite) {
+        Ok(steps) => steps,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+
+    match rt.command.run_proof_suite(branch, &args.task, steps) {
+        Ok(result) => {
+            let proof_seqs: Vec<u64> = result.events.iter().map(|ev| ev.seq).collect();
+            encode_json_result(
+                &json!({
+                    "branch": branch,
+                    "task": args.task,
+                    "suite": args.suite,
+                    "passed": result.passed,
+                    "completed_steps": result.events.len(),
+                    "total_steps": result.total_steps,
+                    "failed_step": result.failed_step,
+                    "proof_seqs": proof_seqs,
+                    "events": result.events,
+                }),
+                "serialize proof suite result",
+            )
+        }
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
 }
@@ -600,7 +653,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "arlog_append_event",
-                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). Marking a task COMPLETED requires valid OS-verified Proof or Tier-2 HumanCli waiver evidence.",
+                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -629,6 +682,20 @@ pub fn tool_definitions() -> Value {
                             "maxItems": MAX_PROOF_ARGS,
                             "items": { "type": "string" }
                         }
+                    }
+                }
+            },
+            {
+                "name": "arlog_run_proof_suite",
+                "description": "Execute a named zero-shell proof suite declared in .arlog/config.json sequentially (fail-fast), recording an OS-verified Proof event per step and returning proof_seqs for proof_set completion evidence.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["task", "suite"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "task": { "type": "string" },
+                        "suite": { "type": "string" }
                     }
                 }
             },

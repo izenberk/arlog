@@ -154,15 +154,21 @@ impl Drop for NotifyOnDrop {
     }
 }
 
+pub(crate) struct SandboxExecSpec<'a> {
+    pub workspace_root: &'a Path,
+    pub program: &'a str,
+    pub args: &'a [&'a str],
+    pub cmd_display: &'a str,
+    pub effective_timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub green_output_max_bytes: Option<usize>,
+}
+
 pub(crate) fn run_sandboxed<R: Redactor>(
-    workspace_root: &Path,
-    program: &str,
-    args: &[&str],
-    cmd_display: &str,
-    effective_timeout_secs: u64,
-    max_output_bytes: usize,
+    spec: &SandboxExecSpec<'_>,
     redactor: &R,
 ) -> Result<ProofExecutionResult, ArlogError> {
+    let started = Instant::now();
     let (mut pipe_reader, pipe_writer) = io::pipe().map_err(|source| ArlogError::Io {
         context: "create proof output pipe",
         source,
@@ -174,9 +180,9 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
     // Scope `Command` so parent write pipe handles drop immediately after `spawn()`.
     let child = {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(workspace_root)
+        let mut cmd = Command::new(spec.program);
+        cmd.args(spec.args)
+            .current_dir(spec.workspace_root)
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::from(pipe_writer))
@@ -195,7 +201,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
         cmd.spawn()
             .map_err(|err| ArlogError::ProofExecutionFailed {
-                cmd: cmd_display.to_owned(),
+                cmd: spec.cmd_display.to_owned(),
                 reason: err.to_string(),
             })?
     };
@@ -207,6 +213,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
     let reader_flood = Arc::clone(&flood_flag);
     let reader_notify = Arc::clone(&reader_state);
+    let max_output_bytes = spec.max_output_bytes;
     let reader_handle = thread::Builder::new()
         .name("arlog-proof-reader".to_owned())
         .spawn(move || {
@@ -237,12 +244,12 @@ pub(crate) fn run_sandboxed<R: Redactor>(
             source,
         })?;
 
-    let deadline = Instant::now() + Duration::from_secs(effective_timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(spec.effective_timeout_secs);
     let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
 
     loop {
         if flood_flag.load(Ordering::Acquire) {
-            return abort_on_flood(&mut guard, reader_handle, cmd_display);
+            return abort_on_flood(&mut guard, reader_handle, spec.cmd_display);
         }
 
         match guard.poll_exited_unreaped() {
@@ -251,17 +258,29 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                 // Leader is still an unreaped zombie on Unix, so PGID is kernel-pinned.
                 guard.kill_group_hard();
                 let status = guard.reap_blocking();
-                let capture = join_reader(reader_handle, max_output_bytes);
+                let capture = join_reader(reader_handle, spec.max_output_bytes);
                 if capture.flood_exceeded() || flood_flag.load(Ordering::Acquire) {
-                    return Err(flood_error(cmd_display));
+                    return Err(flood_error(spec.cmd_display));
                 }
-                let (output_snippet, truncated) = capture.finalize(redactor);
                 let exit_code = status.map(status_to_exit_code).unwrap_or(1);
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let effective_cap = if exit_code == 0 {
+                    spec.green_output_max_bytes
+                        .unwrap_or(spec.max_output_bytes)
+                        .min(spec.max_output_bytes)
+                } else {
+                    spec.max_output_bytes
+                };
+                let (output_snippet, truncated, output_bytes, output_blake3) =
+                    capture.finalize(redactor, effective_cap);
                 return Ok(ProofExecutionResult {
                     exit_code,
                     output_snippet,
                     timed_out: false,
                     truncated,
+                    duration_ms,
+                    output_bytes,
+                    output_blake3,
                 });
             }
             Ok(false) => {
@@ -271,8 +290,9 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                         &mut guard,
                         &flood_flag,
                         reader_handle,
-                        cmd_display,
-                        max_output_bytes,
+                        spec.cmd_display,
+                        spec.max_output_bytes,
+                        started,
                         redactor,
                     );
                 }
@@ -298,6 +318,7 @@ fn handle_timeout<R: Redactor>(
     reader_handle: thread::JoinHandle<BoundedCapture>,
     cmd_display: &str,
     max_output_bytes: usize,
+    started: Instant,
     redactor: &R,
 ) -> Result<ProofExecutionResult, ArlogError> {
     guard.kill_group_term();
@@ -325,7 +346,9 @@ fn handle_timeout<R: Redactor>(
     if capture.flood_exceeded() || flood_flag.load(Ordering::Acquire) {
         return Err(flood_error(cmd_display));
     }
-    let (output_snippet, truncated) = capture.finalize(redactor);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (output_snippet, truncated, output_bytes, output_blake3) =
+        capture.finalize(redactor, max_output_bytes);
     let raw_code = final_status
         .map(status_to_exit_code)
         .unwrap_or(TIMEOUT_FALLBACK_EXIT_CODE);
@@ -340,6 +363,9 @@ fn handle_timeout<R: Redactor>(
         output_snippet,
         timed_out: true,
         truncated,
+        duration_ms,
+        output_bytes,
+        output_blake3,
     })
 }
 

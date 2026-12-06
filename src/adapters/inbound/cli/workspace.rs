@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use crate::adapters::outbound::filestore::{ARLOG_DIR_NAME, MAX_CONFIG_JSON_BYTES
 use crate::adapters::outbound::{
     Blake3Hasher, FileStore, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
 };
-use crate::core::domain::{Config, parse_tz_offset_secs};
+use crate::core::domain::{Config, ProofSuiteStep, parse_tz_offset_secs, validate_identifier};
 use crate::core::ports::LedgerStore;
 use crate::core::services::{CommandService, QueryService};
 use crate::error::ArlogError;
@@ -38,6 +39,7 @@ pub struct WorkspaceRuntime {
     pub command: ConcreteCommandService,
     pub query: ConcreteQueryService,
     pub projector: TextProjector,
+    proof_suites: BTreeMap<String, Vec<ProofSuiteStep>>,
     clock: Arc<SystemClock>,
     hasher: Arc<Blake3Hasher>,
     config_digest: [u8; 32],
@@ -68,6 +70,7 @@ impl WorkspaceRuntime {
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
         let (config, config_digest) = load_config_and_digest(&config_path)?;
         let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
+        let proof_suites = config.proof_suites.clone();
         let command = build_command_service(&root, &store, &clock, &hasher, config)?;
         let projector = TextProjector::with_tz_offset_secs(effective_tz);
         let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector);
@@ -78,6 +81,7 @@ impl WorkspaceRuntime {
             command,
             query,
             projector,
+            proof_suites,
             clock,
             hasher,
             config_digest,
@@ -109,8 +113,10 @@ impl WorkspaceRuntime {
         config.validate()?;
         let effective_tz =
             resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
+        let proof_suites = config.proof_suites.clone();
         self.command =
             build_command_service(&self.root, &self.store, &self.clock, &self.hasher, config)?;
+        self.proof_suites = proof_suites;
         self.projector = TextProjector::with_tz_offset_secs(effective_tz);
         self.query = QueryService::new(
             Arc::clone(&self.store),
@@ -119,6 +125,17 @@ impl WorkspaceRuntime {
         );
         self.config_digest = digest;
         Ok(true)
+    }
+
+    pub fn proof_suite(&self, name: &str) -> Result<&[ProofSuiteStep], ArlogError> {
+        validate_identifier("suite", name)?;
+        self.proof_suites
+            .get(name)
+            .map(Vec::as_slice)
+            .ok_or(ArlogError::InvalidInput {
+                field: "suite",
+                reason: "unknown proof suite (not declared in .arlog/config.json)",
+            })
     }
 
     pub fn resolve_branch(&self, requested: Option<&str>) -> Result<String, ArlogError> {
@@ -170,11 +187,10 @@ fn build_command_service(
     config: Config,
 ) -> Result<ConcreteCommandService, ArlogError> {
     let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
-    let verifier = Arc::new(OsProofVerifier::new(
-        root,
-        config.allowlist,
-        Arc::clone(&redactor),
-    )?);
+    let verifier = Arc::new(
+        OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
+            .with_green_output_max_bytes(config.green_output_max_bytes)?,
+    );
     Ok(CommandService::new(
         Arc::clone(store),
         Arc::clone(clock),

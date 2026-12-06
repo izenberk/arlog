@@ -26,6 +26,17 @@ pub const MAX_HANDOFF_COMPLETED_TASKS: usize = 5;
 pub const MAX_DASHBOARD_COMPLETED_TASKS: usize = 5;
 pub const SHORT_HASH_DISPLAY_LEN: usize = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkdownProofMode {
+    /// Fold passing (`GREEN`) proof output inside `<details>` blocks; keep `RED` inline.
+    #[default]
+    FoldGreen,
+    /// Render all proof outputs inline.
+    Inline,
+    /// Omit proof output snippets (`--summary` / `--no-proof-output`); retain metadata & provenance.
+    Omit,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TextProjector {
     display_tz_offset_secs: i32,
@@ -54,6 +65,15 @@ impl TextProjector {
         show_all_completed: bool,
     ) -> String {
         dashboard::render_dashboard(state, show_all_completed)
+    }
+
+    pub fn to_markdown_with_mode(
+        &self,
+        state: &SessionState,
+        events: &[Event],
+        mode: MarkdownProofMode,
+    ) -> String {
+        markdown::render_markdown_session(state, events, self.display_tz_offset_secs, mode)
     }
 
     /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
@@ -112,18 +132,24 @@ impl TextProjector {
                 exit_code,
                 stage,
                 verified_by_os,
+                duration_ms,
                 ..
-            } => (
-                "PROOF",
-                format!(
-                    "task={} stage={} verified={} exit={} cmd={}",
-                    sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
-                    proof_stage_str(*stage),
-                    verified_by_os,
-                    exit_code,
-                    sanitize_single_line(cmd, MAX_SINGLE_LINE_BYTES)
-                ),
-            ),
+            } => {
+                let dur = duration_ms
+                    .map(|ms| format!(" duration={ms}ms"))
+                    .unwrap_or_default();
+                (
+                    "PROOF",
+                    format!(
+                        "task={} stage={} verified={} exit={}{dur} cmd={}",
+                        sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
+                        proof_stage_str(*stage),
+                        verified_by_os,
+                        exit_code,
+                        sanitize_single_line(cmd, MAX_SINGLE_LINE_BYTES)
+                    ),
+                )
+            }
             EventDetail::StateUpdate { task, status, .. } => (
                 "STATE_UPDATE",
                 format!(
@@ -213,7 +239,7 @@ impl TextProjector {
 
 impl Projector for TextProjector {
     fn to_markdown_session(&self, state: &SessionState, events: &[Event]) -> String {
-        markdown::render_markdown_session(state, events, self.display_tz_offset_secs)
+        self.to_markdown_with_mode(state, events, MarkdownProofMode::FoldGreen)
     }
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
@@ -345,9 +371,9 @@ pub(crate) fn verification_badge(record: &TaskRecord, state: &SessionState) -> V
     }
 
     if record.status == TaskStatus::Completed
-        && let Some(CompletionEvidence::HumanWaiver { decision_seq }) = record.completion_evidence
+        && let Some(CompletionEvidence::HumanWaiver { decision_seq }) = &record.completion_evidence
     {
-        let active_human_waiver = state.decisions.get(&decision_seq).is_some_and(|d| {
+        let active_human_waiver = state.decisions.get(decision_seq).is_some_and(|d| {
             d.authority_tier == AuthorityTier::HumanCli
                 && d.is_proof_waiver
                 && d.superseded_by.is_none()

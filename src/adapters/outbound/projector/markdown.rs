@@ -1,14 +1,14 @@
 use std::fmt::Write as _;
 
-use crate::core::domain::{CompletionEvidence, Event, EventDetail, SessionState};
+use crate::core::domain::{CompletionEvidence, Event, EventDetail, ProofStage, SessionState};
 
 use super::sanitize::{
     markdown_fence, markdown_inline_code, sanitize_multiline, sanitize_single_line,
 };
 use super::{
-    MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, a2h_intent_str,
-    authority_tier_str, format_display_ts, proof_stage_str, security_violation_str, short_hash,
-    sorted_pending_gates, sorted_tasks, task_status_str, verification_badge,
+    MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, MarkdownProofMode,
+    a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str, security_violation_str,
+    short_hash, sorted_pending_gates, sorted_tasks, task_status_str, verification_badge,
 };
 
 // Full-fidelity single-line ceiling for Markdown non-snippet fields (upstream max event is 64 KB).
@@ -18,6 +18,7 @@ pub(crate) fn render_markdown_session(
     state: &SessionState,
     events: &[Event],
     display_tz_offset_secs: i32,
+    proof_mode: MarkdownProofMode,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
@@ -102,10 +103,14 @@ pub(crate) fn render_markdown_session(
                     .unwrap_or("UNKNOWN");
                 let _ = write!(out, ", latest proof: #{seq} {stage}");
             }
-            if let Some(ev) = record.completion_evidence {
+            if let Some(ev) = &record.completion_evidence {
                 match ev {
                     CompletionEvidence::Proof { seq } => {
                         let _ = write!(out, ", evidence: proof #{seq}");
+                    }
+                    CompletionEvidence::ProofSet { seqs } => {
+                        let joined = format_seq_list(seqs, ", ");
+                        let _ = write!(out, ", evidence: proof set {joined}");
                     }
                     CompletionEvidence::HumanWaiver { decision_seq } => {
                         let _ = write!(out, ", evidence: waiver #{decision_seq}");
@@ -205,7 +210,7 @@ pub(crate) fn render_markdown_session(
     }
 
     for event in events {
-        render_event(&mut out, state, event, display_tz_offset_secs);
+        render_event(&mut out, state, event, display_tz_offset_secs, proof_mode);
     }
 
     out
@@ -216,6 +221,7 @@ fn render_event(
     state: &SessionState,
     event: &Event,
     display_tz_offset_secs: i32,
+    proof_mode: MarkdownProofMode,
 ) {
     let ts = format_display_ts(&event.ts, display_tz_offset_secs);
     let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -310,6 +316,9 @@ fn render_event(
             stage,
             output_snippet,
             verified_by_os,
+            duration_ms,
+            output_bytes,
+            output_blake3,
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);
@@ -318,24 +327,59 @@ fn render_event(
             } else {
                 "UNVERIFIED"
             };
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "- **Task:** {} | **Stage:** `{}` | **Verification:** `[{}]` | **Exit Code:** `{exit_code}`",
                 markdown_inline_code(&safe_task),
                 proof_stage_str(*stage),
                 trust_badge
             );
+            if let Some(ms) = duration_ms {
+                let _ = write!(out, " | **Duration:** `{ms}ms`");
+            }
+            let _ = writeln!(out);
             let _ = writeln!(out, "- **Command:** {}", markdown_inline_code(&safe_cmd));
-            if !output_snippet.is_empty() {
+            if output_bytes.is_some() || output_blake3.is_some() {
+                let _ = write!(out, "- **Output Provenance:**");
+                if let Some(bytes) = output_bytes {
+                    let _ = write!(out, " `{bytes} B`");
+                }
+                if let Some(digest) = output_blake3 {
+                    let safe_digest = sanitize_single_line(digest, MAX_IDENTIFIER_DISPLAY_BYTES);
+                    let _ = write!(out, " (blake3: {})", markdown_inline_code(&safe_digest));
+                }
+                let _ = writeln!(out);
+            }
+            if proof_mode != MarkdownProofMode::Omit && !output_snippet.is_empty() {
                 let safe_snippet =
                     sanitize_multiline(output_snippet, MAX_MARKDOWN_PROOF_SNIPPET_BYTES);
                 if !safe_snippet.is_empty() {
                     let fence = markdown_fence(&safe_snippet);
                     let body = safe_snippet.strip_suffix('\n').unwrap_or(&safe_snippet);
-                    let _ = writeln!(out);
-                    let _ = writeln!(out, "{fence}text");
-                    let _ = writeln!(out, "{body}");
-                    let _ = writeln!(out, "{fence}");
+                    let should_fold =
+                        proof_mode == MarkdownProofMode::FoldGreen && *stage == ProofStage::Green;
+                    if should_fold {
+                        let line_count = body.lines().count().max(1);
+                        let line_word = if line_count == 1 { "line" } else { "lines" };
+                        let display_bytes = output_bytes.unwrap_or(safe_snippet.len() as u64);
+                        let _ = writeln!(out);
+                        let _ = writeln!(out, "<details>");
+                        let _ = writeln!(
+                            out,
+                            "<summary>Output ({line_count} {line_word}, {display_bytes} B)</summary>"
+                        );
+                        let _ = writeln!(out);
+                        let _ = writeln!(out, "{fence}text");
+                        let _ = writeln!(out, "{body}");
+                        let _ = writeln!(out, "{fence}");
+                        let _ = writeln!(out);
+                        let _ = writeln!(out, "</details>");
+                    } else {
+                        let _ = writeln!(out);
+                        let _ = writeln!(out, "{fence}text");
+                        let _ = writeln!(out, "{body}");
+                        let _ = writeln!(out, "{fence}");
+                    }
                 }
             }
         }
@@ -356,6 +400,10 @@ fn render_event(
                 match ev {
                     CompletionEvidence::Proof { seq } => {
                         let _ = writeln!(out, "- **Evidence:** OS-verified proof `#{seq}`");
+                    }
+                    CompletionEvidence::ProofSet { seqs } => {
+                        let formatted = format_backtick_seq_list(seqs);
+                        let _ = writeln!(out, "- **Evidence:** OS-verified proof set {formatted}");
                     }
                     CompletionEvidence::HumanWaiver { decision_seq } => {
                         let _ = writeln!(out, "- **Evidence:** Human waiver `#{decision_seq}`");
@@ -464,6 +512,38 @@ fn render_event(
     }
 
     let _ = writeln!(out);
+}
+
+fn format_seq_list(seqs: &[u64], sep: &str) -> String {
+    use crate::core::domain::MAX_PROOF_SET_SEQS;
+    let mut out = String::new();
+    for (idx, seq) in seqs.iter().take(MAX_PROOF_SET_SEQS).enumerate() {
+        if idx > 0 {
+            out.push_str(sep);
+        }
+        let _ = write!(out, "#{seq}");
+    }
+    if seqs.len() > MAX_PROOF_SET_SEQS {
+        let extra = seqs.len().saturating_sub(MAX_PROOF_SET_SEQS);
+        let _ = write!(out, "{sep}... (+{extra} more)");
+    }
+    out
+}
+
+fn format_backtick_seq_list(seqs: &[u64]) -> String {
+    use crate::core::domain::MAX_PROOF_SET_SEQS;
+    let mut out = String::new();
+    for (idx, seq) in seqs.iter().take(MAX_PROOF_SET_SEQS).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "`#{seq}`");
+    }
+    if seqs.len() > MAX_PROOF_SET_SEQS {
+        let extra = seqs.len().saturating_sub(MAX_PROOF_SET_SEQS);
+        let _ = write!(out, ", ... (+{extra} more)");
+    }
+    out
 }
 
 fn event_type_label(detail: &EventDetail) -> &'static str {

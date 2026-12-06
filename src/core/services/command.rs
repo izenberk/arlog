@@ -3,7 +3,8 @@ use zeroize::Zeroizing;
 use crate::core::domain::{
     A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
     EventDetail, HumanDecisionInput, HumanRequestInput, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
-    MAX_PROOF_OUTPUT_BYTES, ProofStage, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
+    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS, ProofStage,
+    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
     SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name, validate_identifier,
 };
 use crate::core::ports::{
@@ -219,6 +220,190 @@ where
             )
         })
     }
+
+    pub fn run_proof_with_timeout(
+        &self,
+        branch: &str,
+        task: &str,
+        program: &str,
+        args: &[&str],
+        timeout_override: Option<u64>,
+    ) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("task", task)?;
+        if let Some(timeout) = timeout_override
+            && !(1..=MAX_PROOF_TIMEOUT_SECS).contains(&timeout)
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "timeout_secs",
+                reason: "must be between 1 and 3600 seconds",
+            });
+        }
+
+        // Fast read-only pre-flight check strictly outside write lock.
+        let pre_state = self.store.load_state(branch)?;
+        if pre_state.halted {
+            return Err(ArlogError::BranchHalted {
+                branch: branch.to_owned(),
+                reason: pre_state
+                    .halt_reason
+                    .unwrap_or_else(|| "branch is halted".to_owned()),
+            });
+        }
+
+        let reported_timeout_secs = timeout_override.unwrap_or(DEFAULT_PROOF_TIMEOUT_SECS);
+        // Execute external command strictly outside `.arlog/lock`.
+        let exec_res = self.verifier.execute_proof_with_timeout_override(
+            program,
+            args,
+            timeout_override,
+            DEFAULT_PROOF_TIMEOUT_SECS,
+            MAX_PROOF_OUTPUT_BYTES,
+        );
+        let cmd_display = self.format_proof_cmd(program, args);
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            match exec_res {
+                Ok(res) if !res.timed_out => {
+                    let stage = if res.exit_code == 0 {
+                        ProofStage::Green
+                    } else {
+                        ProofStage::Red
+                    };
+                    let (output_bytes, output_blake3) = if res.truncated {
+                        (Some(res.output_bytes), res.output_blake3)
+                    } else {
+                        (None, None)
+                    };
+                    let detail = EventDetail::Proof {
+                        task: task.to_owned(),
+                        cmd: cmd_display.clone(),
+                        exit_code: res.exit_code,
+                        stage,
+                        output_snippet: res.output_snippet,
+                        verified_by_os: true,
+                        duration_ms: Some(res.duration_ms),
+                        output_bytes,
+                        output_blake3,
+                    };
+                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, detail, "run_proof")
+                }
+                Ok(res) => {
+                    let reason = if res.output_snippet.is_empty() {
+                        format!("proof `{cmd_display}` timed out (exit {})", res.exit_code)
+                    } else {
+                        format!(
+                            "proof `{cmd_display}` timed out (exit {}): {}",
+                            res.exit_code, res.output_snippet
+                        )
+                    };
+                    self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::ProofTimeout,
+                        &cmd_display,
+                        &reason,
+                        ArlogError::ProofTimeout {
+                            cmd: cmd_display.clone(),
+                            timeout_secs: reported_timeout_secs,
+                        },
+                    )
+                }
+                Err(ArlogError::AllowlistDenied { cmd }) => self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::AllowlistDenied,
+                    &cmd,
+                    "proof command denied by strict allowlist",
+                    ArlogError::AllowlistDenied { cmd: cmd.clone() },
+                ),
+                Err(ArlogError::ProofExecutionFailed { cmd, reason }) => self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::ProofFailed,
+                    &cmd,
+                    &reason,
+                    ArlogError::ProofExecutionFailed {
+                        cmd: cmd.clone(),
+                        reason: reason.clone(),
+                    },
+                ),
+                Err(other) => Err(other),
+            }
+        })
+    }
+
+    pub fn run_proof_suite(
+        &self,
+        branch: &str,
+        task: &str,
+        steps: &[ProofSuiteStep],
+    ) -> Result<ProofSuiteRunResult, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("task", task)?;
+        if steps.is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                reason: "suite must contain at least one step",
+            });
+        }
+        if steps.len() > MAX_PROOF_SUITE_STEPS {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                reason: "suite exceeds maximum of 32 steps",
+            });
+        }
+
+        // Fast read-only pre-flight check strictly outside write lock.
+        let pre_state = self.store.load_state(branch)?;
+        if pre_state.halted {
+            return Err(ArlogError::BranchHalted {
+                branch: branch.to_owned(),
+                reason: pre_state
+                    .halt_reason
+                    .unwrap_or_else(|| "branch is halted".to_owned()),
+            });
+        }
+
+        let total_steps = steps.len();
+        let mut events = Vec::with_capacity(total_steps);
+
+        for (idx, step) in steps.iter().enumerate() {
+            let arg_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+            let ev = self.run_proof_with_timeout(
+                branch,
+                task,
+                &step.program,
+                &arg_refs,
+                step.timeout_secs,
+            )?;
+            let is_red = matches!(
+                ev.detail,
+                EventDetail::Proof {
+                    stage: ProofStage::Red,
+                    ..
+                }
+            );
+            events.push(ev);
+            if is_red {
+                return Ok(ProofSuiteRunResult {
+                    passed: false,
+                    total_steps,
+                    failed_step: Some(idx.saturating_add(1)),
+                    events,
+                });
+            }
+        }
+
+        Ok(ProofSuiteRunResult {
+            passed: true,
+            total_steps,
+            failed_step: None,
+            events,
+        })
+    }
 }
 
 impl<S, C, R, H, V> CommandPort for CommandService<S, C, R, H, V>
@@ -354,7 +539,7 @@ where
                 if *status == TaskStatus::Completed
                     && let Some(ev) = evidence
                 {
-                    validate_completion_evidence(tx, &state, task, *ev)?;
+                    validate_completion_evidence(tx, &state, task, ev)?;
                 }
             }
 
@@ -375,92 +560,7 @@ where
         program: &str,
         args: &[&str],
     ) -> Result<Event, ArlogError> {
-        validate_branch_name(branch)?;
-        validate_identifier("task", task)?;
-
-        // Fast read-only pre-flight check strictly outside write lock.
-        let pre_state = self.store.load_state(branch)?;
-        if pre_state.halted {
-            return Err(ArlogError::BranchHalted {
-                branch: branch.to_owned(),
-                reason: pre_state
-                    .halt_reason
-                    .unwrap_or_else(|| "branch is halted".to_owned()),
-            });
-        }
-
-        // Execute external command strictly outside `.arlog/lock`.
-        let exec_res = self.verifier.execute_proof(
-            program,
-            args,
-            DEFAULT_PROOF_TIMEOUT_SECS,
-            MAX_PROOF_OUTPUT_BYTES,
-        );
-        let cmd_display = self.format_proof_cmd(program, args);
-
-        self.store.with_write_tx(branch, |tx| {
-            let mut state = load_unhalted_state(tx)?;
-
-            match exec_res {
-                Ok(res) if !res.timed_out => {
-                    let stage = if res.exit_code == 0 {
-                        ProofStage::Green
-                    } else {
-                        ProofStage::Red
-                    };
-                    let detail = EventDetail::Proof {
-                        task: task.to_owned(),
-                        cmd: cmd_display.clone(),
-                        exit_code: res.exit_code,
-                        stage,
-                        output_snippet: res.output_snippet,
-                        verified_by_os: true,
-                    };
-                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, detail, "run_proof")
-                }
-                Ok(res) => {
-                    let reason = if res.output_snippet.is_empty() {
-                        format!("proof `{cmd_display}` timed out (exit {})", res.exit_code)
-                    } else {
-                        format!(
-                            "proof `{cmd_display}` timed out (exit {}): {}",
-                            res.exit_code, res.output_snippet
-                        )
-                    };
-                    self.record_sae_violation(
-                        tx,
-                        &mut state,
-                        SecurityViolation::ProofTimeout,
-                        &cmd_display,
-                        &reason,
-                        ArlogError::ProofTimeout {
-                            cmd: cmd_display.clone(),
-                            timeout_secs: DEFAULT_PROOF_TIMEOUT_SECS,
-                        },
-                    )
-                }
-                Err(ArlogError::AllowlistDenied { cmd }) => self.record_sae_violation(
-                    tx,
-                    &mut state,
-                    SecurityViolation::AllowlistDenied,
-                    &cmd,
-                    "proof command denied by strict allowlist",
-                    ArlogError::AllowlistDenied { cmd: cmd.clone() },
-                ),
-                Err(ArlogError::ProofExecutionFailed { cmd, reason }) => self.record_sae_violation(
-                    tx,
-                    &mut state,
-                    SecurityViolation::ProofFailed,
-                    &cmd,
-                    &reason,
-                    ArlogError::ProofExecutionFailed {
-                        cmd: cmd.clone(),
-                        reason: reason.clone(),
-                    },
-                ),
-                Err(other) => Err(other),
-            }
-        })
+        self.run_proof_with_timeout(branch, task, program, args, None)
     }
 
     fn request_human(
@@ -946,60 +1046,68 @@ fn ensure_no_blocking_gate(state: &SessionState, task: &str) -> Result<(), Arlog
     Ok(())
 }
 
+fn validate_single_green_proof<Tx: LedgerWriteTx>(
+    tx: &mut Tx,
+    task: &str,
+    seq: u64,
+) -> Result<(), ArlogError> {
+    let referenced = tx
+        .read_event(seq)?
+        .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
+            task: task.to_owned(),
+            reason: "referenced proof event not found on branch timeline",
+        })?;
+    match &referenced.detail {
+        EventDetail::Proof {
+            task: proof_task,
+            exit_code,
+            stage,
+            verified_by_os,
+            ..
+        } => {
+            if !*verified_by_os {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "proof event was not verified by OS",
+                });
+            }
+            if *exit_code != 0 || *stage != ProofStage::Green {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "proof event must be a passing GREEN proof with exit_code 0",
+                });
+            }
+            if proof_task != task {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "proof event task does not match StateUpdate task",
+                });
+            }
+            Ok(())
+        }
+        _ => Err(ArlogError::InvalidCompletionEvidence {
+            task: task.to_owned(),
+            reason: "completion evidence must reference a Proof event",
+        }),
+    }
+}
+
 fn validate_completion_evidence<Tx: LedgerWriteTx>(
     tx: &mut Tx,
     state: &SessionState,
     task: &str,
-    evidence: CompletionEvidence,
+    evidence: &CompletionEvidence,
 ) -> Result<(), ArlogError> {
+    evidence.validate_bounds(task)?;
     match evidence {
         CompletionEvidence::Proof { seq } => {
-            let referenced =
-                tx.read_event(seq)?
-                    .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
-                        task: task.to_owned(),
-                        reason: "referenced proof event not found on branch timeline",
-                    })?;
-            match &referenced.detail {
-                EventDetail::Proof {
-                    task: proof_task,
-                    exit_code,
-                    stage,
-                    verified_by_os,
-                    ..
-                } => {
-                    if !*verified_by_os {
-                        return Err(ArlogError::InvalidCompletionEvidence {
-                            task: task.to_owned(),
-                            reason: "proof event was not verified by OS",
-                        });
-                    }
-                    if *exit_code != 0 || *stage != ProofStage::Green {
-                        return Err(ArlogError::InvalidCompletionEvidence {
-                            task: task.to_owned(),
-                            reason: "proof event must be a passing GREEN proof with exit_code 0",
-                        });
-                    }
-                    if proof_task != task {
-                        return Err(ArlogError::InvalidCompletionEvidence {
-                            task: task.to_owned(),
-                            reason: "proof event task does not match StateUpdate task",
-                        });
-                    }
-                }
-                _ => {
-                    return Err(ArlogError::InvalidCompletionEvidence {
-                        task: task.to_owned(),
-                        reason: "completion evidence must reference a Proof event",
-                    });
-                }
-            }
+            validate_single_green_proof(tx, task, *seq)?;
 
             let is_latest = state
                 .tasks
                 .get(task)
                 .and_then(|record| record.latest_proof_seq)
-                == Some(seq);
+                == Some(*seq);
             if !is_latest {
                 return Err(ArlogError::InvalidCompletionEvidence {
                     task: task.to_owned(),
@@ -1008,8 +1116,32 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
             }
             Ok(())
         }
+        CompletionEvidence::ProofSet { seqs } => {
+            let max_seq = seqs.iter().copied().max().unwrap_or(0);
+            let task_record = state.tasks.get(task);
+            let is_latest = task_record.and_then(|record| record.latest_proof_seq) == Some(max_seq);
+            if !is_latest {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "proof_set must include the latest proof for this task",
+                });
+            }
+            let last_failed_seq = task_record.and_then(|record| record.last_failed_proof_seq);
+            for &seq in seqs {
+                if let Some(fail_seq) = last_failed_seq
+                    && seq <= fail_seq
+                {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "proof in proof_set predates a failed proof for this task",
+                    });
+                }
+                validate_single_green_proof(tx, task, seq)?;
+            }
+            Ok(())
+        }
         CompletionEvidence::HumanWaiver { decision_seq } => {
-            let recorded = state.decisions.get(&decision_seq).ok_or_else(|| {
+            let recorded = state.decisions.get(decision_seq).ok_or_else(|| {
                 ArlogError::InvalidCompletionEvidence {
                     task: task.to_owned(),
                     reason: "referenced human waiver decision not found",
@@ -1034,7 +1166,7 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                 });
             }
 
-            let referenced = tx.read_event(decision_seq)?.ok_or_else(|| {
+            let referenced = tx.read_event(*decision_seq)?.ok_or_else(|| {
                 ArlogError::InvalidCompletionEvidence {
                     task: task.to_owned(),
                     reason: "referenced human waiver event not found in ledger",

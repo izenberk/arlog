@@ -1177,3 +1177,152 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
         );
     }
 }
+
+/// Slice 13 Oracle O5: CLI `arlog prove --suite <NAME>` (pass, mid-suite fail-fast RED,
+/// `--allow-red`, unknown suite, `--suite`+`-- cmd` conflict) and `arlog report`
+/// folding / `--summary` (`--no-proof-output`) / `--expand-proofs`.
+#[test]
+fn o5_cli_prove_suite_and_report_flags() {
+    let dir = TempDir::new().unwrap();
+    let (code, _, err) = exec_cli(dir.path(), &["init", "--no-mcp-json"]);
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    let (ok_prog, ok_args, fail_prog, fail_args): (&str, Vec<&str>, &str, Vec<&str>) =
+        if cfg!(windows) {
+            ("cmd", vec![], "cmd", vec![])
+        } else {
+            ("echo", vec!["SUITE_STEP_OK_OUTPUT"], "false", vec![])
+        };
+
+    #[cfg(unix)]
+    {
+        fs::write(
+            dir.path().join("suite_output.txt"),
+            "SUITE_STDOUT_BODY_LINE_1\nSUITE_STDOUT_BODY_LINE_2\n",
+        )
+        .unwrap();
+        let cfg_path = dir.path().join(".arlog/config.json");
+        let cfg_json = serde_json::json!({
+            "schema_version": 1,
+            "allowlist": [
+                { "program": "cat", "allowed_arg_prefixes": ["suite_output.txt"], "timeout_secs": 15 },
+                { "program": ok_prog, "allowed_arg_prefixes": ["STEP_TWO_OK"], "timeout_secs": 15 },
+                { "program": fail_prog, "allowed_arg_prefixes": [], "timeout_secs": 15 }
+            ],
+            "proof_suites": {
+                "all-green": [
+                    { "program": "cat", "args": ["suite_output.txt"] },
+                    { "program": ok_prog, "args": ["STEP_TWO_OK"] }
+                ],
+                "mid-fail": [
+                    { "program": "cat", "args": ["suite_output.txt"] },
+                    { "program": fail_prog, "args": fail_args },
+                    { "program": ok_prog, "args": ["STEP_TWO_OK"] }
+                ]
+            },
+            "custom_redact_patterns": [],
+            "lock_timeout_secs": 5,
+            "log_rotation_bytes": 5242880
+        });
+        let _ = ok_args;
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+
+        // 1. Passing suite exits 0 and records 2 OS-verified Proof events
+        let (code, out, err) = exec_cli(
+            dir.path(),
+            &["prove", "--task", "s13-cli", "--suite", "all-green"],
+        );
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(
+            out.contains("Suite `all-green` PASSED (2/2 steps, seqs: #1, #2)"),
+            "out: {out}"
+        );
+        assert!(out.contains("duration="), "out: {out}");
+
+        // 2. Mid-suite RED fails fast (2 steps run, 3rd skipped) and exits 3 without --allow-red
+        let (code, out, err) = exec_cli(
+            dir.path(),
+            &["prove", "--task", "s13-cli", "--suite", "mid-fail"],
+        );
+        assert_eq!(code, EXIT_INTEGRITY, "stderr: {err}");
+        assert!(
+            out.contains("Suite `mid-fail` FAILED at step 2/3 (seqs: #3, #4)"),
+            "out: {out}"
+        );
+
+        // 3. Same mid-fail suite with --allow-red exits 0
+        let (code, out, err) = exec_cli(
+            dir.path(),
+            &[
+                "prove",
+                "--task",
+                "s13-cli",
+                "--suite",
+                "mid-fail",
+                "--allow-red",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(
+            out.contains("Suite `mid-fail` FAILED at step 2/3"),
+            "out: {out}"
+        );
+
+        // 4. Unknown suite exits 2 (usage/validation error)
+        let (code, _, err) = exec_cli(
+            dir.path(),
+            &["prove", "--task", "s13-cli", "--suite", "does-not-exist"],
+        );
+        assert_eq!(code, EXIT_USAGE, "stderr: {err}");
+
+        // 5. Conflicting --suite and -- <cmd> exits 2
+        let (code, _, _) = exec_cli(
+            dir.path(),
+            &[
+                "prove",
+                "--task",
+                "s13-cli",
+                "--suite",
+                "all-green",
+                "--",
+                "echo",
+                "hi",
+            ],
+        );
+        assert_eq!(code, EXIT_USAGE);
+
+        // 6. Report modes: default folds GREEN in <details>, --summary / --no-proof-output omits,
+        //    --expand-proofs expands inline, and --summary --expand-proofs conflicts (exit 2)
+        let (code, rep_default, err) = exec_cli(dir.path(), &["report"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(
+            rep_default.contains("<details>"),
+            "default report: {rep_default}"
+        );
+        assert!(rep_default.contains("SUITE_STDOUT_BODY_LINE_1"));
+
+        let (code, rep_summary, err) = exec_cli(dir.path(), &["report", "--summary"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(!rep_summary.contains("SUITE_STDOUT_BODY_LINE_1"));
+        assert!(!rep_summary.contains("<details>"));
+        assert!(!rep_summary.contains("```text"));
+        assert!(rep_summary.contains("`cat suite_output.txt`"));
+        assert!(rep_summary.contains("**Duration:**"));
+
+        let (code, rep_alias, err) = exec_cli(dir.path(), &["report", "--no-proof-output"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert_eq!(rep_alias, rep_summary);
+
+        let (code, rep_expand, err) = exec_cli(dir.path(), &["report", "--expand-proofs"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(!rep_expand.contains("<details>"));
+        assert!(rep_expand.contains("SUITE_STDOUT_BODY_LINE_1"));
+
+        let (code, _, _) = exec_cli(dir.path(), &["report", "--summary", "--expand-proofs"]);
+        assert_eq!(code, EXIT_USAGE);
+
+        // Hash chain stays verified across all suite runs
+        let (code, _, err) = exec_cli(dir.path(), &["verify"]);
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+    }
+}

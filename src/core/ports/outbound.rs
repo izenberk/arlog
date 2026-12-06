@@ -92,6 +92,22 @@ pub trait ProofRunner {
         timeout_secs: u64,
         max_output_bytes: usize,
     ) -> Result<ProofExecutionResult, ArlogError>;
+
+    fn execute_proof_with_timeout_override(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_override: Option<u64>,
+        default_timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        self.execute_proof(
+            program,
+            args,
+            timeout_override.unwrap_or(default_timeout_secs),
+            max_output_bytes,
+        )
+    }
 }
 
 impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
@@ -300,6 +316,23 @@ impl<T: ProofRunner + ?Sized> ProofRunner for &T {
     ) -> Result<ProofExecutionResult, ArlogError> {
         (**self).execute_proof(program, args, timeout_secs, max_output_bytes)
     }
+
+    fn execute_proof_with_timeout_override(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_override: Option<u64>,
+        default_timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        (**self).execute_proof_with_timeout_override(
+            program,
+            args,
+            timeout_override,
+            default_timeout_secs,
+            max_output_bytes,
+        )
+    }
 }
 
 impl<T: ProofRunner + ?Sized> ProofRunner for Arc<T> {
@@ -311,5 +344,22 @@ impl<T: ProofRunner + ?Sized> ProofRunner for Arc<T> {
         max_output_bytes: usize,
     ) -> Result<ProofExecutionResult, ArlogError> {
         (**self).execute_proof(program, args, timeout_secs, max_output_bytes)
+    }
+
+    fn execute_proof_with_timeout_override(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_override: Option<u64>,
+        default_timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        (**self).execute_proof_with_timeout_override(
+            program,
+            args,
+            timeout_override,
+            default_timeout_secs,
+            max_output_bytes,
+        )
     }
 }

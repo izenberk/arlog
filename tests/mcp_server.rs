@@ -173,6 +173,7 @@ fn o1_handshake_lifecycle_and_protocol_hygiene() {
         "arlog_get_recent_events",
         "arlog_append_event",
         "arlog_run_proof",
+        "arlog_run_proof_suite",
         "arlog_request_human",
         "arlog_record_decision",
         "arlog_verify_chain",
@@ -1247,4 +1248,104 @@ fn rt_med2_exact_256kib_frame_boundary() {
     assert_eq!(resps.len(), 1);
     assert!(resps[0]["id"].is_null());
     assert_eq!(resps[0]["error"]["code"], ERR_INVALID_REQUEST);
+}
+
+/// Slice 13 Oracle O6: MCP `arlog_run_proof_suite` executes hot-reloaded suites, returns
+/// `proof_seqs`, feeds directly into `proof_set` completion evidence, and fails fast on denial.
+#[cfg(unix)]
+#[test]
+fn o6_mcp_run_proof_suite_and_proof_set_completion() {
+    let dir = TempDir::new().unwrap();
+    init_workspace(dir.path());
+
+    let cfg_path = dir.path().join(".arlog/config.json");
+    let cfg_json = json!({
+        "schema_version": 1,
+        "allowlist": [
+            { "program": "echo", "allowed_arg_prefixes": ["GATE_1", "GATE_2"], "timeout_secs": 15 }
+        ],
+        "proof_suites": {
+            "gates": [
+                { "program": "echo", "args": ["GATE_1"] },
+                { "program": "echo", "args": ["GATE_2"] }
+            ],
+            "denied-step": [
+                { "program": "echo", "args": ["GATE_1"] },
+                { "program": "echo", "args": ["NOT_ALLOWED_PREFIX"] }
+            ]
+        },
+        "custom_redact_patterns": [],
+        "lock_timeout_secs": 5,
+        "log_rotation_bytes": 5242880
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+
+    let (code, resps, stderr) = run_mcp_session(
+        dir.path(),
+        None,
+        &[
+            init_frame(1, "2025-03-26", "slice13-agent"),
+            initialized_notif(),
+            tool_call_frame(
+                2,
+                "arlog_run_proof_suite",
+                json!({ "task": "s13-mcp", "suite": "gates" }),
+            ),
+            tool_call_frame(
+                3,
+                "arlog_append_event",
+                json!({
+                    "type": "state_update",
+                    "payload": {
+                        "task": "s13-mcp",
+                        "status": "COMPLETED",
+                        "evidence": { "kind": "proof_set", "seqs": [1, 2] },
+                        "note": "Verified via gates suite"
+                    }
+                }),
+            ),
+            tool_call_frame(
+                4,
+                "arlog_run_proof_suite",
+                json!({ "task": "s13-denied", "suite": "denied-step" }),
+            ),
+            tool_call_frame(
+                5,
+                "arlog_run_proof_suite",
+                json!({ "task": "s13-unknown", "suite": "missing-suite" }),
+            ),
+            tool_call_frame(6, "arlog_verify_chain", json!({})),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert_eq!(resps.len(), 6);
+
+    // 1. Suite ran both steps and returned proof_seqs: [1, 2]
+    let suite_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let suite_val: Value = serde_json::from_str(suite_text).unwrap();
+    assert_eq!(suite_val["passed"], true);
+    assert_eq!(suite_val["completed_steps"], 2);
+    assert_eq!(suite_val["total_steps"], 2);
+    assert_eq!(suite_val["proof_seqs"], json!([1, 2]));
+
+    // 2. Completion with proof_set [1, 2] succeeded
+    assert_eq!(resps[2]["result"]["isError"], false);
+
+    // 3. Mid-suite allowlist denial returned ALLOWLIST_DENIED tool error (step 1 persisted, step 2 audited)
+    assert_eq!(resps[3]["result"]["isError"], true);
+    let denied_text = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let denied_val: Value = serde_json::from_str(denied_text).unwrap();
+    assert_eq!(denied_val["code"], "ALLOWLIST_DENIED");
+
+    // 4. Unknown suite returned INVALID_INPUT tool error
+    assert_eq!(resps[4]["result"]["isError"], true);
+    let unknown_text = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    let unknown_val: Value = serde_json::from_str(unknown_text).unwrap();
+    assert_eq!(unknown_val["code"], "INVALID_INPUT");
+
+    // 5. Full BLAKE3 hash chain verified (2 suite proofs + 1 state_update + 1 step1 proof + 1 SAE = 5)
+    let verify_text = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
+    let verify_val: Value = serde_json::from_str(verify_text).unwrap();
+    assert_eq!(verify_val["verified"], true);
+    assert_eq!(verify_val["verified_events"], 5);
 }

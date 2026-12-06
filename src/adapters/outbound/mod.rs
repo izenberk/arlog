@@ -8,6 +8,6 @@ pub mod verifier;
 pub use clock::SystemClock;
 pub use filestore::{FileStore, HeadPointer};
 pub use hasher::Blake3Hasher;
-pub use projector::TextProjector;
+pub use projector::{MarkdownProofMode, TextProjector};
 pub use redactor::RegexRedactor;
 pub use verifier::OsProofVerifier;

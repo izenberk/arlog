@@ -992,3 +992,134 @@ fn helper_invalid_utf8() {
     out.write_all(b"BIN_END\n").expect("write");
     out.flush().expect("flush");
 }
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_emit_4k_green() {
+    let mut out = io::stdout();
+    out.write_all(b"GREEN_HEAD\n").expect("write");
+    out.write_all(&vec![b'G'; 4_000]).expect("write");
+    out.write_all(b"\nGREEN_TAIL\n").expect("write");
+    out.flush().expect("flush");
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_emit_4k_red() {
+    let mut out = io::stdout();
+    out.write_all(b"RED_HEAD\n").expect("write");
+    out.write_all(&vec![b'R'; 4_000]).expect("write");
+    out.write_all(b"\nRED_TAIL_STACKTRACE\n").expect("write");
+    out.flush().expect("flush");
+    std::process::exit(1);
+}
+
+/// Slice 13 Oracle O3: Verifier monotonic duration_ms and asymmetric green_output_max_bytes
+/// compaction with exact output_bytes + BLAKE3 provenance while preserving full RED traces.
+#[test]
+fn o3_verifier_duration_and_asymmetric_green_compaction() {
+    let dir = TempDir::new().expect("tempdir");
+    let exe = current_exe_str();
+
+    // Invalid green_output_max_bytes (1..=255 or >16384) rejected
+    assert!(
+        OsProofVerifier::new(
+            dir.path(),
+            vec![rule_for_helper("helper_emit_4k_green", None)],
+            builtin_redactor(),
+        )
+        .expect("base verifier")
+        .with_green_output_max_bytes(Some(100))
+        .is_err()
+    );
+
+    let verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![
+            rule_for_helper("helper_emit_4k_green", None),
+            rule_for_helper("helper_emit_4k_red", None),
+        ],
+        builtin_redactor(),
+    )
+    .expect("verifier")
+    .with_green_output_max_bytes(Some(512))
+    .expect("valid green cap");
+
+    // 1. GREEN emitting ~4 KiB compacts to <= 512 B with exact output_bytes & 64-hex BLAKE3 digest
+    let green = verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_emit_4k_green",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            16_384,
+        )
+        .expect("green proof");
+    assert_eq!(green.exit_code, 0);
+    assert!(green.truncated);
+    assert!(green.output_snippet.len() <= 512);
+    assert!(green.output_snippet.contains("[TRUNCATED "));
+    assert!(green.output_bytes >= 4_020);
+    let digest = green.output_blake3.as_deref().expect("blake3 digest");
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(green.duration_ms < 10_000);
+
+    // 2. RED emitting ~4 KiB keeps full untruncated failure trace despite green_output_max_bytes=512
+    let red = verifier
+        .execute_proof(
+            &exe,
+            &["--exact", "helper_emit_4k_red", "--ignored", "--nocapture"],
+            10,
+            16_384,
+        )
+        .expect("red proof");
+    assert_eq!(red.exit_code, 1);
+    assert!(
+        !red.truncated,
+        "RED proof must not use green compaction cap"
+    );
+    assert!(red.output_snippet.contains("RED_HEAD"));
+    assert!(red.output_snippet.contains("RED_TAIL_STACKTRACE"));
+    assert!(red.output_snippet.len() >= 4_020);
+    assert_eq!(red.output_blake3, None);
+
+    // 3. green_output_max_bytes = Some(0) omits GREEN snippet while retaining bytes + digest
+    let zero_verifier = OsProofVerifier::new(
+        dir.path(),
+        vec![rule_for_helper("helper_emit_4k_green", None)],
+        builtin_redactor(),
+    )
+    .expect("verifier")
+    .with_green_output_max_bytes(Some(0))
+    .expect("zero green cap");
+    let compact_zero = zero_verifier
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_emit_4k_green",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            16_384,
+        )
+        .expect("zero green proof");
+    assert_eq!(compact_zero.exit_code, 0);
+    assert!(compact_zero.truncated);
+    assert!(compact_zero.output_snippet.is_empty());
+    assert!(compact_zero.output_bytes >= 4_020);
+    assert_eq!(
+        compact_zero.output_blake3.as_deref().map(str::len),
+        Some(64)
+    );
+}

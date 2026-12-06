@@ -4,7 +4,9 @@ mod process;
 
 use std::path::{Path, PathBuf};
 
-use crate::core::domain::{AllowlistRule, ProofExecutionResult};
+use crate::core::domain::{
+    AllowlistRule, MAX_PROOF_TIMEOUT_SECS, ProofExecutionResult, validate_green_output_max_bytes,
+};
 use crate::core::ports::{ProofRunner, Redactor};
 use crate::error::ArlogError;
 
@@ -47,6 +49,7 @@ pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
 pub struct OsProofVerifier<R> {
     workspace_root: PathBuf,
     allowlist: Vec<AllowlistRule>,
+    green_output_max_bytes: Option<usize>,
     redactor: R,
 }
 
@@ -67,8 +70,20 @@ impl<R: Redactor> OsProofVerifier<R> {
         Ok(Self {
             workspace_root,
             allowlist,
+            green_output_max_bytes: None,
             redactor,
         })
+    }
+
+    pub fn with_green_output_max_bytes(
+        mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Self, ArlogError> {
+        if let Some(cap) = max_bytes {
+            validate_green_output_max_bytes(cap)?;
+        }
+        self.green_output_max_bytes = max_bytes;
+        Ok(self)
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -77,6 +92,10 @@ impl<R: Redactor> OsProofVerifier<R> {
 
     pub fn allowlist(&self) -> &[AllowlistRule] {
         &self.allowlist
+    }
+
+    pub fn green_output_max_bytes(&self) -> Option<usize> {
+        self.green_output_max_bytes
     }
 }
 
@@ -88,18 +107,48 @@ impl<R: Redactor> ProofRunner for OsProofVerifier<R> {
         timeout_secs: u64,
         max_output_bytes: usize,
     ) -> Result<ProofExecutionResult, ArlogError> {
-        allowlist::validate_exec_inputs(program, args, timeout_secs, max_output_bytes)?;
-        let cmd_display = allowlist::format_redacted_cmd_display(program, args, &self.redactor);
-        let rule = allowlist::match_allowlist(&self.allowlist, program, args, &cmd_display)?;
-        let effective_timeout_secs = rule.timeout_secs.unwrap_or(timeout_secs);
-
-        process::run_sandboxed(
-            &self.workspace_root,
+        self.execute_proof_with_timeout_override(
             program,
             args,
-            &cmd_display,
-            effective_timeout_secs,
+            None,
+            timeout_secs,
             max_output_bytes,
+        )
+    }
+
+    fn execute_proof_with_timeout_override(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_override: Option<u64>,
+        default_timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Result<ProofExecutionResult, ArlogError> {
+        if let Some(override_secs) = timeout_override
+            && !(1..=MAX_PROOF_TIMEOUT_SECS).contains(&override_secs)
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "timeout_secs",
+                reason: "must be between 1 and 3600 seconds",
+            });
+        }
+        allowlist::validate_exec_inputs(program, args, default_timeout_secs, max_output_bytes)?;
+        let cmd_display = allowlist::format_redacted_cmd_display(program, args, &self.redactor);
+        let rule = allowlist::match_allowlist(&self.allowlist, program, args, &cmd_display)?;
+        let effective_timeout_secs = timeout_override
+            .or(rule.timeout_secs)
+            .unwrap_or(default_timeout_secs);
+
+        process::run_sandboxed(
+            &process::SandboxExecSpec {
+                workspace_root: &self.workspace_root,
+                program,
+                args,
+                cmd_display: &cmd_display,
+                effective_timeout_secs,
+                max_output_bytes,
+                green_output_max_bytes: self.green_output_max_bytes,
+            },
             &self.redactor,
         )
     }

@@ -43,6 +43,7 @@ fn task_record(status: TaskStatus) -> TaskRecord {
         modified_files: Vec::new(),
         attempts: 0,
         failed_proofs: 0,
+        last_failed_proof_seq: None,
         last_updated_seq: 0,
         last_error: None,
         completion_evidence: None,
@@ -238,6 +239,9 @@ fn o3_halted_branch_banner_survives_saturation() {
                     stage: ProofStage::Green,
                     output_snippet: "X".repeat(16_384),
                     verified_by_os: true,
+                    duration_ms: None,
+                    output_bytes: None,
+                    output_blake3: None,
                 },
             )
         })
@@ -295,6 +299,9 @@ fn o4_anti_spoofing_sanitization_all_views() {
             stage: ProofStage::Red,
             output_snippet: "\x1b[32mPASS\x1b[0m\rFAKE\u{202E}\0\nreal failure".to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
     );
 
@@ -387,6 +394,9 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 stage: ProofStage::Green,
                 output_snippet: "header\n```rust\nfn x() {}\n```\n`````\nfooter".to_owned(),
                 verified_by_os: true,
+                duration_ms: None,
+                output_bytes: None,
+                output_blake3: None,
             },
         ),
         make_event(
@@ -542,6 +552,9 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                     stage: ProofStage::Green,
                     output_snippet: big_snippet.clone(),
                     verified_by_os: true,
+                    duration_ms: None,
+                    output_bytes: None,
+                    output_blake3: None,
                 },
             )
         })
@@ -804,6 +817,9 @@ fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
             output_snippet: "\x1b]0;blind\u{009C}VISIBLE_ERROR\n\u{009F}apc_secret\u{009C}LINE2"
                 .to_owned(),
             verified_by_os: true,
+            duration_ms: None,
+            output_bytes: None,
+            output_blake3: None,
         },
     );
 
@@ -1247,4 +1263,113 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
     let dash = projector.to_dashboard(&state);
     assert!(dash.contains("Summary  : Lock hexagonal boundary"));
     assert!(!dash.contains('\x1b'));
+}
+
+/// Slice 13 Oracle O4: Markdown report proof modes (FoldGreen, Inline, Omit),
+/// duration_ms + truncation provenance rendering, and CompletionEvidence::ProofSet across all views.
+#[test]
+fn o4_projector_report_modes_and_proof_set_views() {
+    use arlog::adapters::outbound::MarkdownProofMode;
+
+    let projector = TextProjector::new();
+    let mut state = SessionState::new_root("2026-12-06-001", "main");
+    state.last_seq = 4;
+
+    let mut rec = task_record(TaskStatus::Completed);
+    rec.attempts = 3;
+    rec.failed_proofs = 1;
+    rec.latest_proof_seq = Some(3);
+    rec.latest_proof_stage = Some(ProofStage::Green);
+    rec.latest_proof_verified = true;
+    rec.last_updated_seq = 4;
+    rec.completion_evidence = Some(CompletionEvidence::ProofSet { seqs: vec![2, 3] });
+    state.tasks.insert("slice-13".to_owned(), rec);
+
+    let fake_digest = "a".repeat(64);
+    let events = vec![
+        make_event(
+            1,
+            "main",
+            "arlog-verifier",
+            EventDetail::Proof {
+                task: "slice-13".to_owned(),
+                cmd: "cargo test".to_owned(),
+                exit_code: 101,
+                stage: ProofStage::Red,
+                output_snippet: "RED_FAILURE_TRACE_LINE".to_owned(),
+                verified_by_os: true,
+                duration_ms: Some(420),
+                output_bytes: None,
+                output_blake3: None,
+            },
+        ),
+        make_event(
+            2,
+            "main",
+            "arlog-verifier",
+            EventDetail::Proof {
+                task: "slice-13".to_owned(),
+                cmd: "cargo clippy".to_owned(),
+                exit_code: 0,
+                stage: ProofStage::Green,
+                output_snippet: "GREEN_CLIPPY_LINE_1\nGREEN_CLIPPY_LINE_2".to_owned(),
+                verified_by_os: true,
+                duration_ms: Some(850),
+                output_bytes: Some(10_240),
+                output_blake3: Some(fake_digest.clone()),
+            },
+        ),
+        make_event(
+            4,
+            "main",
+            "agent-mcp",
+            EventDetail::StateUpdate {
+                task: "slice-13".to_owned(),
+                status: TaskStatus::Completed,
+                evidence: Some(CompletionEvidence::ProofSet { seqs: vec![2, 3] }),
+                note: Some("Suite verified".to_owned()),
+            },
+        ),
+    ];
+
+    // 1. Default FoldGreen: GREEN folded in <details>, RED expanded inline
+    let folded = projector.to_markdown_session(&state, &events);
+    assert!(folded.contains("evidence: proof set #2, #3"));
+    assert!(folded.contains("- **Evidence:** OS-verified proof set `#2`, `#3`"));
+    assert!(folded.contains("| **Duration:** `420ms`"));
+    assert!(folded.contains("| **Duration:** `850ms`"));
+    assert!(folded.contains(&format!(
+        "- **Output Provenance:** `10240 B` (blake3: `{fake_digest}`)"
+    )));
+    assert!(folded.contains("<details>\n<summary>Output (2 lines, 10240 B)</summary>"));
+    assert!(folded.contains("GREEN_CLIPPY_LINE_1"));
+    assert!(folded.contains("RED_FAILURE_TRACE_LINE"));
+    // Exactly one <details> block (only the GREEN proof, not the RED proof)
+    assert_eq!(folded.matches("<details>").count(), 1);
+
+    // 2. Inline mode: zero <details> wrappers, both outputs present
+    let inline = projector.to_markdown_with_mode(&state, &events, MarkdownProofMode::Inline);
+    assert_eq!(inline.matches("<details>").count(), 0);
+    assert!(inline.contains("GREEN_CLIPPY_LINE_1"));
+    assert!(inline.contains("RED_FAILURE_TRACE_LINE"));
+
+    // 3. Omit mode (--summary): snippets omitted, duration & provenance retained
+    let summary = projector.to_markdown_with_mode(&state, &events, MarkdownProofMode::Omit);
+    assert!(!summary.contains("GREEN_CLIPPY_LINE_1"));
+    assert!(!summary.contains("RED_FAILURE_TRACE_LINE"));
+    assert!(summary.contains("| **Duration:** `850ms`"));
+    assert!(summary.contains(&fake_digest));
+
+    // 4. Dashboard, Handoff, and Tail formatting for ProofSet & duration_ms
+    let dash = projector.to_dashboard(&state);
+    assert!(dash.contains("OS-VERIFIED GREEN (proof_set: #2, #3)"));
+
+    let handoff = projector.to_compact_handoff(&state, &events);
+    assert!(handoff.len() <= MAX_HANDOFF_BYTES);
+    assert!(handoff.contains("evidence: \"proof_set:#2,#3\""));
+    assert!(handoff.contains("duration_ms: 850"));
+    assert!(handoff.contains("output_bytes: 10240"));
+
+    let tail_line = projector.format_event_line(&events[1]);
+    assert!(tail_line.contains("duration=850ms"));
 }

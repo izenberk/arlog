@@ -7,11 +7,14 @@ use zeroize::Zeroizing;
 use crate::core::domain::bounds::{
     GENESIS_HASH, LOCK_TIMEOUT_SECS, LOG_ROTATION_BYTES, MAX_ALLOWLIST_RULES,
     MAX_ARG_PREFIXES_PER_RULE, MAX_ID_BYTES, MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES,
-    MAX_PROOF_TIMEOUT_SECS, MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW, SAE_WINDOW_SECS,
-    SCHEMA_VERSION_V1, parse_tz_offset_secs, validate_branch_name, validate_identifier,
+    MAX_PROOF_SUITE_ARG_BYTES, MAX_PROOF_SUITE_STEP_ARGS, MAX_PROOF_SUITE_STEPS,
+    MAX_PROOF_SUITE_TOTAL_ARGV_BYTES, MAX_PROOF_SUITES, MAX_PROOF_TIMEOUT_SECS,
+    MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW, SAE_WINDOW_SECS, SCHEMA_VERSION_V1,
+    parse_tz_offset_secs, validate_branch_name, validate_green_output_max_bytes,
+    validate_identifier,
 };
 use crate::core::domain::event::{
-    A2HIntent, AuthorityTier, CompletionEvidence, ProofStage, SecurityViolation, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, Event, ProofStage, SecurityViolation, TaskStatus,
 };
 use crate::error::ArlogError;
 
@@ -127,6 +130,8 @@ pub struct TaskRecord {
     pub attempts: u32,
     #[serde(default)]
     pub failed_proofs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_proof_seq: Option<u64>,
     #[serde(default)]
     pub last_updated_seq: u64,
     pub last_error: Option<String>,
@@ -212,10 +217,31 @@ pub struct AllowlistRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofSuiteStep {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofSuiteRunResult {
+    pub passed: bool,
+    pub total_steps: usize,
+    pub failed_step: Option<usize>,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub schema_version: u16,
     #[serde(default)]
     pub allowlist: Vec<AllowlistRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proof_suites: BTreeMap<String, Vec<ProofSuiteStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green_output_max_bytes: Option<usize>,
     #[serde(default)]
     pub custom_redact_patterns: Vec<String>,
     pub lock_timeout_secs: u64,
@@ -229,6 +255,8 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION_V1,
             allowlist: Vec::new(),
+            proof_suites: BTreeMap::new(),
+            green_output_max_bytes: None,
             custom_redact_patterns: Vec::new(),
             lock_timeout_secs: LOCK_TIMEOUT_SECS,
             log_rotation_bytes: LOG_ROTATION_BYTES,
@@ -280,6 +308,18 @@ impl Config {
         for rule in &self.allowlist {
             validate_allowlist_rule(rule)?;
         }
+        if self.proof_suites.len() > MAX_PROOF_SUITES {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                reason: "exceeds maximum of 32 proof suites",
+            });
+        }
+        for (suite_name, steps) in &self.proof_suites {
+            validate_proof_suite(suite_name, steps)?;
+        }
+        if let Some(max_bytes) = self.green_output_max_bytes {
+            validate_green_output_max_bytes(max_bytes)?;
+        }
         if let Some(tz) = &self.display_tz {
             parse_tz_offset_secs(tz)?;
         }
@@ -287,34 +327,35 @@ impl Config {
     }
 }
 
-fn validate_allowlist_rule(rule: &AllowlistRule) -> Result<(), ArlogError> {
-    if rule.program.is_empty()
-        || rule.program.len() > MAX_ID_BYTES
-        || rule.program.contains("..")
-        || rule.program.ends_with('/')
-        || rule.program.ends_with('\\')
-        || rule
-            .program
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+fn validate_program_name(field: &'static str, program: &str) -> Result<(), ArlogError> {
+    if program.is_empty()
+        || program.len() > MAX_ID_BYTES
+        || program.contains("..")
+        || program.ends_with('/')
+        || program.ends_with('\\')
+        || program.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(ArlogError::InvalidInput {
-            field: "allowlist",
+            field,
             reason: "program must be <= 128 bytes without whitespace, control chars, '..', or trailing separator",
         });
     }
-    let basename = rule
-        .program
+    let basename = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     if basename.is_empty() || FORBIDDEN_SHELL_WRAPPERS.contains(&basename.as_str()) {
         return Err(ArlogError::InvalidInput {
-            field: "allowlist",
+            field,
             reason: "shell and command wrappers are forbidden in proof allowlist",
         });
     }
+    Ok(())
+}
+
+fn validate_allowlist_rule(rule: &AllowlistRule) -> Result<(), ArlogError> {
+    validate_program_name("allowlist", &rule.program)?;
     if rule.allowed_arg_prefixes.len() > MAX_ARG_PREFIXES_PER_RULE {
         return Err(ArlogError::InvalidInput {
             field: "allowlist",
@@ -341,12 +382,83 @@ fn validate_allowlist_rule(rule: &AllowlistRule) -> Result<(), ArlogError> {
     Ok(())
 }
 
+fn validate_proof_suite(suite_name: &str, steps: &[ProofSuiteStep]) -> Result<(), ArlogError> {
+    validate_identifier("proof_suites", suite_name)?;
+    if suite_name.chars().any(char::is_whitespace) {
+        return Err(ArlogError::InvalidInput {
+            field: "proof_suites",
+            reason: "suite name must not contain whitespace",
+        });
+    }
+    if steps.is_empty() {
+        return Err(ArlogError::InvalidInput {
+            field: "proof_suites",
+            reason: "suite must contain at least one step",
+        });
+    }
+    if steps.len() > MAX_PROOF_SUITE_STEPS {
+        return Err(ArlogError::InvalidInput {
+            field: "proof_suites",
+            reason: "suite exceeds maximum of 32 steps",
+        });
+    }
+    for step in steps {
+        validate_program_name("proof_suites", &step.program)?;
+        if step.args.len() > MAX_PROOF_SUITE_STEP_ARGS {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                reason: "suite step exceeds maximum of 128 arguments",
+            });
+        }
+        let mut total_argv_bytes: usize = 0;
+        for arg in &step.args {
+            if arg.len() > MAX_PROOF_SUITE_ARG_BYTES {
+                return Err(ArlogError::InvalidInput {
+                    field: "proof_suites",
+                    reason: "suite step argument exceeds maximum of 4096 bytes",
+                });
+            }
+            if arg.contains('\0') {
+                return Err(ArlogError::InvalidInput {
+                    field: "proof_suites",
+                    reason: "suite step argument must not contain NUL bytes",
+                });
+            }
+            total_argv_bytes =
+                total_argv_bytes
+                    .checked_add(arg.len())
+                    .ok_or(ArlogError::InvalidInput {
+                        field: "proof_suites",
+                        reason: "suite step combined argument bytes overflow",
+                    })?;
+            if total_argv_bytes > MAX_PROOF_SUITE_TOTAL_ARGV_BYTES {
+                return Err(ArlogError::InvalidInput {
+                    field: "proof_suites",
+                    reason: "suite step combined arguments exceed maximum of 32768 bytes",
+                });
+            }
+        }
+        if let Some(timeout) = step.timeout_secs
+            && !(1..=MAX_PROOF_TIMEOUT_SECS).contains(&timeout)
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_suites",
+                reason: "step timeout_secs must be between 1 and 3600 seconds",
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofExecutionResult {
     pub exit_code: i32,
     pub output_snippet: String,
     pub timed_out: bool,
     pub truncated: bool,
+    pub duration_ms: u64,
+    pub output_bytes: u64,
+    pub output_blake3: Option<String>,
 }
 
 #[derive(Clone)]

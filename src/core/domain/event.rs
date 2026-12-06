@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
-    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, SCHEMA_VERSION_V1,
+    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS, SCHEMA_VERSION_V1,
     validate_branch_name, validate_identifier,
 };
 use crate::error::ArlogError;
@@ -53,6 +53,12 @@ pub enum EventDetail {
         stage: ProofStage,
         output_snippet: String,
         verified_by_os: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_blake3: Option<String>,
     },
     StateUpdate {
         task: String,
@@ -132,18 +138,68 @@ pub enum TaskStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompletionEvidence {
     Proof { seq: u64 },
+    ProofSet { seqs: Vec<u64> },
     HumanWaiver { decision_seq: u64 },
 }
 
 impl CompletionEvidence {
-    pub fn referenced_seq(self) -> u64 {
+    pub fn referenced_seq(&self) -> u64 {
         match self {
-            Self::Proof { seq } => seq,
-            Self::HumanWaiver { decision_seq } => decision_seq,
+            Self::Proof { seq } => *seq,
+            Self::ProofSet { seqs } => seqs.iter().copied().max().unwrap_or(0),
+            Self::HumanWaiver { decision_seq } => *decision_seq,
+        }
+    }
+
+    pub fn validate_bounds(&self, task: &str) -> Result<(), ArlogError> {
+        match self {
+            Self::Proof { seq } if *seq == 0 => Err(ArlogError::InvalidCompletionEvidence {
+                task: task.to_owned(),
+                reason: "completion evidence seq must be >= 1",
+            }),
+            Self::HumanWaiver { decision_seq } if *decision_seq == 0 => {
+                Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.to_owned(),
+                    reason: "completion evidence seq must be >= 1",
+                })
+            }
+            Self::ProofSet { seqs } => {
+                if seqs.is_empty() {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "proof_set must contain at least one proof seq",
+                    });
+                }
+                if seqs.len() > MAX_PROOF_SET_SEQS {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "proof_set exceeds maximum of 32 proof seqs",
+                    });
+                }
+                for (i, &seq) in seqs.iter().enumerate() {
+                    if seq == 0 {
+                        return Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.to_owned(),
+                            reason: "completion evidence seq must be >= 1",
+                        });
+                    }
+                    if seqs
+                        .get(i.saturating_add(1)..)
+                        .is_some_and(|rest| rest.contains(&seq))
+                    {
+                        return Err(ArlogError::InvalidCompletionEvidence {
+                            task: task.to_owned(),
+                            reason: "proof_set must not contain duplicate seq numbers",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -208,6 +264,7 @@ impl EventDetail {
             Self::Proof {
                 task,
                 output_snippet,
+                output_blake3,
                 ..
             } => {
                 validate_identifier("task", task)?;
@@ -215,6 +272,15 @@ impl EventDetail {
                     return Err(ArlogError::InvalidInput {
                         field: "output_snippet",
                         reason: "exceeds maximum proof output size of 16384 bytes",
+                    });
+                }
+                if let Some(hex) = output_blake3
+                    && (hex.len() != 64
+                        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "output_blake3",
+                        reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
                     });
                 }
                 Ok(())
@@ -234,13 +300,8 @@ impl EventDetail {
                         task: task.clone(),
                         reason: "completion evidence is only valid when status is COMPLETED",
                     }),
-                    (true, Some(ev)) if ev.referenced_seq() == 0 => {
-                        Err(ArlogError::InvalidCompletionEvidence {
-                            task: task.clone(),
-                            reason: "completion evidence seq must be >= 1",
-                        })
-                    }
-                    _ => Ok(()),
+                    (true, Some(ev)) => ev.validate_bounds(task),
+                    (false, None) => Ok(()),
                 }
             }
             Self::HumanRequest {

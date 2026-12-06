@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-use crate::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
+use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
     AuthorityTier, EventDetail, HumanDecisionInput, ProofStage, validate_branch_name,
 };
@@ -130,6 +130,42 @@ pub(crate) fn handle_prove<WOut: Write>(
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
+
+    if let Some(suite_name) = args.suite.as_deref() {
+        let steps = rt.proof_suite(suite_name)?;
+        let result = rt.command.run_proof_suite(&branch, &args.task, steps)?;
+        for event in &result.events {
+            let line = rt.projector.format_event_line(event);
+            let _ = writeln_out(stdout, &line)?;
+        }
+        let seq_list: Vec<String> = result
+            .events
+            .iter()
+            .map(|e| format!("#{}", e.seq))
+            .collect();
+        let summary = if result.passed {
+            format!(
+                "Suite `{suite_name}` PASSED ({}/{} steps, seqs: {})",
+                result.events.len(),
+                result.total_steps,
+                seq_list.join(", ")
+            )
+        } else {
+            format!(
+                "Suite `{suite_name}` FAILED at step {}/{} (seqs: {})",
+                result.failed_step.unwrap_or(result.events.len()),
+                result.total_steps,
+                seq_list.join(", ")
+            )
+        };
+        let _ = writeln_out(stdout, &summary)?;
+        return if result.passed || args.allow_red {
+            Ok(EXIT_OK)
+        } else {
+            Ok(EXIT_INTEGRITY)
+        };
+    }
+
     let Some((program, rest)) = args.cmd.split_first() else {
         return Err(ArlogError::InvalidInput {
             field: "cmd",
@@ -163,7 +199,11 @@ pub(crate) fn handle_prove<WOut: Write>(
     }
 }
 
-fn render_markdown_report(rt: &WorkspaceRuntime, branch: &str) -> Result<String, ArlogError> {
+fn render_markdown_report(
+    rt: &WorkspaceRuntime,
+    branch: &str,
+    mode: MarkdownProofMode,
+) -> Result<String, ArlogError> {
     validate_branch_name(branch)?;
     let state = rt.query.get_state(branch)?;
     let events = if state.halted {
@@ -171,7 +211,7 @@ fn render_markdown_report(rt: &WorkspaceRuntime, branch: &str) -> Result<String,
     } else {
         rt.store.read_all(branch)?
     };
-    Ok(rt.projector.to_markdown_session(&state, &events))
+    Ok(rt.projector.to_markdown_with_mode(&state, &events, mode))
 }
 
 pub(crate) fn handle_report<WOut: Write>(
@@ -181,7 +221,14 @@ pub(crate) fn handle_report<WOut: Write>(
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
-    let markdown = render_markdown_report(rt, &branch)?;
+    let mode = if args.summary {
+        MarkdownProofMode::Omit
+    } else if args.expand_proofs {
+        MarkdownProofMode::Inline
+    } else {
+        MarkdownProofMode::FoldGreen
+    };
+    let markdown = render_markdown_report(rt, &branch, mode)?;
 
     if args.write {
         let path = rt.store.write_session_markdown(&branch, &markdown)?;
@@ -207,7 +254,7 @@ pub(crate) fn handle_status<WOut: Write>(
     validate_branch_name(&branch)?;
 
     if args.write_session_md {
-        let markdown = render_markdown_report(rt, &branch)?;
+        let markdown = render_markdown_report(rt, &branch, MarkdownProofMode::FoldGreen)?;
         let path = rt.store.write_session_markdown(&branch, &markdown)?;
         if args.markdown {
             let _ = write_out(stdout, &markdown)?;
@@ -226,7 +273,7 @@ pub(crate) fn handle_status<WOut: Write>(
     }
 
     if args.markdown {
-        let md = render_markdown_report(rt, &branch)?;
+        let md = render_markdown_report(rt, &branch, MarkdownProofMode::FoldGreen)?;
         let _ = write_out(stdout, &md)?;
         return Ok(EXIT_OK);
     }

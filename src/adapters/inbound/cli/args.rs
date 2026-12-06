@@ -87,12 +87,16 @@ pub struct ProveArgs {
     #[arg(long)]
     pub task: String,
 
+    /// Named proof suite declared in .arlog/config.json to execute sequentially
+    #[arg(long, conflicts_with = "cmd")]
+    pub suite: Option<String>,
+
     /// Exit with code 0 even if the proof command exits non-zero (Proof RED)
     #[arg(long)]
     pub allow_red: bool,
 
     /// Command and arguments to execute directly (pass after `--`)
-    #[arg(required = true, last = true)]
+    #[arg(required_unless_present = "suite", last = true)]
     pub cmd: Vec<String>,
 }
 
@@ -132,6 +136,18 @@ pub struct ReportArgs {
     /// Stream rendered Markdown to stdout (default when --write is omitted; combines with --write)
     #[arg(long)]
     pub stdout: bool,
+
+    /// Omit proof output snippets while keeping event metadata, duration, and provenance
+    #[arg(
+        long,
+        visible_alias = "no-proof-output",
+        conflicts_with = "expand_proofs"
+    )]
+    pub summary: bool,
+
+    /// Render all proof output snippets inline instead of folding GREEN proofs in <details>
+    #[arg(long, conflicts_with = "summary")]
+    pub expand_proofs: bool,
 }
 
 #[derive(Debug, Args)]

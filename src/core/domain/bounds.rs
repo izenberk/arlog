@@ -7,6 +7,7 @@ pub const DEFAULT_BRANCH: &str = "main";
 
 pub const MAX_EVENT_BYTES: usize = 65_536;
 pub const MAX_PROOF_OUTPUT_BYTES: usize = 16_384;
+pub const MIN_GREEN_OUTPUT_MAX_BYTES: usize = 256;
 pub const DEFAULT_PROOF_TIMEOUT_SECS: u64 = 60;
 pub const MAX_PROOF_TIMEOUT_SECS: u64 = 3_600;
 pub const LOCK_TIMEOUT_SECS: u64 = 5;
@@ -20,12 +21,30 @@ pub const MAX_ID_BYTES: usize = 128;
 pub const MAX_HUMAN_OPTIONS: usize = 16;
 pub const MAX_ALLOWLIST_RULES: usize = 128;
 pub const MAX_ARG_PREFIXES_PER_RULE: usize = 32;
+pub const MAX_PROOF_SET_SEQS: usize = 32;
+pub const MAX_PROOF_SUITES: usize = 32;
+pub const MAX_PROOF_SUITE_STEPS: usize = 32;
+pub const MAX_PROOF_SUITE_STEP_ARGS: usize = 128;
+pub const MAX_PROOF_SUITE_ARG_BYTES: usize = 4_096;
+pub const MAX_PROOF_SUITE_TOTAL_ARGV_BYTES: usize = 32_768;
 pub const MAX_REDACT_PATTERNS: usize = 64;
 pub const MAX_PATTERN_BYTES: usize = 256;
 pub const MAX_DECISION_SUMMARY_BYTES: usize = 256;
 pub const MIN_TZ_OFFSET_SECS: i32 = -43_200; // -12:00
 pub const MAX_TZ_OFFSET_SECS: i32 = 50_400; // +14:00
 pub const MAX_TZ_STRING_BYTES: usize = 6;
+
+pub fn validate_green_output_max_bytes(max_bytes: usize) -> Result<(), ArlogError> {
+    if max_bytes == 0 || (MIN_GREEN_OUTPUT_MAX_BYTES..=MAX_PROOF_OUTPUT_BYTES).contains(&max_bytes)
+    {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "green_output_max_bytes",
+            reason: "must be 0 (omit) or between 256 and 16384 bytes",
+        })
+    }
+}
 
 const RESERVED_DEVICE_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",

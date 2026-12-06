@@ -12,6 +12,7 @@ fn default_task_record() -> TaskRecord {
         modified_files: Vec::new(),
         attempts: 0,
         failed_proofs: 0,
+        last_failed_proof_seq: None,
         last_updated_seq: 0,
         last_error: None,
         completion_evidence: None,
@@ -45,6 +46,7 @@ impl SessionState {
                 record.attempts = record.attempts.saturating_add(1);
                 if *stage == ProofStage::Red || *exit_code != 0 {
                     record.failed_proofs = record.failed_proofs.saturating_add(1);
+                    record.last_failed_proof_seq = Some(event.seq);
                 }
                 record.last_updated_seq = event.seq;
                 if *exit_code != 0 {
@@ -66,7 +68,7 @@ impl SessionState {
                 record.status = *status;
                 record.last_updated_seq = event.seq;
                 if *status == TaskStatus::Completed {
-                    record.completion_evidence = *evidence;
+                    record.completion_evidence = evidence.clone();
                 }
                 if *status == TaskStatus::Failed {
                     record.last_error = note.clone();
