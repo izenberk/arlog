@@ -36,8 +36,8 @@
 
 ### 4. Open Blockers & Unverified Gaps
 - Local commits (`ca482a0` + handoff) are not yet pushed to `origin/main` (push when ready).
-- Local workplace `arlog` binary/MCP server is still on Slice 12 until rebuilt/reinstalled (`cargo install --path . --locked`).
+- `arlog-ops/SKILL.md` is not yet tracked/bundled inside the `arlog` repo or release binary (added to Slice 16 onboarding scope below).
 
 ### 5. Next Exact Step
 Start **Slice 16 (`16-ergonomic-admin-session-rollover`)** per `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`:
-> "Read `docs/HANDOFF.md` and `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`, then start Slice 16 (`16-ergonomic-admin-session-rollover`): `arlog allowlist add/list/remove`, `arlog init --preset`, `arlog session new [--carry-open]`, `ARLOG_ACTOR` / `arlog mcp --default-actor`, and optional `parent_session` / `model_id` metadata."
+> "Read `docs/HANDOFF.md` and `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`, then start Slice 16 (`16-ergonomic-admin-session-rollover`): `arlog allowlist add/list/remove`, `arlog init --preset`, `arlog session new [--carry-open]`, `ARLOG_ACTOR` / `arlog mcp --default-actor`, optional `parent_session` / `model_id` metadata, **plus built-in skill & MCP onboarding** (track canonical `skills/arlog-ops/SKILL.md` in repo embedded via `include_str!` with `arlog skill print/install`, and return concise operational `instructions` in MCP `initialize`)."
