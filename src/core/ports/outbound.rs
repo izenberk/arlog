@@ -94,6 +94,13 @@ pub trait Projector {
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String;
 
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        max_bytes: usize,
+    ) -> Result<String, ArlogError>;
+
     fn to_dashboard(&self, state: &SessionState) -> String;
 }
 
@@ -327,6 +334,15 @@ impl<T: Projector + ?Sized> Projector for &T {
         (**self).to_compact_handoff(state, delta)
     }
 
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        (**self).to_task_handoff(state, task, max_bytes)
+    }
+
     fn to_dashboard(&self, state: &SessionState) -> String {
         (**self).to_dashboard(state)
     }
@@ -339,6 +355,15 @@ impl<T: Projector + ?Sized> Projector for Arc<T> {
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
         (**self).to_compact_handoff(state, delta)
+    }
+
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        (**self).to_task_handoff(state, task, max_bytes)
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {

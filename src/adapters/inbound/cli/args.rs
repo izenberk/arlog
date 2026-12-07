@@ -68,6 +68,8 @@ pub enum Command {
     Allowlist(AllowlistArgs),
     /// Manage ledger session rollover (Tier 2 HumanCli)
     Session(SessionArgs),
+    /// Claim, release, or forcibly reclaim a task on the active branch (Tier 2 HumanCli)
+    Claim(ClaimArgs),
     /// Print or install the bundled arlog-ops agent skill
     Skill(SkillArgs),
     /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
@@ -161,8 +163,16 @@ pub struct StatusArgs {
     pub json: bool,
 
     /// Show all historical completed tasks in the dashboard (disables recent-5 window)
-    #[arg(long, conflicts_with_all = ["handoff", "markdown", "json"])]
+    #[arg(long, conflicts_with_all = ["handoff", "markdown", "json", "task"])]
     pub all: bool,
+
+    /// Render a compact task-scoped context handoff (or JSON TaskContextPacket with --json)
+    #[arg(long, conflicts_with_all = ["markdown", "all"])]
+    pub task: Option<String>,
+
+    /// Maximum UTF-8 byte budget for task-scoped handoff (512..=8192, default 2048; requires --task)
+    #[arg(long, conflicts_with_all = ["markdown", "json", "all"])]
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -442,6 +452,28 @@ pub struct SessionNewArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ClaimArgs {
+    /// Target task identifier to claim, release, or reclaim
+    pub task: String,
+
+    /// Release the active claim on this task
+    #[arg(long, conflicts_with_all = ["reclaim", "reason"])]
+    pub release: bool,
+
+    /// Forcibly reclaim ownership of a stalled/crashed worker's task (requires --reason)
+    #[arg(long, requires = "reason", conflicts_with = "release")]
+    pub reclaim: bool,
+
+    /// Mandatory rationale explaining why the claim is being forcibly reclaimed
+    #[arg(long, requires = "reclaim")]
+    pub reason: Option<String>,
+
+    /// Actor recorded as the claim holder or operator
+    #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
 pub struct SkillArgs {
     #[command(subcommand)]
     pub command: SkillCommand,
@@ -449,10 +481,17 @@ pub struct SkillArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SkillCommand {
-    /// Print the bundled arlog-ops SKILL.md to stdout
-    Print,
-    /// Install the bundled arlog-ops SKILL.md to a target directory or tool preset
+    /// Print the bundled slim arlog-ops SKILL.md (or companion CLI reference with --cli-ref) to stdout
+    Print(SkillPrintArgs),
+    /// Install the bundled arlog-ops SKILL.md and references/cli.md to a target directory or tool preset
     Install(SkillInstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SkillPrintArgs {
+    /// Print the companion CLI fallback and Tier-2 admin command reference (references/cli.md)
+    #[arg(long)]
+    pub cli_ref: bool,
 }
 
 #[derive(Debug, Args)]

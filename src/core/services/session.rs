@@ -217,6 +217,10 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
                     source_state.session_id
                 )),
                 artifacts: Vec::new(),
+                spec_path: rec.spec_path.clone(),
+                context_files: rec.context_files.clone(),
+                depends_on: rec.depends_on.clone(),
+                claim: None,
             })?;
             carried_task_names.insert(task_name.as_str());
             carried_tasks = carried_tasks.saturating_add(1);

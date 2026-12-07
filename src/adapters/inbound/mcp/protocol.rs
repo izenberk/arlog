@@ -16,11 +16,11 @@ const MAX_TOOL_ERROR_MSG_BYTES: usize = 1_024;
 
 pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "\
 arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. Tier-2 HumanCli).
-1. Session Start: Call arlog_get_state (format: \"handoff\") and arlog_verify_chain before planning or editing.
+1. Session Start: Call arlog_get_state (pass `task` for a compact <=2 KiB task packet, or omit for branch handoff) and arlog_verify_chain before planning or editing.
 2. Halt Safety: If halted=true or chain verification fails, stop all ledger mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
-3. Authority Boundary: Agents operate at Tier-1 only. Never bypass or forge Tier-2 actions (allowlist edits, approvals, waivers, session rollover); use arlog_request_human for blocking gates.
-4. OS-Verified Proofs & Stale-Proof Guard: Never mark a task COMPLETED without prior OS-verified GREEN proof(s) via arlog_run_proof_suite or arlog_run_proof (reference exact seqs via proof or proof_set). Finish ALL repository file edits before running your final proof(s); post-proof edits fail closed with STALE_PROOF unless waived by a human (`arlog decide --waive-proof`).
-5. Audit & Drill-Down: Use arlog_get_audit_digest for compact deterministic risk flags and arlog_get_proof_detail for byte-ranged proof output inspection. Run `arlog skill print` for full arlog-ops docs.";
+3. Authority & Claim Boundary: Agents operate at Tier-1 only; never bypass Tier-2 actions (allowlist, approvals, waivers, session rollover). Branches enforce at most 1 active mutating task claim; unauthorized mutations or claim conflicts emit SecurityAudit alerts. Forced reclaim requires a non-empty reason.
+4. OS-Verified Proofs & Stale-Proof Guard: Never mark COMPLETED without prior OS-verified GREEN proof(s) via arlog_run_proof_suite or arlog_run_proof (reference exact seqs via proof or proof_set). Finish ALL file edits before final proofs; post-proof edits fail closed with STALE_PROOF unless waived (`arlog decide --waive-proof`).
+5. Audit & Drill-Down: Use arlog_get_audit_digest and arlog_get_proof_detail for cross-model review. Run `arlog skill print` (or `--cli-ref`) for arlog-ops docs.";
 
 pub const MCP_READ_ONLY_INSTRUCTIONS: &str = "\
 arlog MCP server is running in READ-ONLY audit mode (zero mutations, zero write locks, zero proof execution).
@@ -110,6 +110,10 @@ pub enum McpToolErrorCode {
     BranchAlreadyExists,
     BranchHalted,
     EventNotFound,
+    TaskNotFound,
+    TaskClaimConflict,
+    ActiveClaimLimitExceeded,
+    UnauthorizedTaskMutation,
     MissingVerificationProof,
     InvalidCompletionEvidence,
     StaleProof,
@@ -141,6 +145,10 @@ impl McpToolErrorCode {
             ArlogError::BranchAlreadyExists { .. } => Self::BranchAlreadyExists,
             ArlogError::BranchHalted { .. } => Self::BranchHalted,
             ArlogError::EventNotFound { .. } => Self::EventNotFound,
+            ArlogError::TaskNotFound { .. } => Self::TaskNotFound,
+            ArlogError::TaskClaimConflict { .. } => Self::TaskClaimConflict,
+            ArlogError::ActiveClaimLimitExceeded { .. } => Self::ActiveClaimLimitExceeded,
+            ArlogError::UnauthorizedTaskMutation { .. } => Self::UnauthorizedTaskMutation,
             ArlogError::MissingVerificationProof { .. } => Self::MissingVerificationProof,
             ArlogError::InvalidCompletionEvidence { .. } => Self::InvalidCompletionEvidence,
             ArlogError::StaleProof { .. } => Self::StaleProof,
@@ -392,6 +400,18 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         }
         ArlogError::EventNotFound { .. } => {
             "Call arlog_get_recent_events to inspect valid sequence numbers on this branch and retry."
+        }
+        ArlogError::TaskNotFound { .. } => {
+            "Verify the task identifier via arlog_get_state (without `task`) or create the task via state_update first."
+        }
+        ArlogError::TaskClaimConflict { .. } => {
+            "Wait for the current holder to release/complete the task, or issue an audited reclaim with a non-empty reason if the worker crashed."
+        }
+        ArlogError::ActiveClaimLimitExceeded { .. } => {
+            "Only 1 active mutating claim is allowed per branch. Release or complete the currently claimed task (or reclaim it with rationale) first."
+        }
+        ArlogError::UnauthorizedTaskMutation { .. } => {
+            "Do not mutate another actor's claimed task. Coordinate with the orchestrator or wait for release/reclaim."
         }
         ArlogError::MissingVerificationProof { .. } => {
             "Run an allowlisted verification command via arlog_run_proof until GREEN, then retry COMPLETED with proof or proof_set evidence."

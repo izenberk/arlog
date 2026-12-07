@@ -431,6 +431,10 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         evidence: None,
         note: Some("note INTERNAL_TOKEN".to_owned()),
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     redactor.sanitize_payload(&mut state_upd);
     assert_eq!(
@@ -440,7 +444,11 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             status: TaskStatus::InProgress,
             evidence: None,
             note: Some("note [REDACTED:CUSTOM]".to_owned()),
-            artifacts: Vec::new()
+            artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         }
     );
 

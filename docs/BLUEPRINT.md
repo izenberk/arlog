@@ -612,3 +612,51 @@ Goal: Fix Redis Connection Timeout in Worker
 ```
 
 * **การควบคุมโดยมนุษย์ (Human Intervention):** หากนักพัฒนาพบจาก Dashboard ว่า AI แก้ไฟล์ผิดทิศทางหรือพยายามเดาสุ่มโดยไม่มี Proof นักพัฒนาสามารถสั่งหยุด AI แล้วรัน `arlog fork --at 104 --name clean-retry` เพื่อตัดตอนให้ AI กลับไปเริ่มทำงานใหม่จากจุดล่าสุดที่มี Proof ยืนยันความถูกต้องได้ทันที
+
+---
+
+## 14\. แผนการพัฒนาต่อยอด: Orchestration-First (`v1.3`) สู่ Cross-Machine (`v2.0`)
+
+หลังจาก `arlog v1.2.0` ส่งมอบแกนหลัก Local-First Execution Ledger, Multi-Proof Suites, Git-Bound Stale-Proof Guard (`GitStateBinding`), Session Rollover, Bundled `arlog-ops` Skill และ Read-Only MCP Audit Digest (`arlog_get_audit_digest` / `arlog_get_proof_detail`) ครบถ้วนแล้ว แผนการยกระดับต่อจากนี้กำหนดลำดับอย่างชัดเจนเป็น **2 ระยะต่อเนื่อง: Orchestration-First (`v1.3`) ก่อน แล้วจึงขยายสู่ Cross-Machine (`v2.0`)**
+
+### 14.1 เหตุผลเชิงสถาปัตยกรรมของการเรียงลำดับ (Why Orchestration Before Cross-Machine)
+
+1. **ล็อกสัญญาข้อมูลและบทบาทก่อนตรึง Network Protocol:** ระบบ AI Orchestration ต้องกำหนดสัญญาการส่งต่อบริบทแบบเจาะจงราย Task, สิทธิ์ตามบทบาท (Master / Implementer / Read-Only Auditor) และ Step Contract ให้ลงตัวก่อน หากทำ Cross-Machine MCP Server/Client ก่อนจะต้องแก้โปรโตคอลเครือข่ายและ Auth Scope ซ้ำสองรอบ
+2. **คงความเรียบง่ายแบบ Local-First & Sync (สอดคล้อง ADR-002):** `v1.3` ทำงานบน Hexagonal Core เดิมทั้งหมดโดยไม่ต้องเพิ่ม Async Runtime (`tokio`), ระบบยืนยันตัวตนผ่านเครือข่าย หรือการจัดการ Conflict ข้ามเครื่อง
+3. **ใช้ `v1.3` เป็นตัวเร่งสร้าง `v2.0` (Self-Dogfooding Leverage):** การมี Master → Sub-Agent Orchestration และ Context Bus ที่ประหยัด Token ก่อน จะช่วยลดต้นทุนและเพิ่มคุณภาพในการพัฒนา `v2.0` ซึ่งมีความซับซ้อนสูงกว่ามาก
+
+### 14.2 ระยะที่ 1 — `v1.3`: Local AI Orchestration & Cross-Session Context Bus
+
+ยกระดับ `arlog` จาก Ledger บันทึกประวัติ ให้ทำหน้าที่เป็น **Context Bus & Deterministic Phase Gate** สำหรับทั้งโหมด **Human-as-Orchestrator** (มนุษย์ปิด-เปิด Session ตามเฟส) และโหมด **Master Agent → Sub-Agents** บนเครื่องเดียวกัน:
+
+```
+Orchestrator (Human / Master Agent)
+  │  ถือเฉพาะ: Goal, Roadmap, Task State, Spec/Artifact Pointers
+  │
+  ├── [Worker A: Architect]   (req-analyzer -> jit-spec)
+  │     Input:  Goal + Task-Scoped Handoff + Core Contracts
+  │     Output: LOCKED Spec + Rationale (จบ Session ทิ้ง Q&A Transcript)
+  │
+  ├── [Worker B: Implementer] (spec-implement)
+  │     Input:  LOCKED Spec + AGENTS.md + Target Files เท่านั้น
+  │     Output: Code/Tests + OS-Verified ProofSet (จบ Session ทิ้ง Debug Chatter)
+  │
+  └── [Worker C: Auditor]     (redteam-review ผ่าน `arlog mcp --read-only`)
+        Input:  LOCKED Spec + `git diff` + `arlog_get_audit_digest`
+        Output: Findings / PASS Rationale -> Orchestrator ปิดงาน `COMPLETED`
+```
+
+**ความสามารถหลักเป้าหมายใน `v1.3` (Additive, Zero-Breaking, Sync-Only):**
+
+* **Task-Scoped Context Packet (`arlog_get_state` / Task Projection):** คืนค่า Handoff ขนาดกะทัดรัด (~1–2 KiB) เฉพาะบริบทของ Task เป้าหมาย (Active Goal, Tier-2 Decisions, Latest Rationale, Spec/Artifact Pointers, Open Gates, Latest Proof) โดยตัดประวัติ Completed Tasks และ Proof `RED` เก่าๆ ออก เพื่อให้ Sub-Agent รับเฉพาะสิ่งที่ต้องใช้จริง
+* **Structured Task Context Pointers:** รองรับการผูก Path เป้าหมาย (`spec_path`, `context_files`, `depends_on` หรือโครงสร้างเทียบเท่า) บน Task เพื่อให้ Master ส่งเพียง Task ID แล้ว Sub-Agent รู้จุดเริ่มต้นทันทีโดยไม่ต้องไล่ค้นหาทั้ง Repository
+* **Opt-in Proof-Gated Step Contract:** บังคับลำดับเฟสใน Domain Layer แบบเลือกเปิดใช้ได้ (เช่น `SPEC_LOCKED` → `IMPLEMENTED` [มี `ProofSet(GREEN)`] → `AUDITED` [มี Read-Only Audit Rationale] → `COMPLETED`) เพื่อให้ Master Agent ตัดสินใจ Dispatch Sub-Agent ตัวถัดไปได้แบบ Deterministic จากสถานะใน `arlog` โดยไม่พึ่งพามาร์กดาวน์อิสระ
+* **Role-Aligned MCP Capabilities & Slim Onboarding:** แยกสิทธิ์/บริบทระหว่าง Orchestrator, Implementer และ Read-Only Auditor ชัดเจน พร้อมลด Cold-Start Token ของ Skill เมื่อ Spawn หลาย Sub-Agents
+
+### 14.3 ระยะที่ 2 — `v2.0`: Cross-Machine MCP Server/Client & Multi-Machine Sync
+
+เมื่อสัญญา Orchestration และ Context Packet ใน `v1.3` เสถียรแล้ว จึงขยายสู่การทำงานข้ามเครื่อง (ทั้งกรณีนักพัฒนาสลับเครื่องทำงาน และกรณี Master Agent บนเครื่องหนึ่งสั่งงาน Worker Agents บนอีกเครื่องหนึ่ง) โดยต้องยึดหลักประกันความปลอดภัยและความถูกต้องของหลักฐานเดิมไว้อย่างเคร่งครัด:
+
+* **Proof & Git Locality Boundary (ข้อจำกัดสำคัญ):** `arlog_run_proof` (`verified_by_os = true`) และ `GitStateBinding` (`HEAD` + BLAKE3 Working-Tree Digest) ต้องรันบนเครื่องที่มีซอร์สโค้ดและ Git Working Tree จริงเท่านั้น ดังนั้นสถาปัตยกรรม Cross-Machine MCP ต้องแยก **Local Verifier/Workspace Client** ออกจาก **Central/Peer Ledger Server** พร้อมกลไก **Cryptographic Client Attestation / Signed Proof Envelope** แทนการยอมรับผล Proof แบบลอยๆ ผ่านเครือข่าย
+* **Isolated Network Adapter (คง Hexagonal Purity & ADR-002):** เพิ่ม Async Transport (`tokio` + Streamable HTTP / gRPC / mTLS ตาม ADR เฉพาะของ `v2.0`) เฉพาะใน Inbound/Outbound Adapter Layer โดยไม่รั่วไหลเข้า `src/core/` และยังคงโหมด Local Stdio/CLI ทำงานแบบ Offline-First ได้ 100%
+* **Branch-Scoped Multi-Machine Sync & Auth Tiers:** ป้องกันการชนกันของ Linear BLAKE3 Hash Chain (`prev_hash` → `seq`) ด้วยโมเดล Branch-per-Machine / Explicit Sync-or-Single-Writer Lease ที่ชัดเจน ควบคู่กับ Role-Scoped Auth Tokens (แยกสิทธิ์ Read-Only Auditor, Tier-1 Worker Agent และ Tier-2 Human Operator) และการเข้ารหัส Zero-Knowledge / E2EE สำหรับ Payload ที่ส่งออกนอกเครื่อง

@@ -79,6 +79,10 @@ fn o1_event_jsonl_round_trip_all_variants() {
             evidence: Some(CompletionEvidence::Proof { seq: 104 }),
             note: Some("Verified fix".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
         EventDetail::StateUpdate {
             task: "Write Architecture Doc".to_owned(),
@@ -86,6 +90,10 @@ fn o1_event_jsonl_round_trip_all_variants() {
             evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 108 }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
         EventDetail::HumanRequest {
             request_id: "REQ-01".to_owned(),
@@ -189,6 +197,10 @@ fn o3_state_update_completion_evidence_invariant() {
         evidence: Some(CompletionEvidence::Proof { seq: 10 }),
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(valid_proof.validate().is_ok());
 
@@ -198,6 +210,10 @@ fn o3_state_update_completion_evidence_invariant() {
         evidence: Some(CompletionEvidence::HumanWaiver { decision_seq: 11 }),
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(valid_waiver.validate().is_ok());
 
@@ -207,6 +223,10 @@ fn o3_state_update_completion_evidence_invariant() {
         evidence: None,
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         missing_proof.validate(),
@@ -225,6 +245,10 @@ fn o3_state_update_completion_evidence_invariant() {
             evidence: None,
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         };
         assert!(valid_non_completed.validate().is_ok());
 
@@ -234,6 +258,10 @@ fn o3_state_update_completion_evidence_invariant() {
             evidence: Some(CompletionEvidence::Proof { seq: 10 }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         };
         assert!(matches!(
             illegal_evidence.validate(),
@@ -497,7 +525,13 @@ fn o7_root_and_fork_state_initialization() {
             latest_proof_verified: true,
             latest_proof_git: None,
             latest_rationale_seq: Some(9),
+            latest_rationale_summary: None,
             modified_files: vec!["src/worker.rs".to_owned()],
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
+            last_reclaim: None,
             attempts: 1,
             failed_proofs: 1,
             last_failed_proof_seq: Some(10),
@@ -753,6 +787,19 @@ impl Projector for MockProjector {
     }
     fn to_compact_handoff(&self, state: &SessionState, _delta: &[Event]) -> String {
         format!("branch: {}", state.branch)
+    }
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        _max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        if !state.tasks.contains_key(task) {
+            return Err(ArlogError::TaskNotFound {
+                task: task.to_owned(),
+            });
+        }
+        Ok(format!("task: {task}"))
     }
     fn to_dashboard(&self, state: &SessionState) -> String {
         format!("dashboard: {}", state.branch)
@@ -1086,6 +1133,10 @@ fn rt_med1_illegal_domain_states_rejected() {
         evidence: Some(CompletionEvidence::Proof { seq: 0 }),
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         zero_ev.validate(),
@@ -1101,6 +1152,10 @@ fn rt_med1_illegal_domain_states_rejected() {
             evidence: Some(CompletionEvidence::Proof { seq: 10 }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     assert!(matches!(
@@ -1521,6 +1576,10 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             evidence: Some(CompletionEvidence::ProofSet { seqs: bad_seqs }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         };
         assert!(matches!(
             su.validate(),
@@ -1536,6 +1595,10 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         }),
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(valid_set.validate().is_ok());
 
@@ -1591,6 +1654,10 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         evidence: None,
         note: None,
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         missing_note.validate(),
@@ -1604,6 +1671,10 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         evidence: None,
         note: Some("  \t\n ".to_owned()),
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         blank_note.validate(),
@@ -1617,6 +1688,10 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         evidence: Some(CompletionEvidence::Proof { seq: 1 }),
         note: Some("Pivoted away".to_owned()),
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         with_ev.validate(),
@@ -1630,6 +1705,10 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         evidence: None,
         note: Some("Superseded by v1.2 roadmap".to_owned()),
         artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(valid_cancelled.validate().is_ok());
 
@@ -1700,6 +1779,10 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         artifacts: (0..=MAX_STATE_UPDATE_ARTIFACTS)
             .map(|i| format!("src/f{i}.rs"))
             .collect(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
     };
     assert!(matches!(
         too_many_artifacts.validate(),
@@ -1720,6 +1803,10 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             evidence: None,
             note: None,
             artifacts: vec![bad_art],
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         };
         assert!(matches!(
             su.validate(),
@@ -1754,6 +1841,10 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             evidence: None,
             note: None,
             artifacts: vec!["docs/briefs/14.md".to_owned()],
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     ));
     state.apply_event(&mk(
@@ -1822,6 +1913,10 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             evidence: Some(CompletionEvidence::Proof { seq: 1 }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     ));
     assert!(
@@ -1840,6 +1935,10 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             evidence: None,
             note: Some("Reverted feature".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     ));
     assert_eq!(

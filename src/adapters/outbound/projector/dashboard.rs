@@ -84,6 +84,25 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
             let badge = verification_badge(record, state);
             let _ = writeln!(out, "- {safe_name} [{status}] [{}]", badge.as_str());
 
+            if let Some(claim) = &record.claim {
+                let holder = sanitize_single_line(&claim.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let _ = writeln!(out, "    Claim    : {holder} (seq #{})", claim.claimed_seq);
+            }
+            if let Some(reclaim) = &record.last_reclaim {
+                let from = sanitize_single_line(&reclaim.from_actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let to = sanitize_single_line(&reclaim.to_actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let reason = sanitize_single_line(&reclaim.reason, MAX_SINGLE_LINE_BYTES);
+                let _ = writeln!(
+                    out,
+                    "    Reclaim  : #{} {from} -> {to} ({reason})",
+                    reclaim.seq
+                );
+            }
+            if let Some(sp) = &record.spec_path {
+                let safe_sp = sanitize_single_line(sp, MAX_SINGLE_LINE_BYTES);
+                let _ = writeln!(out, "    Spec     : {safe_sp}");
+            }
+
             let proof_summary = format_proof_summary(record, badge);
             let _ = writeln!(out, "    Proof    : {proof_summary}");
             let _ = writeln!(

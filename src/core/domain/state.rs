@@ -139,6 +139,49 @@ impl SessionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskClaim {
+    pub actor: String,
+    pub session_id: String,
+    pub claimed_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReclaimRecord {
+    pub seq: u64,
+    pub from_actor: String,
+    pub to_actor: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDependencyStatus {
+    pub task: String,
+    pub status: Option<TaskStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskContextPacket {
+    pub schema_version: u16,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+    pub branch: String,
+    pub last_seq: u64,
+    pub last_hash: String,
+    pub halted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_goal: Option<String>,
+    pub task: String,
+    pub record: TaskRecord,
+    pub dependencies: Vec<TaskDependencyStatus>,
+    pub pending_gates: Vec<PendingHumanGate>,
+    pub security_alerts: BTreeMap<SecurityViolation, SaeRateWindow>,
+    pub decisions: Vec<RecordedDecision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub status: TaskStatus,
     pub latest_proof_seq: Option<u64>,
@@ -147,7 +190,19 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_proof_git: Option<GitStateBinding>,
     pub latest_rationale_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_rationale_summary: Option<String>,
     pub modified_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<TaskClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reclaim: Option<TaskReclaimRecord>,
     pub attempts: u32,
     #[serde(default)]
     pub failed_proofs: u32,

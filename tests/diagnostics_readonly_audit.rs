@@ -329,6 +329,10 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             evidence: None,
             note: Some("opened early".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     // Write session.md at seq #1 so subsequent events make it stale
@@ -396,6 +400,10 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             evidence: Some(arlog::core::domain::CompletionEvidence::Proof { seq: green.seq }),
             note: Some("done".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
 
@@ -585,6 +593,10 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             evidence: None,
             note: Some("stuck".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     // 2. Unverified proof + mutated + truncated + dirty git state
@@ -692,6 +704,10 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             }),
             note: Some("waived".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     // Push tip >= 11 so stale-t has lag >= 10

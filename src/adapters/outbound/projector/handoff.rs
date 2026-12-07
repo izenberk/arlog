@@ -417,6 +417,27 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
         yaml_quote(task_status_str(record.status))
     );
     let _ = writeln!(out, "    verification: {}", yaml_quote(badge.as_str()));
+    if let Some(claim) = &record.claim {
+        let holder = yaml_quote(&sanitize_single_line(
+            &claim.actor,
+            MAX_IDENTIFIER_DISPLAY_BYTES,
+        ));
+        let _ = writeln!(out, "    claimed_by: {holder}");
+    }
+    if let Some(reclaim) = &record.last_reclaim {
+        let reclaim_summary = format!(
+            "#{} {} -> {}: {}",
+            reclaim.seq, reclaim.from_actor, reclaim.to_actor, reclaim.reason
+        );
+        let _ = writeln!(
+            out,
+            "    last_reclaim: {}",
+            yaml_quote(&sanitize_single_line(
+                &reclaim_summary,
+                MAX_SINGLE_LINE_BYTES
+            ))
+        );
+    }
     let _ = writeln!(out, "    proofs: {}", record.attempts);
     let _ = writeln!(out, "    failed_proofs: {}", record.failed_proofs);
 
@@ -692,6 +713,8 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             evidence,
             note,
             artifacts,
+            claim,
+            ..
         } => {
             let _ = writeln!(
                 out,
@@ -699,6 +722,23 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                 yaml_quote(&sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES))
             );
             let _ = writeln!(out, "    status: {}", yaml_quote(task_status_str(*status)));
+            if let Some(claim_action) = claim {
+                let claim_label = match claim_action {
+                    crate::core::domain::TaskClaimAction::Claim => "claim".to_owned(),
+                    crate::core::domain::TaskClaimAction::Release => "release".to_owned(),
+                    crate::core::domain::TaskClaimAction::Reclaim { reason } => {
+                        format!("reclaim: {reason}")
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "    claim: {}",
+                    yaml_quote(&sanitize_single_line(
+                        &claim_label,
+                        MAX_HANDOFF_DELTA_FIELD_BYTES
+                    ))
+                );
+            }
             if let Some(ev) = evidence {
                 let ev_str = format_completion_evidence(ev);
                 let _ = writeln!(

@@ -1097,6 +1097,10 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                     }),
                     note: Some(format!("Finished task {i}")),
                     artifacts: Vec::new(),
+                    spec_path: None,
+                    context_files: Vec::new(),
+                    depends_on: Vec::new(),
+                    claim: None,
                 },
             )
             .unwrap();

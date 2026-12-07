@@ -75,6 +75,20 @@ impl Projector for FakeProjector {
         )
     }
 
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        _max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        if !state.tasks.contains_key(task) {
+            return Err(ArlogError::TaskNotFound {
+                task: task.to_owned(),
+            });
+        }
+        Ok(format!("task_handoff:{}:{task}", state.branch))
+    }
+
     fn to_dashboard(&self, state: &SessionState) -> String {
         format!("dash:{}", state.branch)
     }
@@ -522,7 +536,11 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: None,
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::MissingVerificationProof { .. })
@@ -539,7 +557,11 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: tc.seq }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -570,7 +592,11 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: red_ev.seq }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -601,7 +627,11 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -632,7 +662,11 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -679,7 +713,12 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 evidence: Some(CompletionEvidence::Proof {
                     seq: fresh_green.seq
                 }),
-                note: None, artifacts: Vec::new() },
+                note: None, artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
+            },
         ),
         Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. }) if request_id == "REQ-01"
     ));
@@ -715,6 +754,10 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 }),
                 note: None,
                 artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("completion succeeds after proof & gate clearance");
@@ -786,6 +829,10 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 }),
                 note: None,
                 artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("completion with waiver");
@@ -819,7 +866,11 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                     decision_seq: waiver.seq,
                 }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1276,7 +1327,11 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                     seq: post_fork_main_proof.seq
                 }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1294,6 +1349,10 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                 evidence: Some(CompletionEvidence::Proof { seq: proof_ev.seq }),
                 note: None,
                 artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("ancestor proof accepted on fork");
@@ -1405,6 +1464,10 @@ fn o8_end_to_end_integration_with_real_outbound_adapters() {
             evidence: Some(CompletionEvidence::Proof { seq: green_ev.seq }),
             note: None,
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     )
     .expect("complete task");
@@ -1599,7 +1662,12 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                     task: "deploy".to_owned(),
                     status: disallowed,
                     evidence: None,
-                    note: None, artifacts: Vec::new() },
+                    note: None, artifacts: Vec::new(),
+                    spec_path: None,
+                    context_files: Vec::new(),
+                    depends_on: Vec::new(),
+                    claim: None,
+                },
             ),
             Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. })
                 if request_id == "REQ-BLOCK"
@@ -1618,6 +1686,10 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                 evidence: None,
                 note: Some("waiting for human".to_owned()),
                 artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("blocked annotation permitted");
@@ -1792,7 +1864,11 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![pre_fail_green_seq, post_green.seq],
                 }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1811,7 +1887,11 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![red_seq, post_green.seq],
                 }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1849,7 +1929,11 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                     seqs: vec![seqs[0], seqs[1]],
                 }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1866,7 +1950,11 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 status: TaskStatus::Completed,
                 evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
                 note: None,
-                artifacts: Vec::new()
+                artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1885,6 +1973,10 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 evidence: Some(CompletionEvidence::ProofSet { seqs: seqs.clone() }),
                 note: Some("All 3 gates verified".to_owned()),
                 artifacts: Vec::new(),
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("proof_set completion");
@@ -1981,6 +2073,10 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
             evidence: None,
             note: Some("Trying to evade blocking gate".to_owned()),
             artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     assert!(matches!(
@@ -2020,6 +2116,10 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
                     "docs/briefs/14-task-lifecycle-wiring.md".to_owned(),
                     "leak-sk-ant-1234567890abcdef1234.txt".to_owned(),
                 ],
+                spec_path: None,
+                context_files: Vec::new(),
+                depends_on: Vec::new(),
+                claim: None,
             },
         )
         .expect("cancel succeeds after gate resolved");
@@ -2079,6 +2179,10 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
             evidence: None,
             note: None,
             artifacts: vec![expanding_artifact],
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: None,
         },
     );
     assert!(matches!(

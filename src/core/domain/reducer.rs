@@ -1,13 +1,22 @@
 use crate::core::domain::bounds::{
-    MAX_DECISION_SUMMARY_BYTES, MAX_TASK_MODIFIED_FILES, truncate_utf8_summary,
+    MAX_DECISION_SUMMARY_BYTES, MAX_TASK_CONTEXT_FILES, MAX_TASK_DEPENDS_ON,
+    MAX_TASK_MODIFIED_FILES, truncate_utf8_summary,
 };
-use crate::core::domain::event::{AuthorityTier, Event, EventDetail, ProofStage, TaskStatus};
-use crate::core::domain::state::{PendingHumanGate, RecordedDecision, SessionState, TaskRecord};
+use crate::core::domain::event::{
+    AuthorityTier, Event, EventDetail, ProofStage, TaskClaimAction, TaskStatus,
+};
+use crate::core::domain::state::{
+    PendingHumanGate, RecordedDecision, SessionState, TaskClaim, TaskReclaimRecord, TaskRecord,
+};
+
+fn push_unique_bounded(items: &mut Vec<String>, value: &str, max_len: usize) {
+    if items.len() < max_len && !items.iter().any(|existing| existing == value) {
+        items.push(value.to_owned());
+    }
+}
 
 fn push_unique_bounded_file(files: &mut Vec<String>, path: &str) {
-    if files.len() < MAX_TASK_MODIFIED_FILES && !files.iter().any(|existing| existing == path) {
-        files.push(path.to_owned());
-    }
+    push_unique_bounded(files, path, MAX_TASK_MODIFIED_FILES);
 }
 
 fn default_task_record() -> TaskRecord {
@@ -18,7 +27,13 @@ fn default_task_record() -> TaskRecord {
         latest_proof_verified: false,
         latest_proof_git: None,
         latest_rationale_seq: None,
+        latest_rationale_summary: None,
         modified_files: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
+        last_reclaim: None,
         attempts: 0,
         failed_proofs: 0,
         last_failed_proof_seq: None,
@@ -76,6 +91,10 @@ impl SessionState {
                 evidence,
                 note,
                 artifacts,
+                spec_path,
+                context_files,
+                depends_on,
+                claim,
             } => {
                 let record = self
                     .tasks
@@ -88,11 +107,55 @@ impl SessionState {
                 } else if *status == TaskStatus::Cancelled {
                     record.completion_evidence = None;
                 }
-                if *status == TaskStatus::Failed {
+                if *status == TaskStatus::Failed && note.is_some() {
                     record.last_error = note.clone();
                 }
                 for artifact in artifacts {
                     push_unique_bounded_file(&mut record.modified_files, artifact);
+                }
+                if let Some(sp) = spec_path {
+                    record.spec_path = Some(sp.clone());
+                }
+                for cf in context_files {
+                    push_unique_bounded(&mut record.context_files, cf, MAX_TASK_CONTEXT_FILES);
+                }
+                for dep in depends_on {
+                    push_unique_bounded(&mut record.depends_on, dep, MAX_TASK_DEPENDS_ON);
+                }
+                if let Some(action) = claim {
+                    match action {
+                        TaskClaimAction::Claim => {
+                            record.claim = Some(TaskClaim {
+                                actor: event.actor.clone(),
+                                session_id: event.session.clone(),
+                                claimed_seq: event.seq,
+                            });
+                        }
+                        TaskClaimAction::Release => {
+                            record.claim = None;
+                        }
+                        TaskClaimAction::Reclaim { reason } => {
+                            let from_actor = record
+                                .claim
+                                .as_ref()
+                                .map(|c| c.actor.clone())
+                                .unwrap_or_else(|| "(unclaimed)".to_owned());
+                            record.claim = Some(TaskClaim {
+                                actor: event.actor.clone(),
+                                session_id: event.session.clone(),
+                                claimed_seq: event.seq,
+                            });
+                            record.last_reclaim = Some(TaskReclaimRecord {
+                                seq: event.seq,
+                                from_actor,
+                                to_actor: event.actor.clone(),
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                }
+                if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    record.claim = None;
                 }
             }
             EventDetail::HumanRequest {
@@ -174,13 +237,17 @@ impl SessionState {
                 }
             }
             EventDetail::Rationale {
-                task: Some(task), ..
+                task: Some(task),
+                decision,
+                ..
             } => {
                 let record = self
                     .tasks
                     .entry(task.clone())
                     .or_insert_with(default_task_record);
                 record.latest_rationale_seq = Some(event.seq);
+                record.latest_rationale_summary =
+                    truncate_utf8_summary(decision, MAX_DECISION_SUMMARY_BYTES);
                 record.last_updated_seq = event.seq;
             }
             EventDetail::FileDiff {

@@ -3,8 +3,10 @@ use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
     MAX_ARTIFACT_PATH_BYTES, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
-    MAX_PROOF_SET_SEQS, MAX_STATE_UPDATE_ARTIFACTS, SCHEMA_VERSION_V1, is_lowercase_hex,
-    validate_branch_name, validate_identifier, validate_model_id,
+    MAX_PROOF_SET_SEQS, MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS,
+    MAX_TASK_CONTEXT_FILES, MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char,
+    is_lowercase_hex, validate_branch_name, validate_context_path, validate_identifier,
+    validate_model_id,
 };
 use crate::error::ArlogError;
 
@@ -82,6 +84,14 @@ pub enum EventDetail {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        depends_on: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<TaskClaimAction>,
     },
     HumanRequest {
         request_id: String,
@@ -136,6 +146,15 @@ pub enum SecurityViolation {
     HumanDecisionOverrideAttempt,
     PayloadLimitExceeded,
     TornTailRecovered,
+    TaskClaimViolation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TaskClaimAction {
+    Claim,
+    Release,
+    Reclaim { reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -401,6 +420,10 @@ impl EventDetail {
                 evidence,
                 note,
                 artifacts,
+                spec_path,
+                context_files,
+                depends_on,
+                claim,
             } => {
                 validate_identifier("task", task)?;
                 if artifacts.len() > MAX_STATE_UPDATE_ARTIFACTS {
@@ -418,6 +441,70 @@ impl EventDetail {
                             field: "artifacts",
                             reason: "each artifact must be 1..=512 bytes without control characters",
                         });
+                    }
+                }
+                if let Some(sp) = spec_path {
+                    validate_context_path("spec_path", sp)?;
+                }
+                if context_files.len() > MAX_TASK_CONTEXT_FILES {
+                    return Err(ArlogError::InvalidInput {
+                        field: "context_files",
+                        reason: "exceeds maximum of 16 context files",
+                    });
+                }
+                for path in context_files {
+                    validate_context_path("context_files", path)?;
+                }
+                if depends_on.len() > MAX_TASK_DEPENDS_ON {
+                    return Err(ArlogError::InvalidInput {
+                        field: "depends_on",
+                        reason: "exceeds maximum of 8 dependencies",
+                    });
+                }
+                for dep in depends_on {
+                    validate_identifier("depends_on", dep)?;
+                    if dep.trim().is_empty() || dep != dep.trim() || contains_bidi_char(dep) {
+                        return Err(ArlogError::InvalidInput {
+                            field: "depends_on",
+                            reason: "dependency task id must not be blank, padded, or contain BiDi characters",
+                        });
+                    }
+                    if dep == task {
+                        return Err(ArlogError::InvalidInput {
+                            field: "depends_on",
+                            reason: "task must not depend on itself",
+                        });
+                    }
+                }
+                if let Some(claim_action) = claim {
+                    match claim_action {
+                        TaskClaimAction::Claim => {
+                            if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                                return Err(ArlogError::InvalidInput {
+                                    field: "claim",
+                                    reason: "cannot claim a terminal (COMPLETED/CANCELLED) task",
+                                });
+                            }
+                        }
+                        TaskClaimAction::Release => {}
+                        TaskClaimAction::Reclaim { reason } => {
+                            if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                                return Err(ArlogError::InvalidInput {
+                                    field: "claim",
+                                    reason: "cannot reclaim a terminal (COMPLETED/CANCELLED) task",
+                                });
+                            }
+                            let trimmed = reason.trim();
+                            if trimmed.is_empty()
+                                || reason.len() > MAX_RECLAIM_REASON_BYTES
+                                || reason.chars().any(char::is_control)
+                            {
+                                return Err(ArlogError::InvalidInput {
+                                    field: "claim.reason",
+                                    reason: "must be non-empty, <= 1024 bytes, without control characters",
+                                });
+                            }
+                        }
                     }
                 }
                 if *status == TaskStatus::Cancelled
@@ -558,6 +645,10 @@ impl EventDetail {
                 task,
                 note,
                 artifacts,
+                spec_path,
+                context_files,
+                depends_on,
+                claim,
                 ..
             } => {
                 task.zeroize();
@@ -566,6 +657,18 @@ impl EventDetail {
                 }
                 for artifact in artifacts {
                     artifact.zeroize();
+                }
+                if let Some(sp) = spec_path {
+                    sp.zeroize();
+                }
+                for cf in context_files {
+                    cf.zeroize();
+                }
+                for dep in depends_on {
+                    dep.zeroize();
+                }
+                if let Some(TaskClaimAction::Reclaim { reason }) = claim {
+                    reason.zeroize();
                 }
             }
             Self::HumanRequest {

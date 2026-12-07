@@ -6,9 +6,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
 use crate::core::domain::{
     A2HIntent, AuthorityTier, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS,
-    DEFAULT_PROOF_DETAIL_MAX_BYTES, EventDetail, HumanDecisionInput, HumanRequestInput,
-    MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS,
-    MIN_PROOF_DETAIL_MAX_BYTES, TaskStatus,
+    DEFAULT_PROOF_DETAIL_MAX_BYTES, DEFAULT_TASK_HANDOFF_BYTES, EventDetail, HumanDecisionInput,
+    HumanRequestInput, MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES,
+    MAX_TASK_HANDOFF_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS, MIN_PROOF_DETAIL_MAX_BYTES,
+    MIN_TASK_HANDOFF_BYTES, TaskClaimAction, TaskStatus,
 };
 use crate::core::ports::{CommandPort, QueryPort};
 use crate::core::services::{AuditDigestRequest, ProofDetailRequest};
@@ -40,6 +41,8 @@ struct GetStateArgs {
     #[serde(default)]
     format: StateFormat,
     tail_limit: Option<usize>,
+    task: Option<String>,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +152,67 @@ impl Drop for FileDiffPayload {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum McpClaimKind {
+    Claim,
+    Release,
+    Reclaim,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpTaskClaimAction {
+    action: McpClaimKind,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl Drop for McpTaskClaimAction {
+    fn drop(&mut self) {
+        if let Some(reason) = &mut self.reason {
+            reason.zeroize();
+        }
+    }
+}
+
+impl McpTaskClaimAction {
+    fn into_domain(mut self) -> Result<TaskClaimAction, ProtocolError> {
+        match self.action {
+            McpClaimKind::Claim => {
+                if self.reason.is_some() {
+                    return Err(ProtocolError::new(
+                        None,
+                        ERR_INVALID_PARAMS,
+                        "`claim.reason` is only allowed when `claim.action` is \"reclaim\"",
+                    ));
+                }
+                Ok(TaskClaimAction::Claim)
+            }
+            McpClaimKind::Release => {
+                if self.reason.is_some() {
+                    return Err(ProtocolError::new(
+                        None,
+                        ERR_INVALID_PARAMS,
+                        "`claim.reason` is only allowed when `claim.action` is \"reclaim\"",
+                    ));
+                }
+                Ok(TaskClaimAction::Release)
+            }
+            McpClaimKind::Reclaim => {
+                let reason = self.reason.take().ok_or_else(|| {
+                    ProtocolError::new(
+                        None,
+                        ERR_INVALID_PARAMS,
+                        "`claim.action` = \"reclaim\" requires `claim.reason`",
+                    )
+                })?;
+                Ok(TaskClaimAction::Reclaim { reason })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateUpdatePayload {
@@ -158,6 +222,14 @@ struct StateUpdatePayload {
     note: Option<String>,
     #[serde(default)]
     artifacts: Vec<String>,
+    #[serde(default)]
+    spec_path: Option<String>,
+    #[serde(default)]
+    context_files: Vec<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    claim: Option<McpTaskClaimAction>,
 }
 
 impl Drop for StateUpdatePayload {
@@ -169,6 +241,16 @@ impl Drop for StateUpdatePayload {
         for artifact in &mut self.artifacts {
             artifact.zeroize();
         }
+        if let Some(sp) = &mut self.spec_path {
+            sp.zeroize();
+        }
+        for cf in &mut self.context_files {
+            cf.zeroize();
+        }
+        for dep in &mut self.depends_on {
+            dep.zeroize();
+        }
+        let _ = self.claim.take();
     }
 }
 
@@ -391,6 +473,44 @@ fn handle_get_state(
         Err(out) => return out,
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
+
+    if args.max_bytes.is_some() && args.task.is_none() {
+        return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+            field: "max_bytes",
+            reason: "`max_bytes` is only valid when `task` is provided",
+        });
+    }
+
+    if let Some(task) = args.task.as_deref() {
+        if args.tail_limit.is_some() {
+            return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+                field: "tail_limit",
+                reason: "`tail_limit` cannot be combined with task-scoped handoff (`task`)",
+            });
+        }
+        return match args.format {
+            StateFormat::Handoff => {
+                let max_bytes = args.max_bytes.unwrap_or(DEFAULT_TASK_HANDOFF_BYTES);
+                match rt.query.get_task_handoff(branch, task, max_bytes) {
+                    Ok(handoff) => ToolDispatchOutcome::Ok(handoff),
+                    Err(err) => ToolDispatchOutcome::ToolError(err),
+                }
+            }
+            StateFormat::Json => {
+                if args.max_bytes.is_some() {
+                    return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+                        field: "max_bytes",
+                        reason: "`max_bytes` cannot be used with format `json`",
+                    });
+                }
+                match rt.query.get_task_context(branch, task) {
+                    Ok(packet) => encode_json_result(&packet, "serialize task context json"),
+                    Err(err) => ToolDispatchOutcome::ToolError(err),
+                }
+            }
+        };
+    }
+
     let tail_limit = args.tail_limit.unwrap_or(DEFAULT_MCP_HANDOFF_TAIL);
 
     match args.format {
@@ -504,12 +624,23 @@ fn handle_append_event(
                 Ok(v) => v,
                 Err(out) => return out,
             };
+            let claim = match p.claim.take() {
+                Some(c) => match c.into_domain() {
+                    Ok(domain_claim) => Some(domain_claim),
+                    Err(err) => return ToolDispatchOutcome::ProtocolError(err),
+                },
+                None => None,
+            };
             EventDetail::StateUpdate {
                 task: std::mem::take(&mut p.task),
                 status: p.status,
                 evidence: p.evidence.take(),
                 note: p.note.take(),
                 artifacts: std::mem::take(&mut p.artifacts),
+                spec_path: p.spec_path.take(),
+                context_files: std::mem::take(&mut p.context_files),
+                depends_on: std::mem::take(&mut p.depends_on),
+                claim,
             }
         }
     };
@@ -774,14 +905,22 @@ pub fn tool_definitions(read_only: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "arlog_get_state",
-            "description": "Fetch the materialized branch state snapshot and recent delta events in compact YAML handoff (default, <=16 KiB) or JSON format.",
+            "description": "Fetch the materialized branch state snapshot and recent delta events in compact YAML handoff (default, <=16 KiB) or JSON format. Pass `task` to fetch a compact task-scoped context packet (default <=2 KiB, configurable 512..=8192 bytes) or JSON TaskContextPacket.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "branch": { "type": "string", "description": "Optional target branch (defaults to active MCP branch)." },
                     "format": { "type": "string", "enum": ["handoff", "json"], "default": "handoff" },
-                    "tail_limit": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 }
+                    "tail_limit": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 },
+                    "task": { "type": "string", "description": "Optional task ID for compact task-scoped handoff or JSON TaskContextPacket." },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": MIN_TASK_HANDOFF_BYTES,
+                        "maximum": MAX_TASK_HANDOFF_BYTES,
+                        "default": DEFAULT_TASK_HANDOFF_BYTES,
+                        "description": "Byte cap for task-scoped YAML handoff (requires `task` and format `handoff`)."
+                    }
                 }
             }
         }),
@@ -866,7 +1005,7 @@ pub fn tool_definitions(read_only: bool) -> Value {
         tools.extend([
             json!({
                 "name": "arlog_append_event",
-                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). rationale and file_diff accept optional `task`; state_update accepts optional `artifacts` and status `CANCELLED` (requires non-empty `note`, forbids `evidence`). Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
+                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). rationale and file_diff accept optional `task`; state_update accepts optional `artifacts`, context pointers (`spec_path`, `context_files`, `depends_on`), single-writer `claim` (`claim`/`release`/`reclaim`), and status `CANCELLED`. Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,

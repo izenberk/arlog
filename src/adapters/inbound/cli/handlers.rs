@@ -18,8 +18,9 @@ use crate::core::services::{
 use crate::error::ArlogError;
 
 use super::args::{
-    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, McpArgs, ProveArgs, ReplayArgs,
-    ReportArgs, RevokeArgs, SessionArgs, SessionCommand, StatusArgs, TailArgs, UnhaltArgs,
+    ApproveArgs, ClaimArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, McpArgs, ProveArgs,
+    ReplayArgs, ReportArgs, RevokeArgs, SessionArgs, SessionCommand, StatusArgs, TailArgs,
+    UnhaltArgs,
 };
 use super::workspace::{
     WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
@@ -348,6 +349,36 @@ pub(crate) fn handle_report<WOut: Write>(
     Ok(EXIT_OK)
 }
 
+pub(crate) fn handle_claim<WOut: Write>(
+    args: ClaimArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let branch = rt.resolve_branch(branch_override)?;
+    let action = if args.release {
+        crate::core::domain::TaskClaimAction::Release
+    } else if args.reclaim {
+        let reason = args.reason.ok_or(ArlogError::InvalidInput {
+            field: "reason",
+            reason: "`--reclaim` requires `--reason <TEXT>`",
+        })?;
+        crate::core::domain::TaskClaimAction::Reclaim { reason }
+    } else {
+        crate::core::domain::TaskClaimAction::Claim
+    };
+    let event = rt.command.manage_task_claim(
+        &branch,
+        &args.actor,
+        AuthorityTier::HumanCli,
+        &args.task,
+        action,
+    )?;
+    let line = rt.projector.format_event_line(&event);
+    let _ = writeln_out(stdout, &line)?;
+    Ok(EXIT_OK)
+}
+
 pub(crate) fn handle_status<WOut: Write>(
     args: StatusArgs,
     rt: &WorkspaceRuntime,
@@ -357,6 +388,13 @@ pub(crate) fn handle_status<WOut: Write>(
     let branch = rt.resolve_branch(branch_override)?;
     validate_branch_name(&branch)?;
 
+    if args.max_bytes.is_some() && args.task.is_none() {
+        return Err(ArlogError::InvalidInput {
+            field: "max_bytes",
+            reason: "`--max-bytes` requires `--task <TASK>`",
+        });
+    }
+
     if args.write_session_md {
         let markdown = render_markdown_report(rt, &branch, MarkdownProofMode::FoldGreen)?;
         let path = rt.store.write_session_markdown(&branch, &markdown)?;
@@ -364,10 +402,30 @@ pub(crate) fn handle_status<WOut: Write>(
             let _ = write_out(stdout, &markdown)?;
             return Ok(EXIT_OK);
         }
-        if !args.handoff && !args.json {
+        if !args.handoff && !args.json && args.task.is_none() {
             let _ = writeln_out(stdout, &format!("Wrote {}", path.display()))?;
             return Ok(EXIT_OK);
         }
+    }
+
+    if let Some(task) = args.task.as_deref() {
+        if args.json {
+            let packet = rt.query.get_task_context(&branch, task)?;
+            let json_str = serde_json::to_string_pretty(&packet).map_err(|source| {
+                ArlogError::Serialization {
+                    context: "serialize task context packet JSON",
+                    source,
+                }
+            })?;
+            let _ = writeln_out(stdout, &json_str)?;
+            return Ok(EXIT_OK);
+        }
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(crate::core::domain::DEFAULT_TASK_HANDOFF_BYTES);
+        let handoff = rt.query.get_task_handoff(&branch, task, max_bytes)?;
+        let _ = write_out(stdout, &handoff)?;
+        return Ok(EXIT_OK);
     }
 
     if args.handoff {

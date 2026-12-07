@@ -1,4 +1,10 @@
-use crate::core::domain::{Event, MAX_HANDOFF_BUDGET_BYTES, SessionState, validate_branch_name};
+use std::collections::BTreeMap;
+
+use crate::core::domain::{
+    AuthorityTier, Event, MAX_HANDOFF_BUDGET_BYTES, PendingHumanGate, RecordedDecision,
+    SaeRateWindow, SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus,
+    validate_branch_name, validate_identifier, validate_task_handoff_budget,
+};
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort};
 use crate::error::ArlogError;
 
@@ -99,6 +105,95 @@ where
         validate_branch_name(branch)?;
         let events = self.store.read_all(branch)?;
         extract_proof_detail(branch, &events, req)
+    }
+
+    pub fn get_task_handoff(
+        &self,
+        branch: &str,
+        task: &str,
+        max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("task", task)?;
+        validate_task_handoff_budget(max_bytes)?;
+        let state = self.store.load_state(branch)?;
+        self.projector.to_task_handoff(&state, task, max_bytes)
+    }
+
+    pub fn get_task_context(
+        &self,
+        branch: &str,
+        task: &str,
+    ) -> Result<TaskContextPacket, ArlogError> {
+        validate_branch_name(branch)?;
+        validate_identifier("task", task)?;
+        let state = self.store.load_state(branch)?;
+        let record = state
+            .tasks
+            .get(task)
+            .cloned()
+            .ok_or_else(|| ArlogError::TaskNotFound {
+                task: task.to_owned(),
+            })?;
+
+        let dependencies: Vec<TaskDependencyStatus> = record
+            .depends_on
+            .iter()
+            .map(|dep| TaskDependencyStatus {
+                task: dep.clone(),
+                status: state.tasks.get(dep).map(|r| r.status),
+            })
+            .collect();
+
+        let mut pending_gates: Vec<PendingHumanGate> = state
+            .pending_gates
+            .values()
+            .filter(|g| g.task == task)
+            .cloned()
+            .collect();
+        pending_gates.sort_by(|a, b| {
+            b.blocking
+                .cmp(&a.blocking)
+                .then_with(|| a.requested_seq.cmp(&b.requested_seq))
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+
+        let security_alerts: BTreeMap<SecurityViolation, SaeRateWindow> = state
+            .sae_windows
+            .iter()
+            .filter(|(_, w)| w.count > 0 || w.suppressed_count > 0)
+            .map(|(v, w)| (*v, *w))
+            .collect();
+
+        let mut decisions: Vec<RecordedDecision> = state
+            .decisions
+            .values()
+            .filter(|d| {
+                d.superseded_by.is_none()
+                    && (d.authority_tier == AuthorityTier::HumanCli
+                        || d.task.as_deref() == Some(task))
+            })
+            .cloned()
+            .collect();
+        decisions.reverse();
+
+        Ok(TaskContextPacket {
+            schema_version: state.schema_version,
+            session_id: state.session_id,
+            parent_session: state.parent_session,
+            branch: state.branch,
+            last_seq: state.last_seq,
+            last_hash: state.last_hash,
+            halted: state.halted,
+            halt_reason: state.halt_reason,
+            current_goal: state.current_goal,
+            task: task.to_owned(),
+            record,
+            dependencies,
+            pending_gates,
+            security_alerts,
+            decisions,
+        })
     }
 }
 

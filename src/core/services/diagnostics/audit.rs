@@ -55,7 +55,9 @@ pub enum RiskFlagCode {
     ProofMutatedWorkspace,
     ProofDigestTruncated,
     UnresolvedBlockingGate,
+    TaskClaimViolation,
     SecurityAlert,
+    ForcedClaimReclaim,
     FailedProofUnrecovered,
     HighRetryLoop,
     ProofDirtyTree,
@@ -400,9 +402,14 @@ fn collect_gate_and_security_flags(
                 continue;
             }
             reported_violations.insert(*violation);
+            let code = if *violation == crate::core::domain::SecurityViolation::TaskClaimViolation {
+                RiskFlagCode::TaskClaimViolation
+            } else {
+                RiskFlagCode::SecurityAlert
+            };
             flags.push(AuditRiskFlag {
                 severity: RiskSeverity::High,
-                code: RiskFlagCode::SecurityAlert,
+                code,
                 task: None,
                 seq: None,
                 detail: format!(
@@ -426,9 +433,14 @@ fn collect_gate_and_security_flags(
             }
         }
         for (violation, (latest_seq, count)) in audit_only {
+            let code = if violation == crate::core::domain::SecurityViolation::TaskClaimViolation {
+                RiskFlagCode::TaskClaimViolation
+            } else {
+                RiskFlagCode::SecurityAlert
+            };
             flags.push(AuditRiskFlag {
                 severity: RiskSeverity::High,
-                code: RiskFlagCode::SecurityAlert,
+                code,
                 task: None,
                 seq: Some(latest_seq),
                 detail: format!("{violation:?}: {count} recorded (latest #{latest_seq})"),
@@ -459,6 +471,23 @@ fn collect_task_flags(
                 task: Some(name.clone()),
                 seq: Some(*decision_seq),
                 detail: format!("completed via Tier-2 human waiver #{decision_seq}"),
+            });
+        }
+
+        if let Some(reclaim) = &rec.last_reclaim {
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Medium,
+                code: RiskFlagCode::ForcedClaimReclaim,
+                task: Some(name.clone()),
+                seq: Some(reclaim.seq),
+                detail: truncate_utf8_summary(
+                    &format!(
+                        "claim reclaimed {} -> {}: {}",
+                        reclaim.from_actor, reclaim.to_actor, reclaim.reason
+                    ),
+                    MAX_FLAG_DETAIL_BYTES,
+                )
+                .unwrap_or_default(),
             });
         }
 

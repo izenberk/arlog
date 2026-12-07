@@ -2,11 +2,12 @@ use zeroize::Zeroizing;
 
 use crate::core::domain::{
     A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
-    EventDetail, GitStateBinding, HumanDecisionInput, HumanRequestInput, MAX_EVENT_BYTES,
-    MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
-    ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision,
-    SecurityViolation, SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name,
-    validate_identifier, validate_model_id,
+    EventDetail, GitStateBinding, HumanDecisionInput, HumanRequestInput,
+    MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
+    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
+    MAX_RECLAIM_REASON_BYTES, ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1,
+    SaeDecision, SecurityViolation, SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR,
+    validate_actor_input, validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
     Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
@@ -479,7 +480,7 @@ where
     ) -> Result<Event, ArlogError> {
         let mut guard = ZeroizeDetailGuard::new(payload);
         validate_branch_name(branch)?;
-        validate_identifier("actor", actor)?;
+        validate_actor_input(actor)?;
         if let Some(m) = model_id {
             validate_model_id(m)?;
         }
@@ -589,6 +590,24 @@ where
 
             validate_appendable_payload(detail)?;
 
+            if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
+                return match violation {
+                    ClaimPolicyFailure::Direct(err) => Err(err),
+                    ClaimPolicyFailure::SecurityAudit {
+                        action,
+                        reason,
+                        err,
+                    } => self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::TaskClaimViolation,
+                        action,
+                        &reason,
+                        err,
+                    ),
+                };
+            }
+
             if let EventDetail::StateUpdate {
                 task,
                 status,
@@ -619,6 +638,7 @@ where
             }
 
             self.redactor.sanitize_payload(detail);
+            clamp_post_redaction_bounds(detail);
             let sanitized_detail = guard.take().ok_or(ArlogError::InvalidInput {
                 field: "payload",
                 reason: "missing event payload",
@@ -635,6 +655,140 @@ where
         })
     }
 
+    pub fn manage_task_claim(
+        &self,
+        branch: &str,
+        actor: &str,
+        caller_tier: AuthorityTier,
+        task: &str,
+        action: TaskClaimAction,
+    ) -> Result<Event, ArlogError> {
+        let mut action_guard = ZeroizeDetailGuard::new(EventDetail::StateUpdate {
+            task: task.to_owned(),
+            status: TaskStatus::InProgress,
+            evidence: None,
+            note: None,
+            artifacts: Vec::new(),
+            spec_path: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            claim: Some(action),
+        });
+
+        validate_branch_name(branch)?;
+        validate_actor_input(actor)?;
+        validate_identifier("task", task)?;
+
+        let raw_bytes = action_guard.as_ref().map_or(0, raw_detail_bytes);
+        if raw_bytes > MAX_RAW_INPUT_BYTES {
+            return self.reject_oversized_raw_input(branch, raw_bytes, "manage_task_claim");
+        }
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+
+            if actor == VERIFIER_ACTOR {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "manage_task_claim",
+                    "external caller attempted to impersonate arlog-verifier",
+                    ArlogError::VerifierImpersonation {
+                        actor: actor.to_owned(),
+                    },
+                );
+            }
+
+            let detail = action_guard.as_mut().ok_or(ArlogError::InvalidInput {
+                field: "claim",
+                reason: "missing claim payload",
+            })?;
+
+            if let EventDetail::StateUpdate {
+                status,
+                claim: Some(claim_action),
+                ..
+            } = detail
+            {
+                let existing = state.tasks.get(task);
+                match claim_action {
+                    TaskClaimAction::Release => {
+                        let rec = existing.ok_or_else(|| ArlogError::TaskNotFound {
+                            task: task.to_owned(),
+                        })?;
+                        if matches!(rec.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                            return Err(ArlogError::InvalidInput {
+                                field: "claim",
+                                reason: "cannot release a terminal (COMPLETED/CANCELLED) task",
+                            });
+                        }
+                        if rec.claim.is_none() {
+                            return Err(ArlogError::InvalidInput {
+                                field: "claim",
+                                reason: "task has no active claim to release",
+                            });
+                        }
+                        *status = rec.status;
+                    }
+                    TaskClaimAction::Claim | TaskClaimAction::Reclaim { .. } => {
+                        if let Some(rec) = existing {
+                            if matches!(rec.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                                return Err(ArlogError::InvalidInput {
+                                    field: "claim",
+                                    reason: "cannot claim or reclaim a terminal (COMPLETED/CANCELLED) task",
+                                });
+                            }
+                            *status = if rec.status == TaskStatus::Blocked {
+                                TaskStatus::Blocked
+                            } else {
+                                TaskStatus::InProgress
+                            };
+                        } else {
+                            *status = TaskStatus::InProgress;
+                        }
+                    }
+                }
+            }
+
+            validate_appendable_payload(detail)?;
+
+            if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
+                return match violation {
+                    ClaimPolicyFailure::Direct(err) => Err(err),
+                    ClaimPolicyFailure::SecurityAudit {
+                        action,
+                        reason,
+                        err,
+                    } => self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::TaskClaimViolation,
+                        action,
+                        &reason,
+                        err,
+                    ),
+                };
+            }
+
+            self.redactor.sanitize_payload(detail);
+            clamp_post_redaction_bounds(detail);
+            let sanitized_detail = action_guard.take().ok_or(ArlogError::InvalidInput {
+                field: "claim",
+                reason: "missing claim payload",
+            })?;
+
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                actor,
+                None,
+                sanitized_detail,
+                "manage_task_claim",
+            )
+        })
+    }
+
     pub fn request_human_with_model(
         &self,
         branch: &str,
@@ -643,7 +797,7 @@ where
         req: HumanRequestInput,
     ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
-        validate_identifier("actor", actor)?;
+        validate_actor_input(actor)?;
         if let Some(m) = model_id {
             validate_model_id(m)?;
         }
@@ -713,6 +867,31 @@ where
                 });
             }
 
+            if let Some(holder_actor) = state
+                .tasks
+                .get(&req.task)
+                .and_then(|r| r.claim.as_ref())
+                .filter(|h| h.actor != actor)
+                .map(|h| h.actor.clone())
+            {
+                let reason = format!(
+                    "actor `{actor}` attempted request_human on claimed task `{}` held by `{holder_actor}`",
+                    req.task
+                );
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::TaskClaimViolation,
+                    "request_human",
+                    &reason,
+                    ArlogError::UnauthorizedTaskMutation {
+                        task: req.task,
+                        holder: holder_actor,
+                        attempted_actor: actor.to_owned(),
+                    },
+                );
+            }
+
             let detail = EventDetail::HumanRequest {
                 request_id: req.request_id,
                 task: req.task,
@@ -733,7 +912,7 @@ where
         dec: HumanDecisionInput,
     ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
-        validate_identifier("actor", actor)?;
+        validate_actor_input(actor)?;
         if let Some(m) = model_id {
             validate_model_id(m)?;
         }
@@ -784,6 +963,43 @@ where
                         actor: actor.to_owned(),
                     },
                 );
+            }
+
+            if dec.authority_tier != AuthorityTier::HumanCli {
+                let conflict = dec
+                    .task
+                    .as_deref()
+                    .or_else(|| {
+                        dec.request_id
+                            .as_deref()
+                            .and_then(|rid| state.pending_gates.get(rid))
+                            .map(|g| g.task.as_str())
+                    })
+                    .and_then(|task_name| {
+                        state
+                            .tasks
+                            .get(task_name)
+                            .and_then(|r| r.claim.as_ref())
+                            .filter(|h| h.actor != actor)
+                            .map(|h| (task_name.to_owned(), h.actor.clone()))
+                    });
+                if let Some((task_name, holder_actor)) = conflict {
+                    let reason = format!(
+                        "actor `{actor}` attempted record_human_decision on claimed task `{task_name}` held by `{holder_actor}`"
+                    );
+                    return self.record_sae_violation(
+                        tx,
+                        &mut state,
+                        SecurityViolation::TaskClaimViolation,
+                        "record_human_decision",
+                        &reason,
+                        ArlogError::UnauthorizedTaskMutation {
+                            task: task_name,
+                            holder: holder_actor,
+                            attempted_actor: actor.to_owned(),
+                        },
+                    );
+                }
             }
 
             if dec.is_proof_waiver && dec.authority_tier != AuthorityTier::HumanCli {
@@ -1187,12 +1403,30 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
             task,
             note,
             artifacts,
+            spec_path,
+            context_files,
+            depends_on,
+            claim,
             ..
-        } => artifacts.iter().fold(
-            task.len()
-                .saturating_add(note.as_ref().map_or(0, String::len)),
-            |acc, a| acc.saturating_add(a.len()),
-        ),
+        } => {
+            let base = task
+                .len()
+                .saturating_add(note.as_ref().map_or(0, String::len))
+                .saturating_add(spec_path.as_ref().map_or(0, String::len))
+                .saturating_add(match claim {
+                    Some(TaskClaimAction::Reclaim { reason }) => reason.len(),
+                    _ => 0,
+                });
+            let with_artifacts = artifacts
+                .iter()
+                .fold(base, |acc, a| acc.saturating_add(a.len()));
+            let with_context = context_files
+                .iter()
+                .fold(with_artifacts, |acc, c| acc.saturating_add(c.len()));
+            depends_on
+                .iter()
+                .fold(with_context, |acc, d| acc.saturating_add(d.len()))
+        }
         EventDetail::Proof {
             task,
             cmd,
@@ -1234,6 +1468,239 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
             reason,
             ..
         } => attempted_action.len().saturating_add(reason.len()),
+    }
+}
+
+fn clamp_post_redaction_bounds(detail: &mut EventDetail) {
+    if let EventDetail::StateUpdate {
+        spec_path,
+        context_files,
+        claim,
+        ..
+    } = detail
+    {
+        if let Some(sp) = spec_path
+            && sp.len() > MAX_ARTIFACT_PATH_BYTES
+        {
+            *sp = trim_utf8_safe(sp, MAX_ARTIFACT_PATH_BYTES).to_owned();
+        }
+        for cf in context_files {
+            if cf.len() > MAX_ARTIFACT_PATH_BYTES {
+                *cf = trim_utf8_safe(cf, MAX_ARTIFACT_PATH_BYTES).to_owned();
+            }
+        }
+        if let Some(TaskClaimAction::Reclaim { reason }) = claim
+            && reason.len() > MAX_RECLAIM_REASON_BYTES
+        {
+            *reason = trim_utf8_safe(reason, MAX_RECLAIM_REASON_BYTES).to_owned();
+        }
+    }
+}
+
+enum ClaimPolicyFailure {
+    Direct(ArlogError),
+    SecurityAudit {
+        action: &'static str,
+        reason: String,
+        err: ArlogError,
+    },
+}
+
+fn find_other_active_claim<'a>(
+    state: &'a SessionState,
+    exclude_task: &str,
+) -> Option<(&'a str, &'a str)> {
+    let mut active_count = 0usize;
+    let mut first_other: Option<(&str, &str)> = None;
+    for (name, rec) in &state.tasks {
+        if let Some(claim) = &rec.claim {
+            active_count = active_count.saturating_add(1);
+            if name != exclude_task && first_other.is_none() {
+                first_other = Some((name.as_str(), claim.actor.as_str()));
+            }
+        }
+    }
+    if active_count >= MAX_ACTIVE_CLAIMS_PER_BRANCH {
+        first_other
+    } else {
+        None
+    }
+}
+
+fn enforce_task_claim_policy(
+    state: &SessionState,
+    actor: &str,
+    caller_tier: AuthorityTier,
+    detail: &EventDetail,
+) -> Result<(), ClaimPolicyFailure> {
+    match detail {
+        EventDetail::StateUpdate {
+            task,
+            status,
+            claim,
+            ..
+        } => {
+            let existing = state.tasks.get(task);
+            let existing_claim = existing.and_then(|r| r.claim.as_ref());
+
+            match claim {
+                Some(TaskClaimAction::Claim) => {
+                    if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+                        || existing.is_some_and(|r| {
+                            matches!(r.status, TaskStatus::Completed | TaskStatus::Cancelled)
+                        })
+                    {
+                        return Err(ClaimPolicyFailure::Direct(ArlogError::InvalidInput {
+                            field: "claim",
+                            reason: "cannot claim a terminal (COMPLETED/CANCELLED) task",
+                        }));
+                    }
+                    if let Some(holder) = existing_claim
+                        && holder.actor != actor
+                    {
+                        return Err(ClaimPolicyFailure::SecurityAudit {
+                            action: "claim_task",
+                            reason: format!(
+                                "actor `{actor}` attempted to claim task `{task}` already held by `{}`",
+                                holder.actor
+                            ),
+                            err: ArlogError::TaskClaimConflict {
+                                task: task.clone(),
+                                holder: holder.actor.clone(),
+                                attempted_actor: actor.to_owned(),
+                            },
+                        });
+                    }
+                    if let Some((active_task, active_holder)) = find_other_active_claim(state, task)
+                    {
+                        return Err(ClaimPolicyFailure::SecurityAudit {
+                            action: "claim_task",
+                            reason: format!(
+                                "actor `{actor}` attempted concurrent claim on `{task}` while `{active_task}` is claimed by `{active_holder}`"
+                            ),
+                            err: ArlogError::ActiveClaimLimitExceeded {
+                                active_task: active_task.to_owned(),
+                                active_holder: active_holder.to_owned(),
+                                attempted_task: task.clone(),
+                            },
+                        });
+                    }
+                    Ok(())
+                }
+                Some(TaskClaimAction::Release) => {
+                    if let Some(holder) = existing_claim
+                        && holder.actor != actor
+                        && caller_tier != AuthorityTier::HumanCli
+                    {
+                        return Err(ClaimPolicyFailure::SecurityAudit {
+                            action: "release_task_claim",
+                            reason: format!(
+                                "actor `{actor}` attempted to release claim on `{task}` held by `{}`",
+                                holder.actor
+                            ),
+                            err: ArlogError::UnauthorizedTaskMutation {
+                                task: task.clone(),
+                                holder: holder.actor.clone(),
+                                attempted_actor: actor.to_owned(),
+                            },
+                        });
+                    }
+                    Ok(())
+                }
+                Some(TaskClaimAction::Reclaim { .. }) => {
+                    if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+                        || existing.is_some_and(|r| {
+                            matches!(r.status, TaskStatus::Completed | TaskStatus::Cancelled)
+                        })
+                    {
+                        return Err(ClaimPolicyFailure::Direct(ArlogError::InvalidInput {
+                            field: "claim",
+                            reason: "cannot reclaim a terminal (COMPLETED/CANCELLED) task",
+                        }));
+                    }
+                    if let Some((active_task, active_holder)) = find_other_active_claim(state, task)
+                    {
+                        return Err(ClaimPolicyFailure::SecurityAudit {
+                            action: "reclaim_task",
+                            reason: format!(
+                                "actor `{actor}` attempted to reclaim `{task}` while another task `{active_task}` is actively claimed by `{active_holder}`"
+                            ),
+                            err: ArlogError::ActiveClaimLimitExceeded {
+                                active_task: active_task.to_owned(),
+                                active_holder: active_holder.to_owned(),
+                                attempted_task: task.clone(),
+                            },
+                        });
+                    }
+                    Ok(())
+                }
+                None => {
+                    if let Some(holder) = existing_claim
+                        && holder.actor != actor
+                        && caller_tier != AuthorityTier::HumanCli
+                    {
+                        return Err(ClaimPolicyFailure::SecurityAudit {
+                            action: "append_event:state_update",
+                            reason: format!(
+                                "actor `{actor}` attempted state_update on claimed task `{task}` held by `{}`",
+                                holder.actor
+                            ),
+                            err: ArlogError::UnauthorizedTaskMutation {
+                                task: task.clone(),
+                                holder: holder.actor.clone(),
+                                attempted_actor: actor.to_owned(),
+                            },
+                        });
+                    }
+                    Ok(())
+                }
+            }
+        }
+        EventDetail::FileDiff {
+            task: Some(task), ..
+        } => {
+            if let Some(holder) = state.tasks.get(task).and_then(|r| r.claim.as_ref())
+                && holder.actor != actor
+                && caller_tier != AuthorityTier::HumanCli
+            {
+                return Err(ClaimPolicyFailure::SecurityAudit {
+                    action: "append_event:file_diff",
+                    reason: format!(
+                        "actor `{actor}` attempted file_diff on claimed task `{task}` held by `{}`",
+                        holder.actor
+                    ),
+                    err: ArlogError::UnauthorizedTaskMutation {
+                        task: task.clone(),
+                        holder: holder.actor.clone(),
+                        attempted_actor: actor.to_owned(),
+                    },
+                });
+            }
+            Ok(())
+        }
+        EventDetail::Rationale {
+            task: Some(task), ..
+        } => {
+            if let Some(holder) = state.tasks.get(task).and_then(|r| r.claim.as_ref())
+                && holder.actor != actor
+                && caller_tier != AuthorityTier::HumanCli
+            {
+                return Err(ClaimPolicyFailure::SecurityAudit {
+                    action: "append_event:rationale",
+                    reason: format!(
+                        "actor `{actor}` attempted rationale on claimed task `{task}` held by `{}`",
+                        holder.actor
+                    ),
+                    err: ArlogError::UnauthorizedTaskMutation {
+                        task: task.clone(),
+                        holder: holder.actor.clone(),
+                        attempted_actor: actor.to_owned(),
+                    },
+                });
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 

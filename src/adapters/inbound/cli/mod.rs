@@ -155,6 +155,7 @@ where
                     allowlist::handle_allowlist(a, &rt, branch_override, stdout)
                 }
                 Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
+                Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
                 Command::Init(_) | Command::Mcp(_) | Command::Skill(_) | Command::Update(_) => {
                     unreachable!()
                 }

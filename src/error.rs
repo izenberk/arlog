@@ -34,6 +34,34 @@ pub enum ArlogError {
     #[error("event seq {seq} not found on branch `{branch}`")]
     EventNotFound { branch: String, seq: u64 },
 
+    #[error("task `{task}` not found")]
+    TaskNotFound { task: String },
+
+    #[error(
+        "task `{task}` is already claimed by `{holder}` (attempted claim by `{attempted_actor}`)"
+    )]
+    TaskClaimConflict {
+        task: String,
+        holder: String,
+        attempted_actor: String,
+    },
+
+    #[error(
+        "branch already has an active task claim on `{active_task}` held by `{active_holder}` (cannot claim `{attempted_task}`)"
+    )]
+    ActiveClaimLimitExceeded {
+        active_task: String,
+        active_holder: String,
+        attempted_task: String,
+    },
+
+    #[error("task `{task}` is claimed by `{holder}`; actor `{attempted_actor}` cannot mutate it")]
+    UnauthorizedTaskMutation {
+        task: String,
+        holder: String,
+        attempted_actor: String,
+    },
+
     #[error("task `{task}` cannot be marked COMPLETED without valid verification proof or waiver")]
     MissingVerificationProof { task: String },
 

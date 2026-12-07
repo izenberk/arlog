@@ -2,6 +2,7 @@ mod dashboard;
 mod handoff;
 mod markdown;
 mod sanitize;
+mod task_handoff;
 
 use std::cmp::Ordering;
 
@@ -13,6 +14,7 @@ use crate::core::domain::{
     ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
 };
 use crate::core::ports::Projector;
+use crate::error::ArlogError;
 
 pub use sanitize::TRUNCATION_SUFFIX;
 
@@ -295,6 +297,15 @@ impl Projector for TextProjector {
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
         handoff::render_compact_handoff(state, delta, self.display_tz_offset_secs)
+    }
+
+    fn to_task_handoff(
+        &self,
+        state: &SessionState,
+        task: &str,
+        max_bytes: usize,
+    ) -> Result<String, ArlogError> {
+        task_handoff::render_task_handoff(state, task, max_bytes)
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {
@@ -623,6 +634,7 @@ pub(crate) const fn security_violation_str(violation: SecurityViolation) -> &'st
         SecurityViolation::HumanDecisionOverrideAttempt => "HUMAN_DECISION_OVERRIDE_ATTEMPT",
         SecurityViolation::PayloadLimitExceeded => "PAYLOAD_LIMIT_EXCEEDED",
         SecurityViolation::TornTailRecovered => "TORN_TAIL_RECOVERED",
+        SecurityViolation::TaskClaimViolation => "TASK_CLAIM_VIOLATION",
     }
 }
 

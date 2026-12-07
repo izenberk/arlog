@@ -442,6 +442,9 @@ fn render_event(
             evidence,
             note,
             artifacts,
+            spec_path,
+            claim,
+            ..
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let _ = writeln!(
@@ -450,6 +453,24 @@ fn render_event(
                 markdown_inline_code(&safe_task),
                 task_status_str(*status)
             );
+            if let Some(claim_action) = claim {
+                match claim_action {
+                    crate::core::domain::TaskClaimAction::Claim => {
+                        let _ = writeln!(out, "- **Claim:** claimed");
+                    }
+                    crate::core::domain::TaskClaimAction::Release => {
+                        let _ = writeln!(out, "- **Claim:** released");
+                    }
+                    crate::core::domain::TaskClaimAction::Reclaim { reason } => {
+                        let safe_reason = sanitize_single_line(reason, MAX_MARKDOWN_FIELD_BYTES);
+                        let _ = writeln!(out, "- **Claim:** forcibly reclaimed ({safe_reason})");
+                    }
+                }
+            }
+            if let Some(sp) = spec_path {
+                let safe_sp = sanitize_single_line(sp, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(out, "- **Spec:** {}", markdown_inline_code(&safe_sp));
+            }
             if let Some(ev) = evidence {
                 match ev {
                     CompletionEvidence::Proof { seq } => {

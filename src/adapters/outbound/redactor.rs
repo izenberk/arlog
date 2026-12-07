@@ -204,11 +204,23 @@ impl Redactor for RegexRedactor {
                 self.redact_field_in_place(output_snippet);
             }
             EventDetail::StateUpdate {
-                note, artifacts, ..
+                note,
+                artifacts,
+                spec_path,
+                context_files,
+                claim,
+                ..
             } => {
                 self.redact_opt_field_in_place(note);
                 for artifact in artifacts {
                     self.redact_field_in_place(artifact);
+                }
+                self.redact_opt_field_in_place(spec_path);
+                for cf in context_files {
+                    self.redact_field_in_place(cf);
+                }
+                if let Some(crate::core::domain::TaskClaimAction::Reclaim { reason }) = claim {
+                    self.redact_field_in_place(reason);
                 }
             }
             EventDetail::HumanRequest {

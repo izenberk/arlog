@@ -62,6 +62,69 @@ pub const AUDIT_HIGH_RETRY_THRESHOLD: u32 = 3;
 pub const AUDIT_STALE_TASK_EVENT_LAG: u64 = 10;
 pub const MAX_TAIL_TYPE_FILTERS: usize = 9;
 
+pub const DEFAULT_TASK_HANDOFF_BYTES: usize = 2_048;
+pub const MIN_TASK_HANDOFF_BYTES: usize = 512;
+pub const MAX_TASK_HANDOFF_BYTES: usize = 8_192;
+pub const MAX_TASK_CONTEXT_FILES: usize = 16;
+pub const MAX_TASK_DEPENDS_ON: usize = 8;
+pub const MAX_RECLAIM_REASON_BYTES: usize = 1_024;
+pub const MAX_ACTIVE_CLAIMS_PER_BRANCH: usize = 1;
+pub const MAX_EMBEDDED_CORE_SKILL_BYTES: usize = 8_192;
+pub const MAX_EMBEDDED_CLI_REF_BYTES: usize = 16_384;
+
+pub fn validate_task_handoff_budget(max_bytes: usize) -> Result<(), ArlogError> {
+    if (MIN_TASK_HANDOFF_BYTES..=MAX_TASK_HANDOFF_BYTES).contains(&max_bytes) {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "max_bytes",
+            reason: "must be between 512 and 8192 bytes",
+        })
+    }
+}
+
+pub fn contains_bidi_char(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+    })
+}
+
+pub fn validate_actor_input(actor: &str) -> Result<(), ArlogError> {
+    validate_identifier("actor", actor)?;
+    if actor.trim() == VERIFIER_ACTOR {
+        if actor == VERIFIER_ACTOR {
+            return Ok(());
+        }
+        return Err(ArlogError::VerifierImpersonation {
+            actor: actor.to_owned(),
+        });
+    }
+    if actor.trim().is_empty() || actor != actor.trim() || contains_bidi_char(actor) {
+        return Err(ArlogError::InvalidInput {
+            field: "actor",
+            reason: "must not be blank, have leading/trailing whitespace, or contain BiDi control characters",
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_context_path(field: &'static str, path: &str) -> Result<(), ArlogError> {
+    if path.trim().is_empty()
+        || path.len() > MAX_ARTIFACT_PATH_BYTES
+        || path.chars().any(char::is_control)
+        || contains_bidi_char(path)
+    {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "must be non-blank, <= 512 bytes, without control or BiDi characters",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_model_id(value: &str) -> Result<(), ArlogError> {
     if value.trim().is_empty() {
         return Err(ArlogError::InvalidInput {
