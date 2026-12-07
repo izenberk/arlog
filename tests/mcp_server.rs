@@ -178,6 +178,8 @@ fn o1_handshake_lifecycle_and_protocol_hygiene() {
         "arlog_record_decision",
         "arlog_verify_chain",
         "arlog_get_branch_state",
+        "arlog_get_audit_digest",
+        "arlog_get_proof_detail",
     ]
     .into_iter()
     .collect();

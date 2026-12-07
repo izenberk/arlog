@@ -28,6 +28,15 @@ pub fn scan_local_branch_events<H: Hasher>(
     meta: &BranchMeta,
     hasher: &H,
 ) -> Result<LocalBranchScan, ArlogError> {
+    scan_local_branch_events_with_mode(branch_dir, meta, hasher, true)
+}
+
+fn scan_local_branch_events_with_mode<H: Hasher>(
+    branch_dir: &Path,
+    meta: &BranchMeta,
+    hasher: &H,
+    verify_hashes: bool,
+) -> Result<LocalBranchScan, ArlogError> {
     validate_session_id(&meta.session_id)?;
     validate_branch_name(&meta.branch)?;
 
@@ -74,22 +83,24 @@ pub fn scan_local_branch_events<H: Hasher>(
                     reason: format!("sequence gap or out-of-order event: expected {expected_seq}"),
                 });
             }
-            if ev.prev_hash != expected_prev_hash {
-                return Err(ArlogError::HashChainMismatch {
-                    branch: meta.branch.clone(),
-                    seq: ev.seq,
-                    expected: expected_prev_hash,
-                    found: ev.prev_hash,
-                });
-            }
-            if !hasher.verify_event_hash(&ev)? {
-                let expected = hasher.compute_event_hash(&ev)?;
-                return Err(ArlogError::HashChainMismatch {
-                    branch: meta.branch.clone(),
-                    seq: ev.seq,
-                    expected,
-                    found: ev.hash,
-                });
+            if verify_hashes {
+                if ev.prev_hash != expected_prev_hash {
+                    return Err(ArlogError::HashChainMismatch {
+                        branch: meta.branch.clone(),
+                        seq: ev.seq,
+                        expected: expected_prev_hash,
+                        found: ev.prev_hash,
+                    });
+                }
+                if !hasher.verify_event_hash(&ev)? {
+                    let expected = hasher.compute_event_hash(&ev)?;
+                    return Err(ArlogError::HashChainMismatch {
+                        branch: meta.branch.clone(),
+                        seq: ev.seq,
+                        expected,
+                        found: ev.hash,
+                    });
+                }
             }
 
             expected_seq = expected_seq.saturating_add(1);
@@ -372,6 +383,54 @@ pub fn read_full_chain<H: Hasher>(
     target_branch: &str,
     hasher: &H,
 ) -> Result<Vec<Event>, ArlogError> {
+    read_full_chain_with_mode(branches_root, target_branch, hasher, true)
+}
+
+/// Read branch state and full ancestry event list for read-only audit diagnosis.
+/// Fails closed on any unparseable/corrupt JSONL, missing segment, envelope error,
+/// sequence gap, or fork cycle, while deferring hash-chain mismatch reporting to
+/// the core audit verifier.
+pub fn read_branch_for_audit_diagnosis<H: Hasher>(
+    branches_root: &Path,
+    target_branch: &str,
+    hasher: &H,
+) -> Result<(SessionState, Vec<Event>), ArlogError> {
+    validate_branch_name(target_branch)?;
+    let branch_dir = branches_root.join(target_branch);
+    if !branch_dir.is_dir() {
+        return Err(ArlogError::BranchNotFound {
+            branch: target_branch.to_owned(),
+        });
+    }
+    let meta: BranchMeta = read_json_file_bounded(
+        &branch_dir.join(META_FILE_NAME),
+        MAX_METADATA_JSON_BYTES,
+        "read branch meta",
+    )?;
+    let mut state: SessionState = read_json_file_bounded(
+        &branch_dir.join(STATE_FILE_NAME),
+        MAX_STATE_JSON_BYTES,
+        "read branch state",
+    )?;
+    validate_state_matches_meta(&meta, &state)?;
+
+    let events = read_full_chain_with_mode(branches_root, target_branch, hasher, false)?;
+    if !state.halted {
+        for ev in &events {
+            if ev.seq > state.last_seq {
+                state.apply_event(ev);
+            }
+        }
+    }
+    Ok((state, events))
+}
+
+fn read_full_chain_with_mode<H: Hasher>(
+    branches_root: &Path,
+    target_branch: &str,
+    hasher: &H,
+    verify_hashes: bool,
+) -> Result<Vec<Event>, ArlogError> {
     let mut visited = HashSet::new();
     let mut stack: Vec<ChainSegment> = Vec::new();
     let mut current_branch = target_branch.to_owned();
@@ -405,7 +464,7 @@ pub fn read_full_chain<H: Hasher>(
             MAX_METADATA_JSON_BYTES,
             "read branch meta",
         )?;
-        let scan = scan_local_branch_events(&dir, &meta, hasher)?;
+        let scan = scan_local_branch_events_with_mode(&dir, &meta, hasher, verify_hashes)?;
 
         let parent = meta.parent_branch.clone();
         let fork_seq = meta.fork_seq;
@@ -444,7 +503,7 @@ pub fn read_full_chain<H: Hasher>(
                     seq: Some(fork_seq),
                     reason: format!("parent fork anchor seq {fork_seq} missing"),
                 })?;
-            if anchor_event.hash != seg.meta.anchor_hash {
+            if verify_hashes && anchor_event.hash != seg.meta.anchor_hash {
                 return Err(ArlogError::HashChainMismatch {
                     branch: seg.meta.branch.clone(),
                     seq: fork_seq,

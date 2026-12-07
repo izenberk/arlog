@@ -1,9 +1,16 @@
-use crate::core::domain::{Event, SessionState, validate_branch_name};
+use crate::core::domain::{Event, MAX_HANDOFF_BUDGET_BYTES, SessionState, validate_branch_name};
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort};
 use crate::error::ArlogError;
 
+use super::diagnostics::{
+    AuditDigestOutput, AuditDigestRequest, EventFilter, LedgerStats, ProofDetail,
+    ProofDetailRequest, build_audit_digest, compute_ledger_stats, extract_proof_detail,
+    filter_recent_events,
+};
 use super::replay::{replay_state_until, verify_event_chain};
 use super::{MAX_HANDOFF_TAIL_LIMIT, MAX_RECENT_EVENTS_LIMIT};
+
+const DEFAULT_STATS_HANDOFF_TAIL: usize = 10;
 
 pub struct QueryService<S, H, P> {
     store: S,
@@ -23,6 +30,75 @@ where
             hasher,
             projector,
         }
+    }
+
+    pub fn get_filtered_events(
+        &self,
+        branch: &str,
+        filter: &EventFilter,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        if limit == 0 || limit > MAX_RECENT_EVENTS_LIMIT {
+            return Err(ArlogError::InvalidInput {
+                field: "limit",
+                reason: "must be between 1 and 1000",
+            });
+        }
+        filter.validate()?;
+        if filter.is_empty() {
+            return self.store.read_recent(branch, limit, since_seq);
+        }
+        let events = self.store.read_all(branch)?;
+        let matched = filter_recent_events(&events, filter, limit, since_seq)?;
+        Ok(matched.into_iter().cloned().collect())
+    }
+
+    pub fn get_ledger_stats(
+        &self,
+        branch: &str,
+        session_md_last_seq: Option<u64>,
+    ) -> Result<LedgerStats, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        if !state.halted {
+            verify_event_chain(branch, &events, &self.hasher)?;
+        }
+        let delta = if state.halted {
+            &[][..]
+        } else {
+            let skip = events.len().saturating_sub(DEFAULT_STATS_HANDOFF_TAIL);
+            events.get(skip..).unwrap_or(&[])
+        };
+        let handoff = self.projector.to_compact_handoff(&state, delta);
+        Ok(compute_ledger_stats(
+            &state,
+            &events,
+            handoff.len(),
+            MAX_HANDOFF_BUDGET_BYTES,
+            session_md_last_seq,
+        ))
+    }
+
+    pub fn get_audit_digest(
+        &self,
+        branch: &str,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        build_audit_digest(&state, &events, &self.hasher, req)
+    }
+
+    pub fn get_proof_detail(
+        &self,
+        branch: &str,
+        req: &ProofDetailRequest,
+    ) -> Result<ProofDetail, ArlogError> {
+        validate_branch_name(branch)?;
+        let events = self.store.read_all(branch)?;
+        extract_proof_detail(branch, &events, req)
     }
 }
 

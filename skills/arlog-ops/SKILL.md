@@ -183,7 +183,20 @@ Default MCP `model_id` precedence: explicit per-call `model_id` > `arlog mcp --m
    - Params: `branch?` (string), `switch?` (bool, default `false`).
    - Returns `{ active_branch, switched, branches, state }`. Setting
      `switch: true` updates only the MCP process's in-memory active branch
-     without mutating `.arlog/HEAD`.
+     without mutating `.arlog/HEAD` (allowed in `--read-only` mode).
+10. **`arlog_get_audit_digest`** *(available in `--read-only` mode)*
+    - Params: `branch?` (string), `task?` (string), `since_seq?` (int `>= 0`),
+      `max_chars?` (int `512..=16384`, default `8192`).
+    - Runs inline BLAKE3 chain verification and returns deterministic,
+      char-budgeted JSON with severity-ranked risk flags (`CRITICAL`..`LOW`),
+      task summaries, and recent event references for cross-model review.
+11. **`arlog_get_proof_detail`** *(available in `--read-only` mode)*
+    - Params: `branch?` (string), `seq` (required int `>= 1`), `offset?`
+      (int `>= 0`, default `0`), `max_bytes?` (int `1..=16384`, default `4096`).
+    - Returns a UTF-8-safe byte-ranged slice of a persisted `Proof` event's
+      `output_snippet` with capture provenance (`captured_bytes`,
+      `original_output_bytes`, `output_blake3`, `truncated_at_capture`,
+      `has_more`, `next_offset`).
 
 ## CLI Reference (v1.2 — Fallback & Tier-2 Human Operations)
 
@@ -195,7 +208,8 @@ Global flags on all commands: `--workspace <PATH>`, `--branch <NAME>`, and
 **Read / Verify / Proof (safe for CLI fallback):**
 - `arlog status [--handoff [--tail <0..=100>]] [--all] [--json]` (`--all` shows archived completed & cancelled tasks; `--handoff`, `--json` mutually exclusive)
 - `arlog report [--write|-w] [--stdout] [--summary|--no-proof-output|--expand-proofs]` (visible alias: `arlog md`; folds `GREEN` outputs in `<details>` by default)
-- `arlog tail [-n|--limit <1..=1000>] [--since-seq <SEQ>] [-f|--follow] [--poll-ms <50..=5000>] [--json]`
+- `arlog tail [-n|--limit <1..=1000>] [--since-seq <SEQ>] [--type <KIND>...] [--task <TASK>] [--actor <ACTOR>] [--stage <RED|GREEN>] [-f|--follow] [--poll-ms <50..=5000>] [--json | --csv]` (`--csv` enforces RFC-4180 + OWASP formula-injection neutralization)
+- `arlog stats [--json]` (read-only event/byte breakdown, task & proof health, stale open tasks, handoff budget meter, and `session.md` freshness)
 - `arlog verify`
 - `arlog replay --at <SEQ> [--json]`
 - `arlog prove --task <TASK> [--allow-red] (--suite <NAME> | -- <PROGRAM> [ARGS...])`
@@ -213,7 +227,7 @@ Global flags on all commands: `--workspace <PATH>`, `--branch <NAME>`, and
 - `arlog revoke --seq <SEQ> --reason "<TEXT>" [--actor <ACTOR>]`
 - `arlog fork --at <SEQ> --name <BRANCH>`
 - `arlog unhalt --reason "<TEXT>" [--actor <ACTOR>]`
-- `arlog mcp [--default-actor <NAME>] [--model-id <NAME>]` (stdio JSON-RPC 2.0 server; `stdout` strictly frames)
+- `arlog mcp [--read-only] [--default-actor <NAME>] [--model-id <NAME>]` (stdio JSON-RPC 2.0 server; `stdout` strictly frames; `--read-only` exposes only the 6 read/audit tools and rejects all mutations)
 - `arlog skill install (--dir <PATH> | --project | --claude | --codex | --gemini) [--force]`
 - `arlog update [--version <TAG>] [--check] [--force] [--install-dir <DIR>]` (checksum-verified CLI self-update; rejects `--workspace`/`--branch`)
 

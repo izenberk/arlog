@@ -59,6 +59,10 @@ impl TextProjector {
         self.display_tz_offset_secs
     }
 
+    pub fn format_timestamp(&self, raw_ts: &str) -> String {
+        format_display_ts(raw_ts, self.display_tz_offset_secs)
+    }
+
     pub fn to_dashboard_with_options(
         &self,
         state: &SessionState,

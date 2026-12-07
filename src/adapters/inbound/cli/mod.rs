@@ -2,6 +2,7 @@ mod allowlist;
 pub mod args;
 mod handlers;
 pub mod skill;
+mod stats;
 pub mod update;
 pub mod workspace;
 
@@ -140,6 +141,7 @@ where
                 Command::Status(a) => handlers::handle_status(a, &rt, branch_override, stdout),
                 Command::Report(a) => handlers::handle_report(a, &rt, branch_override, stdout),
                 Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),
+                Command::Stats(a) => stats::handle_stats(a, &rt, branch_override, stdout),
                 Command::Verify => handlers::handle_verify(&rt, branch_override, stdout),
                 Command::Replay(a) => handlers::handle_replay(a, &rt, branch_override, stdout),
                 Command::Fork(a) => handlers::handle_fork(a, &rt, branch_override, stdout),

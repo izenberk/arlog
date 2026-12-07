@@ -574,31 +574,37 @@ fn o6_mcp_actor_and_model_id_precedence_startup_validation_and_cli_isolation() {
             tz_override: None,
             default_actor: Some("   ".to_owned()),
             default_model_id: None,
+            read_only: false,
         },
         McpServerConfig {
             tz_override: None,
             default_actor: Some("arlog-verifier".to_owned()),
             default_model_id: None,
+            read_only: false,
         },
         McpServerConfig {
             tz_override: None,
             default_actor: Some("a".repeat(129)),
             default_model_id: None,
+            read_only: false,
         },
         McpServerConfig {
             tz_override: None,
             default_actor: Some("bad\x00actor".to_owned()),
             default_model_id: None,
+            read_only: false,
         },
         McpServerConfig {
             tz_override: None,
             default_actor: None,
             default_model_id: Some("".to_owned()),
+            read_only: false,
         },
         McpServerConfig {
             tz_override: None,
             default_actor: None,
             default_model_id: Some("arlog-verifier".to_owned()),
+            read_only: false,
         },
     ] {
         let mut stdout = Vec::new();
@@ -626,6 +632,7 @@ fn o6_mcp_actor_and_model_id_precedence_startup_validation_and_cli_isolation() {
             tz_override: None,
             default_actor: Some("configured-agent".to_owned()),
             default_model_id: Some("gemini-pro".to_owned()),
+            read_only: false,
         },
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"drifting-client"}}}),
@@ -760,6 +767,7 @@ fn o7_model_id_cryptographic_binding_v1_compat_and_projections() {
             tz_override: None,
             default_actor: Some("antigravity".to_owned()),
             default_model_id: Some("gemini-4-neon".to_owned()),
+            read_only: false,
         },
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),

@@ -1,11 +1,20 @@
 use crate::core::domain::MAX_EVENT_BYTES;
 
 pub mod command;
+pub mod diagnostics;
 pub mod query;
 pub mod replay;
 pub mod session;
 
 pub use command::CommandService;
+pub use diagnostics::{
+    AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
+    AuditTaskSummary, EventFilter, EventKind, EventTypeStat, HandoffBudgetStat, LedgerStats,
+    ProofDetail, ProofDetailRequest, ProofStats, RiskFlagCode, RiskSeverity, SessionMdStat,
+    TAIL_CSV_HEADER, TaskStats, build_audit_digest, compute_ledger_stats, event_task_name,
+    extract_proof_detail, filter_recent_events, format_csv_field, format_event_csv_row,
+    neutralize_spreadsheet_cell, parse_proof_stage_filter,
+};
 pub use query::QueryService;
 pub use replay::{replay_state_until, verify_event_chain};
 pub use session::{RolloverPlan, plan_session_rollover};

@@ -20,7 +20,12 @@ arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. T
 2. Halt Safety: If halted=true or chain verification fails, stop all ledger mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
 3. Authority Boundary: Agents operate at Tier-1 only. Never bypass or forge Tier-2 actions (allowlist edits, approvals, waivers, session rollover); use arlog_request_human for blocking gates.
 4. OS-Verified Proofs & Stale-Proof Guard: Never mark a task COMPLETED without prior OS-verified GREEN proof(s) via arlog_run_proof_suite or arlog_run_proof (reference exact seqs via proof or proof_set). Finish ALL repository file edits before running your final proof(s); post-proof edits fail closed with STALE_PROOF unless waived by a human (`arlog decide --waive-proof`).
-5. Signal Discipline: Log meaningful transitions (rationale, milestone file_diff, state_update with artifacts) rather than micro-read noise; cancel abandoned tasks with CANCELLED + note. Run `arlog skill print` for the full arlog-ops reference.";
+5. Audit & Drill-Down: Use arlog_get_audit_digest for compact deterministic risk flags and arlog_get_proof_detail for byte-ranged proof output inspection. Run `arlog skill print` for full arlog-ops docs.";
+
+pub const MCP_READ_ONLY_INSTRUCTIONS: &str = "\
+arlog MCP server is running in READ-ONLY audit mode (zero mutations, zero write locks, zero proof execution).
+Available read/audit tools: arlog_get_state, arlog_get_recent_events, arlog_verify_chain, arlog_get_branch_state (in-memory switch only), arlog_get_audit_digest (deterministic risk flags + char budget), and arlog_get_proof_detail (byte-ranged proof snippet drill-down).
+Start reviews with arlog_get_audit_digest and inspect flagged proof seqs via arlog_get_proof_detail.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -111,6 +116,7 @@ pub enum McpToolErrorCode {
     WorkspaceStateUnavailable,
     TaskBlockedByHumanGate,
     UnauthorizedAuthority,
+    ReadOnlyMode,
     VerifierImpersonation,
     AllowlistDenied,
     ProofTimeout,
@@ -141,6 +147,7 @@ impl McpToolErrorCode {
             ArlogError::WorkspaceStateUnavailable { .. } => Self::WorkspaceStateUnavailable,
             ArlogError::TaskBlockedByHumanGate { .. } => Self::TaskBlockedByHumanGate,
             ArlogError::UnauthorizedAuthority { .. } => Self::UnauthorizedAuthority,
+            ArlogError::ReadOnlyMode { .. } => Self::ReadOnlyMode,
             ArlogError::VerifierImpersonation { .. } => Self::VerifierImpersonation,
             ArlogError::AllowlistDenied { .. } => Self::AllowlistDenied,
             ArlogError::ProofTimeout { .. } => Self::ProofTimeout,
@@ -404,6 +411,9 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         ArlogError::UnauthorizedAuthority { .. } => {
             "This action requires Tier-2 HumanCli authority. Submit a request via arlog_request_human or ask the operator to run the CLI command."
         }
+        ArlogError::ReadOnlyMode { .. } => {
+            "Server started with --read-only; restart without --read-only to perform write or proof operations."
+        }
         ArlogError::VerifierImpersonation { .. } => {
             "Do not set actor to `arlog-verifier`; omit actor or supply your agent identifier."
         }
@@ -523,6 +533,11 @@ mod tests {
         assert!(!super::MCP_INITIALIZE_INSTRUCTIONS.is_empty());
         assert!(
             super::MCP_INITIALIZE_INSTRUCTIONS.len()
+                <= crate::core::domain::MAX_MCP_INSTRUCTIONS_BYTES
+        );
+        assert!(!super::MCP_READ_ONLY_INSTRUCTIONS.is_empty());
+        assert!(
+            super::MCP_READ_ONLY_INSTRUCTIONS.len()
                 <= crate::core::domain::MAX_MCP_INSTRUCTIONS_BYTES
         );
     }

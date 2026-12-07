@@ -47,6 +47,20 @@ pub const MAX_MCP_REMEDIATION_BYTES: usize = 256;
 pub const MAX_SESSIONS_PER_UTC_DAY: u16 = 999;
 pub const MAX_EMBEDDED_SKILL_BYTES: usize = 32_768;
 pub const MAX_MCP_INSTRUCTIONS_BYTES: usize = 2_048;
+pub const MAX_HANDOFF_BUDGET_BYTES: usize = 16_384;
+
+pub const DEFAULT_AUDIT_DIGEST_MAX_CHARS: usize = 8_192;
+pub const MIN_AUDIT_DIGEST_MAX_CHARS: usize = 512;
+pub const MAX_AUDIT_DIGEST_MAX_CHARS: usize = 16_384;
+pub const MAX_AUDIT_DIGEST_BYTES: usize = 32_768;
+
+pub const DEFAULT_PROOF_DETAIL_MAX_BYTES: usize = 4_096;
+pub const MIN_PROOF_DETAIL_MAX_BYTES: usize = 1;
+pub const MAX_PROOF_DETAIL_MAX_BYTES: usize = MAX_PROOF_OUTPUT_BYTES;
+
+pub const AUDIT_HIGH_RETRY_THRESHOLD: u32 = 3;
+pub const AUDIT_STALE_TASK_EVENT_LAG: u64 = 10;
+pub const MAX_TAIL_TYPE_FILTERS: usize = 9;
 
 pub fn validate_model_id(value: &str) -> Result<(), ArlogError> {
     if value.trim().is_empty() {

@@ -27,6 +27,7 @@ pub struct McpServerConfig {
     pub tz_override: Option<i32>,
     pub default_actor: Option<String>,
     pub default_model_id: Option<String>,
+    pub read_only: bool,
 }
 
 pub fn serve_mcp<R, WOut, WErr>(
@@ -71,6 +72,7 @@ where
             tz_override,
             default_actor: None,
             default_model_id: None,
+            read_only: false,
         },
         stdin,
         stdout,

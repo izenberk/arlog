@@ -53,6 +53,17 @@ pub trait LedgerStore {
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError>;
 
+    /// Read branch state and all persisted JSONL events for read-only audit diagnosis.
+    /// Fails closed on corrupt/unparseable JSONL, while allowing implementations to return
+    /// syntactically valid events with hash mismatches so the core analyzer can report
+    /// `CHAIN_INTEGRITY_FAILED` cleanly.
+    fn read_branch_for_audit(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        Ok((self.load_state(branch)?, self.read_all(branch)?))
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError>;
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError>;
@@ -166,6 +177,13 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
         (**self).load_state(branch)
     }
 
+    fn read_branch_for_audit(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        (**self).read_branch_for_audit(branch)
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
         (**self).list_branches()
     }
@@ -214,6 +232,13 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         (**self).load_state(branch)
+    }
+
+    fn read_branch_for_audit(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        (**self).read_branch_for_audit(branch)
     }
 
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {

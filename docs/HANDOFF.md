@@ -1,43 +1,39 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Slice / Goal:** Slice 16 (`16-ergonomic-admin-session-rollover`) completed, red-team hardened, OS-verified (`#49`–`#51` -> `#53`), and committed (`5371ad7`); ready to start **Slice 17 (`17-diagnostics-readonly-mcp-audit-digest`)**.
-- **Git State:** `main` at `5371ad7` (`feat(core,cli,mcp,skill): implement slice 16 ergonomic admin, session rollover, and built-in onboarding`), plus this handoff committed locally (ready to `git push origin main`).
-- **Stage in Loop:** Between slices — ready to start `req-analyzer` on Slice 17.
+- **Slice / Goal:** Slice 17 (`17-diagnostics-readonly-mcp-audit-digest`) completed, red-team hardened, and OS-verified (`#65`–`#67` -> `#69`); completes all **v1.2 unified roadmap** slices (Slices 14–17) in `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`.
+- **Git State:** `main` with Slice 17 implementation, docs (`docs/briefs/17-*.md`, `docs/specs/17-*.md`), updated `skills/arlog-ops/SKILL.md`, and integration suite (`tests/diagnostics_readonly_audit.rs`) ready to commit and release (`v1.2.0`).
+- **Stage in Loop:** Slice 17 `COMPLETED` and verified; ready for git commit, release prep (`v1.2.0`), or next roadmap slice (`v1.3` proof-gated step contract).
 
 ### 2. Completed & Verified
-- **Slice 13 (`a2357e6`):** Multi-proof evidence (`CompletionEvidence::ProofSet`), zero-shell `proof_suites`, `Proof::{duration_ms, output_bytes, output_blake3}`, `green_output_max_bytes`, and `<details>` `GREEN` folding in `arlog report`.
-- **Slice 14 (`fb5dfbb`):** `TaskStatus::Cancelled`, `Rationale.task` -> `latest_rationale_seq`, `FileDiff.task` + `StateUpdate.artifacts` -> bounded `modified_files` (cap `64`), and Tier-2 `arlog goal --clear`.
-- **Slice 15 (`ca482a0`):** Outbound `WorkspaceStateProvider` + `GitWorkspaceStateProvider`, `GitStateBinding` on `Proof` events with pre-/post-execution capture, strict fail-closed stale-proof guard on `COMPLETED`, and bounded structured MCP error `remediation`.
-- **Slice 16 (`5371ad7` — verified `#49–#51`, completed `#53`):**
-  - **Allowlist Admin & Opt-In Presets:** `arlog allowlist list [--json] | add <PROGRAM> (--prefix <P>... | --allow-any-args) [--timeout <SECS>] [--replace] | remove <PROGRAM>` backed by exclusive-lock `FileStore::update_config`; pure domain `InitPreset::{Rust, Node, Go, Python}` (`src/core/domain/presets.rs`) for `arlog init --preset` (narrow allowlist + starter `default` proof suite); plain `arlog init` remains empty allowlist with 1-line read-only manifest hint.
-  - **Event-Seeded Session Rollover & `parent_session` Lineage:** Pure core `plan_session_rollover` (`src/core/services/session.rs`) + atomic exclusive-lock `FileStore::rollover_session` (`arlog session new [--carry-open] [--actor <ACTOR>]`) creating `YYYY-MM-DD-NNN` (`001..=999`/UTC day), failing closed on halted/corrupt branches and daily exhaustion, carrying open tasks (`PENDING`/`IN_PROGRESS`/`BLOCKED`/`FAILED` without prior proofs/git bindings), unresolved gates targeting carried tasks, active non-waiver Tier-2 decisions, and active goal as genesis-anchored events; `parent_session` preserved across forks/unhalt/replay and rendered in handoff, dashboard, and report.
-  - **Canonical MCP Actor & `model_id` Provenance:** Additive `Event.model_id` cryptographically bound into `Blake3Hasher` via domain-separated `b"model_id\0"` suffix ONLY when `Some` (100% legacy v1 hash compatibility), rendered in handoff, `tail`, and report; MCP actor precedence `per-call > --default-actor > ARLOG_ACTOR > clientInfo.name > agent-mcp` and `model_id` precedence `per-call > --model-id > ARLOG_MODEL_ID > None` (strict fail-fast startup validation with pure 0-byte stdout; `ARLOG_ACTOR` never leaks to Tier-2 CLI commands).
-  - **Built-In Onboarding (`arlog skill` + MCP `initialize`):** Tracked canonical `skills/arlog-ops/SKILL.md` (`<= 32 KiB`) embedded via `include_str!`; `arlog skill print` and symlink-/overwrite-safe `arlog skill install (--dir | --project | --claude | --codex | --gemini) [--force]`; concise `<= 2,048 B` `instructions` returned in MCP `initialize`.
-- **Red-Team Hardening (Slice 16 — `#52`):**
-  - Added `allow_hyphen_values = true` to `allowlist add --prefix` so hyphenated prefixes (`-q`, `-k`) parse cleanly.
-  - Hardened `plan_session_rollover` rationale budgeting against JSON-escaped decision+rationale lengths near `65,536 B`.
-  - Replaced `.ok()` on `ARLOG_ACTOR`/`ARLOG_MODEL_ID` with explicit `VarError::NotUnicode` fail-closed `EXIT_USAGE` (0 stdout bytes) plus trimmed normalization.
-  - Rejected whitespace-only and padded `arlog-verifier` actors in `plan_session_rollover`.
-- **Verified Gates (OS-verified via `arlog_run_proof` for `slice-16-ergonomic-admin-session-rollover`):**
-  - `#49` `cargo fmt --all -- --check` — `GREEN`
-  - `#50` `cargo clippy --all-targets --all-features -- -D warnings` — `GREEN`
-  - `#51` `cargo test --all-targets` — `GREEN` (`173 passed; 0 failed`, including `12` new tests in `tests/ergonomic_admin_rollover.rs`)
-  - `src/core/` hexagonal purity clean, `#![forbid(unsafe_code)]`, `Cargo.toml` unchanged, `arlog_verify_chain` verified (`53` events).
+- **Slices 13–16 (Shipped locally on `main`):** Multi-proof suites & `ProofSet` (`a2357e6`), task lifecycle `CANCELLED` / `latest_rationale_seq` / `modified_files` / `goal --clear` (`fb5dfbb`), `GitStateBinding` & fail-closed stale-proof guard (`ca482a0`), ergonomic allowlist admin, `init --preset`, event-seeded `session new [--carry-open]`, `model_id` provenance, and bundled `arlog skill` (`5371ad7`).
+- **Slice 17 (Completed `#69` — OS proofs `#65`–`#67`):**
+  - **Shared Pure Read-Only Core Analyzer (`src/core/services/diagnostics/{mod,stats,audit}.rs`):** Single zero-I/O hexagon engine powering event filtering, RFC-4180 CSV + OWASP formula-injection neutralization, `O(N)` zero-alloc byte-counted ledger statistics, inline BLAKE3-verified 15-flag cross-model audit digest with strict `max_chars` (`512..=16,384`) budget eviction, and UTF-8-safe byte-ranged proof snippet slicing.
+  - **CLI Diagnostics & Export Hygiene (`src/adapters/inbound/cli/{args,handlers,stats}.rs`):** `arlog tail` filters (`--type`, `--task`, `--actor`, `--stage`) applied post-filter across branch history & lock-free `--follow`, zero-dependency `--csv` export (mutually exclusive with `--json`) with ANSI/BiDi stripping & formula neutralization, and read-only `arlog stats [--json]`.
+  - **Read-Only MCP & Audit Tools (`src/adapters/inbound/mcp/{mod,protocol,server,tools}.rs`):** `arlog mcp --read-only` (hides all 5 mutating tools from `tools/list`, rejects direct calls with `READ_ONLY_MODE` + remediation, allows in-memory `arlog_get_branch_state(switch: true)`, fails fast on `--default-actor`/`--model-id`), plus `arlog_get_audit_digest` and `arlog_get_proof_detail` in both modes, and updated canonical `skills/arlog-ops/SKILL.md`.
+- **Red-Team Hardening (Slice 17 — `#68`):**
+  - Stripped full ANSI CSI/OSC sequences before CSV formula-trigger checks so `\x1b[31m=CMD()` cannot smuggle past neutralization.
+  - Added fail-closed `verify_event_chain` inside `QueryService::get_ledger_stats` on unhalted branches so `arlog stats` never reports `HEALTHY` on a hash-tampered log.
+  - Surfaced ancestor/historical `SecurityAudit` events in `audit_digest` even when `state.sae_windows` was reset on forked branches.
+  - Truncated `> 32 B` `flag.task` names under tight `512`-char compaction so `CRITICAL` flags never breach `max_chars`.
+- **Verified Gates (OS-verified via `arlog_run_proof` for `slice-17-diagnostics-readonly-mcp-audit-digest`):**
+  - `#65` `cargo fmt --all -- --check` — `GREEN`
+  - `#66` `cargo clippy --all-targets --all-features -- -D warnings` — `GREEN`
+  - `#67` `cargo test --all-targets` — `GREEN` (`182 passed; 0 failed`, including `8` new tests in `tests/diagnostics_readonly_audit.rs` + `1` core unit test)
+  - `src/core/` hexagonal purity clean, `#![forbid(unsafe_code)]`, `Cargo.toml` unchanged, `arlog_verify_chain` verified (`69` events).
 
 ### 3. Settled Invariants & Rejected Approaches (Do Not Retry)
-- **Invariants (`docs/briefs/16-ergonomic-admin-session-rollover.md` & `docs/specs/16-ergonomic-admin-session-rollover.md`):**
-  - `Event.model_id` feeds `b"model_id\0"` into BLAKE3 **only** when `Some`, preserving 100% byte-identical v1 hashes.
-  - Session rollover is strictly event-seeded from `GENESIS` (never snapshot-only), refuses halted/corrupt branches, carries blocking gates so blocked tasks never silently unblock, and never carries Tier-1 decisions, proof waivers, or prior proofs.
-  - `ARLOG_ACTOR` is strictly MCP-only (never applied to Tier-2 CLI commands).
-  - `arlog skill install` fails closed on existing files without `--force` and rejects symlinks on `arlog-ops` / `SKILL.md` even with `--force`.
+- **Invariants (`docs/briefs/17-diagnostics-readonly-mcp-audit-digest.md` & `docs/specs/17-diagnostics-readonly-mcp-audit-digest.md`):**
+  - All read diagnostics remain 100% ledger-only (zero write locks, zero disk mutations, zero live `git` subprocess calls).
+  - `arlog_get_audit_digest` fails closed on corrupt JSONL (`CORRUPT_LEDGER`), but on valid JSONL with `halted: true` or BLAKE3 mismatch returns `integrity_ok: false` + `CRITICAL` flags so read-only auditors stay informed; `arlog stats` (unhalted), `tail`, and `proof_detail` fail closed on hash mismatch (`exit 3`).
+  - `arlog_get_proof_detail` slices strictly over persisted `Proof.output_snippet` on valid UTF-8 boundaries (no external blob store).
+  - Formula-injection neutralization applies to tabular `--csv` output only; JSON, compact YAML handoff, and Markdown bullet reports stay byte-compatible.
 - **Rejected:**
-  - *Silent prefix merge on duplicate `allowlist add`* — rejected in favor of explicit `--replace`.
-  - *Dumping full `SKILL.md` into MCP `initialize`* — rejected in favor of `<= 2 KiB` operational instructions + `arlog skill print/install`.
+  - *Live `git` probing inside `arlog_get_audit_digest`* — rejected to guarantee deterministic, zero-subprocess read-only audits.
+  - *Blanket formula quoting in JSON/YAML/Markdown* — rejected to avoid corrupting timestamps, negative exit codes, and scoped identifiers.
 
 ### 4. Open Blockers & Unverified Gaps
-- Local commits (`ca482a0`..`5371ad7` + handoff) are not yet pushed to `origin/main` (push when ready), and `~/.gemini/config/skills/arlog-ops/SKILL.md` can be synced via `arlog skill install --gemini --force` after rebuilding the installed binary.
+- Slice 17 changes are currently uncommitted in the local working tree (`git status`), and `Cargo.toml` version is still `1.1.2` (bump to `1.2.0` + rebuild/reinstall local binary + sync `~/.gemini/config/skills/arlog-ops/SKILL.md` via `arlog skill install --gemini --force` when cutting `v1.2.0`).
 
 ### 5. Next Exact Step
-Start **Slice 17 (`17-diagnostics-readonly-mcp-audit-digest`)** per `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`:
-> "Read `docs/HANDOFF.md` and `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`, then start Slice 17 (`17-diagnostics-readonly-mcp-audit-digest`): `arlog tail` filters (`--type`, `--task`, `--actor`, `--stage`), `arlog stats`, `arlog mcp --read-only`, `arlog_get_audit_digest` (deterministic risk flags + char budget), `arlog_get_proof_detail` (byte-ranged drill-down), and export formula-injection hygiene on one shared read-only core analyzer."
+Review and commit Slice 17, then cut and tag `v1.2.0` (or test the new binary directly on this repo with `cargo run -- stats` and `cargo run -- tail --type rationale --csv`).

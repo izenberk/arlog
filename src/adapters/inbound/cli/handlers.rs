@@ -8,10 +8,13 @@ use zeroize::Zeroizing;
 
 use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
-    AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, ProofStage,
-    build_preset_config, validate_branch_name,
+    AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, MAX_TAIL_TYPE_FILTERS,
+    ProofStage, build_preset_config, validate_branch_name,
 };
 use crate::core::ports::{CommandPort, LedgerStore, Projector, QueryPort};
+use crate::core::services::{
+    EventFilter, EventKind, TAIL_CSV_HEADER, format_event_csv_row, parse_proof_stage_filter,
+};
 use crate::error::ArlogError;
 
 use super::args::{
@@ -406,6 +409,41 @@ pub(crate) fn handle_status<WOut: Write>(
     Ok(EXIT_OK)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailFormat {
+    Text,
+    Json,
+    Csv,
+}
+
+fn build_tail_filter(args: &TailArgs) -> Result<EventFilter, ArlogError> {
+    let mut types = Vec::new();
+    for raw in &args.event_types {
+        let kind = EventKind::from_str_name(raw)?;
+        if !types.contains(&kind) {
+            types.push(kind);
+        }
+        if types.len() > MAX_TAIL_TYPE_FILTERS {
+            return Err(ArlogError::InvalidInput {
+                field: "type",
+                reason: "exceeds maximum of 9 event type filters",
+            });
+        }
+    }
+    let stage = match args.stage.as_deref() {
+        Some(raw) => Some(parse_proof_stage_filter(raw)?),
+        None => None,
+    };
+    let filter = EventFilter {
+        types,
+        task: args.task.clone(),
+        actor: args.actor.clone(),
+        stage,
+    };
+    filter.validate()?;
+    Ok(filter)
+}
+
 pub(crate) fn handle_tail<WOut: Write>(
     args: TailArgs,
     rt: &WorkspaceRuntime,
@@ -418,16 +456,33 @@ pub(crate) fn handle_tail<WOut: Write>(
             reason: "must be between 50 and 5000 milliseconds",
         });
     }
+    let filter = build_tail_filter(&args)?;
+    let format = if args.json {
+        TailFormat::Json
+    } else if args.csv {
+        TailFormat::Csv
+    } else {
+        TailFormat::Text
+    };
     let branch = rt.resolve_branch(branch_override)?;
     let initial = rt
         .query
-        .get_recent_events(&branch, args.limit, args.since_seq)?;
+        .get_filtered_events(&branch, &filter, args.limit, args.since_seq)?;
+
+    if format == TailFormat::Csv
+        && matches!(
+            writeln_out(stdout, TAIL_CSV_HEADER)?,
+            WriteStatus::BrokenPipe
+        )
+    {
+        return Ok(EXIT_OK);
+    }
 
     let mut last_seen_seq = args.since_seq.unwrap_or(0);
     for event in &initial {
         last_seen_seq = last_seen_seq.max(event.seq);
         if matches!(
-            emit_tail_event(stdout, &rt.projector, event, args.json)?,
+            emit_tail_event(stdout, &rt.projector, event, format)?,
             WriteStatus::BrokenPipe
         ) {
             return Ok(EXIT_OK);
@@ -436,6 +491,12 @@ pub(crate) fn handle_tail<WOut: Write>(
 
     if !args.follow {
         return Ok(EXIT_OK);
+    }
+
+    if !filter.is_empty()
+        && let Ok(state) = rt.query.get_state(&branch)
+    {
+        last_seen_seq = last_seen_seq.max(state.last_seq);
     }
 
     let sleep_dur = Duration::from_millis(args.poll_ms);
@@ -447,8 +508,11 @@ pub(crate) fn handle_tail<WOut: Write>(
             .get_recent_events(&branch, 1_000, Some(last_seen_seq))?;
         for event in &next_batch {
             last_seen_seq = last_seen_seq.max(event.seq);
+            if !filter.matches(event) {
+                continue;
+            }
             if matches!(
-                emit_tail_event(stdout, &rt.projector, event, args.json)?,
+                emit_tail_event(stdout, &rt.projector, event, format)?,
                 WriteStatus::BrokenPipe
             ) {
                 return Ok(EXIT_OK);
@@ -461,17 +525,26 @@ fn emit_tail_event<W: Write>(
     stdout: &mut W,
     projector: &crate::adapters::outbound::TextProjector,
     event: &crate::core::domain::Event,
-    as_json: bool,
+    format: TailFormat,
 ) -> Result<WriteStatus, ArlogError> {
-    if as_json {
-        let line = serde_json::to_string(event).map_err(|source| ArlogError::Serialization {
-            context: "serialize tail event JSON",
-            source,
-        })?;
-        writeln_out(stdout, &line)
-    } else {
-        let line = projector.format_event_line(event);
-        writeln_out(stdout, &line)
+    match format {
+        TailFormat::Json => {
+            let line =
+                serde_json::to_string(event).map_err(|source| ArlogError::Serialization {
+                    context: "serialize tail event JSON",
+                    source,
+                })?;
+            writeln_out(stdout, &line)
+        }
+        TailFormat::Csv => {
+            let ts = projector.format_timestamp(&event.ts);
+            let line = format_event_csv_row(event, &ts);
+            writeln_out(stdout, &line)
+        }
+        TailFormat::Text => {
+            let line = projector.format_event_line(event);
+            writeln_out(stdout, &line)
+        }
     }
 }
 
@@ -684,27 +757,40 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> u8 {
     // MCP stdout purity: NEVER write diagnostics to stdout in `arlog mcp`.
-    let default_actor = match args.default_actor {
-        Some(flag_val) => Some(flag_val),
-        None => match std::env::var("ARLOG_ACTOR") {
-            Ok(val) => Some(val),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                let _ = writeln!(stderr, "error: invalid ARLOG_ACTOR: must be valid UTF-8");
-                return EXIT_USAGE;
-            }
-        },
-    };
-    let default_model_id = match args.model_id {
-        Some(flag_val) => Some(flag_val),
-        None => match std::env::var("ARLOG_MODEL_ID") {
-            Ok(val) => Some(val),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                let _ = writeln!(stderr, "error: invalid ARLOG_MODEL_ID: must be valid UTF-8");
-                return EXIT_USAGE;
-            }
-        },
+    if args.read_only && (args.default_actor.is_some() || args.model_id.is_some()) {
+        let _ = writeln!(
+            stderr,
+            "error: `--read-only` cannot be combined with `--default-actor` or `--model-id`"
+        );
+        return EXIT_USAGE;
+    }
+
+    let (default_actor, default_model_id) = if args.read_only {
+        (None, None)
+    } else {
+        let actor = match args.default_actor {
+            Some(flag_val) => Some(flag_val),
+            None => match std::env::var("ARLOG_ACTOR") {
+                Ok(val) => Some(val),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    let _ = writeln!(stderr, "error: invalid ARLOG_ACTOR: must be valid UTF-8");
+                    return EXIT_USAGE;
+                }
+            },
+        };
+        let model = match args.model_id {
+            Some(flag_val) => Some(flag_val),
+            None => match std::env::var("ARLOG_MODEL_ID") {
+                Ok(val) => Some(val),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    let _ = writeln!(stderr, "error: invalid ARLOG_MODEL_ID: must be valid UTF-8");
+                    return EXIT_USAGE;
+                }
+            },
+        };
+        (actor, model)
     };
 
     let root = match discover_workspace_root(ctx.cwd, ctx.workspace_override) {
@@ -721,6 +807,7 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
             tz_override: ctx.tz_override,
             default_actor,
             default_model_id,
+            read_only: args.read_only,
         },
         stdin,
         stdout,

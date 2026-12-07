@@ -46,6 +46,8 @@ pub enum Command {
     Report(ReportArgs),
     /// Stream recent or live-followed ledger events
     Tail(TailArgs),
+    /// Display read-only ledger telemetry, byte share, task health, and handoff budget
+    Stats(StatsArgs),
     /// Verify BLAKE3 cryptographic hash chain integrity from genesis
     Verify,
     /// Deterministically replay branch state at a specific sequence number
@@ -196,6 +198,22 @@ pub struct TailArgs {
     #[arg(long)]
     pub since_seq: Option<u64>,
 
+    /// Filter by event type (repeatable or comma-separated: intent,rationale,tool_call,file_diff,proof,state_update,human_request,human_decision,security_audit)
+    #[arg(long = "type", value_delimiter = ',')]
+    pub event_types: Vec<String>,
+
+    /// Filter events linked to a specific task identifier
+    #[arg(long)]
+    pub task: Option<String>,
+
+    /// Filter events authored by a specific actor identifier
+    #[arg(long)]
+    pub actor: Option<String>,
+
+    /// Filter proof events by stage (RED or GREEN)
+    #[arg(long)]
+    pub stage: Option<String>,
+
     /// Continuously poll for new events until interrupted or pipe closes
     #[arg(short = 'f', long)]
     pub follow: bool,
@@ -205,6 +223,17 @@ pub struct TailArgs {
     pub poll_ms: u64,
 
     /// Emit events as newline-delimited JSON (JSONL)
+    #[arg(long, conflicts_with = "csv")]
+    pub json: bool,
+
+    /// Emit events as RFC-4180 CSV with spreadsheet formula-injection neutralization
+    #[arg(long, conflicts_with = "json")]
+    pub csv: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Emit ledger statistics as pretty JSON
     #[arg(long)]
     pub json: bool,
 }
@@ -324,6 +353,10 @@ pub struct UpdateArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct McpArgs {
+    /// Start MCP server in strict read-only audit mode (exposes only read/audit tools; rejects all writes/proofs)
+    #[arg(long, conflicts_with_all = ["default_actor", "model_id"])]
+    pub read_only: bool,
+
     /// Default actor recorded on MCP tool events when omitted (overrides ARLOG_ACTOR and clientInfo.name)
     #[arg(long)]
     pub default_actor: Option<String>,

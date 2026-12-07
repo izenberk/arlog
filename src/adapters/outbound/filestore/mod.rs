@@ -14,8 +14,8 @@ use crate::adapters::outbound::filestore::io::{
 };
 use crate::adapters::outbound::filestore::lock::FileLockGuard;
 use crate::adapters::outbound::filestore::recovery::{
-    META_FILE_NAME, STATE_FILE_NAME, prepare_unhalt_state, read_branch_overlay, read_full_chain,
-    recover_and_reconcile_write,
+    META_FILE_NAME, STATE_FILE_NAME, prepare_unhalt_state, read_branch_for_audit_diagnosis,
+    read_branch_overlay, read_full_chain, recover_and_reconcile_write,
 };
 use crate::adapters::outbound::filestore::segments::{
     append_line_with_rotation, segment_path_for_index,
@@ -796,6 +796,15 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         }
         let (state, _) = read_branch_overlay(&branch_dir, &self.hasher)?;
         Ok(state)
+    }
+
+    fn read_branch_for_audit(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        read_branch_for_audit_diagnosis(&self.branches_root(&head.session_id), branch, &self.hasher)
     }
 
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {

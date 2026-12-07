@@ -59,6 +59,9 @@ pub enum ArlogError {
         actual: AuthorityTier,
     },
 
+    #[error("operation `{action}` is disabled in read-only mode")]
+    ReadOnlyMode { action: String },
+
     #[error("external caller attempted to impersonate verifier actor `{actor}`")]
     VerifierImpersonation { actor: String },
 

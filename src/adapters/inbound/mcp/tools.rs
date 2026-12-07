@@ -5,10 +5,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
 use crate::core::domain::{
-    A2HIntent, AuthorityTier, CompletionEvidence, EventDetail, HumanDecisionInput,
-    HumanRequestInput, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS,
+    DEFAULT_PROOF_DETAIL_MAX_BYTES, EventDetail, HumanDecisionInput, HumanRequestInput,
+    MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS,
+    MIN_PROOF_DETAIL_MAX_BYTES, TaskStatus,
 };
 use crate::core::ports::{CommandPort, QueryPort};
+use crate::core::services::{AuditDigestRequest, ProofDetailRequest};
 use crate::error::ArlogError;
 
 use super::protocol::ProtocolError;
@@ -273,14 +276,51 @@ struct GetBranchStateArgs {
     switch: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetAuditDigestArgs {
+    branch: Option<String>,
+    task: Option<String>,
+    since_seq: Option<u64>,
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetProofDetailArgs {
+    branch: Option<String>,
+    seq: u64,
+    #[serde(default)]
+    offset: usize,
+    max_bytes: Option<usize>,
+}
+
+pub fn is_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "arlog_append_event"
+            | "arlog_run_proof"
+            | "arlog_run_proof_suite"
+            | "arlog_request_human"
+            | "arlog_record_decision"
+    )
+}
+
 pub fn dispatch_tool_call(
     tool_name: &str,
     raw_arguments: Option<&Value>,
     default_actor: &str,
     default_model_id: Option<&str>,
+    read_only: bool,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
+    if read_only && is_mutating_tool(tool_name) {
+        return ToolDispatchOutcome::ToolError(ArlogError::ReadOnlyMode {
+            action: tool_name.to_owned(),
+        });
+    }
+
     let empty_obj = Value::Object(Map::new());
     let args_val = raw_arguments.unwrap_or(&empty_obj);
     if !args_val.is_object() {
@@ -307,6 +347,8 @@ pub fn dispatch_tool_call(
         }
         "arlog_verify_chain" => handle_verify_chain(args_val, active_branch, rt),
         "arlog_get_branch_state" => handle_get_branch_state(args_val, active_branch, rt),
+        "arlog_get_audit_digest" => handle_get_audit_digest(args_val, active_branch, rt),
+        "arlog_get_proof_detail" => handle_get_proof_detail(args_val, active_branch, rt),
         _ => ToolDispatchOutcome::ProtocolError(ProtocolError::new(
             None,
             ERR_INVALID_PARAMS,
@@ -686,36 +728,143 @@ fn handle_get_branch_state(
     )
 }
 
-pub fn tool_definitions() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "arlog_get_state",
-                "description": "Fetch the materialized branch state snapshot and recent delta events in compact YAML handoff (default, <=16 KiB) or JSON format.",
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "branch": { "type": "string", "description": "Optional target branch (defaults to active MCP branch)." },
-                        "format": { "type": "string", "enum": ["handoff", "json"], "default": "handoff" },
-                        "tail_limit": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 }
+fn handle_get_audit_digest(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: GetAuditDigestArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let req = AuditDigestRequest {
+        task: args.task,
+        since_seq: args.since_seq,
+        max_chars: args.max_chars.unwrap_or(DEFAULT_AUDIT_DIGEST_MAX_CHARS),
+    };
+    match rt.query.get_audit_digest(branch, &req) {
+        Ok(output) => ToolDispatchOutcome::Ok(output.serialized_json),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+fn handle_get_proof_detail(
+    raw: &Value,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let args: GetProofDetailArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let req = ProofDetailRequest {
+        seq: args.seq,
+        offset: args.offset,
+        max_bytes: args.max_bytes.unwrap_or(DEFAULT_PROOF_DETAIL_MAX_BYTES),
+    };
+    match rt.query.get_proof_detail(branch, &req) {
+        Ok(detail) => encode_json_result(&detail, "serialize proof detail"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+pub fn tool_definitions(read_only: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "arlog_get_state",
+            "description": "Fetch the materialized branch state snapshot and recent delta events in compact YAML handoff (default, <=16 KiB) or JSON format.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string", "description": "Optional target branch (defaults to active MCP branch)." },
+                    "format": { "type": "string", "enum": ["handoff", "json"], "default": "handoff" },
+                    "tail_limit": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 }
+                }
+            }
+        }),
+        json!({
+            "name": "arlog_get_recent_events",
+            "description": "Read recent ledger events on the target branch bounded by limit and optional monotonic since_seq cursor.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
+                    "since_seq": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "arlog_verify_chain",
+            "description": "Verify the full BLAKE3 cryptographic hash chain from genesis through tip on the target branch.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "arlog_get_branch_state",
+            "description": "Inspect branch state, list available branches, and optionally switch this MCP session's in-memory active branch without mutating .arlog/HEAD.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" },
+                    "switch": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "arlog_get_audit_digest",
+            "description": "Run inline BLAKE3 verification and return a deterministic, character-budgeted JSON audit digest with severity-ranked risk flags, task summaries, and notable event references for cross-model review.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" },
+                    "task": { "type": "string" },
+                    "since_seq": { "type": "integer", "minimum": 0 },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": MIN_AUDIT_DIGEST_MAX_CHARS,
+                        "maximum": MAX_AUDIT_DIGEST_MAX_CHARS,
+                        "default": DEFAULT_AUDIT_DIGEST_MAX_CHARS
                     }
                 }
-            },
-            {
-                "name": "arlog_get_recent_events",
-                "description": "Read recent ledger events on the target branch bounded by limit and optional monotonic since_seq cursor.",
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "branch": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
-                        "since_seq": { "type": "integer", "minimum": 0 }
+            }
+        }),
+        json!({
+            "name": "arlog_get_proof_detail",
+            "description": "Fetch a UTF-8-safe byte-ranged slice of a persisted Proof event's output_snippet together with capture provenance (captured_bytes, original_output_bytes, output_blake3, truncated_at_capture, next_offset).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["seq"],
+                "properties": {
+                    "branch": { "type": "string" },
+                    "seq": { "type": "integer", "minimum": 1 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": MIN_PROOF_DETAIL_MAX_BYTES,
+                        "maximum": MAX_PROOF_DETAIL_MAX_BYTES,
+                        "default": DEFAULT_PROOF_DETAIL_MAX_BYTES
                     }
                 }
-            },
-            {
+            }
+        }),
+    ];
+
+    if !read_only {
+        tools.extend([
+            json!({
                 "name": "arlog_append_event",
                 "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). rationale and file_diff accept optional `task`; state_update accepts optional `artifacts` and status `CANCELLED` (requires non-empty `note`, forbids `evidence`). Marking a task COMPLETED requires valid OS-verified Proof (`proof` or `proof_set`) or Tier-2 HumanCli waiver evidence.",
                 "inputSchema": {
@@ -730,8 +879,8 @@ pub fn tool_definitions() -> Value {
                         "payload": { "type": "object" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "arlog_run_proof",
                 "description": "Execute an allowlisted OS command directly (no shell wrapper) under timeout and output caps to record an OS-verified Proof event.",
                 "inputSchema": {
@@ -749,8 +898,8 @@ pub fn tool_definitions() -> Value {
                         }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "arlog_run_proof_suite",
                 "description": "Execute a named zero-shell proof suite declared in .arlog/config.json sequentially (fail-fast), recording an OS-verified Proof event per step and returning proof_seqs for proof_set completion evidence.",
                 "inputSchema": {
@@ -763,8 +912,8 @@ pub fn tool_definitions() -> Value {
                         "suite": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "arlog_request_human",
                 "description": "Submit a HumanRequest (INFORM, COLLECT, AUTHORIZE, or ESCALATE). AUTHORIZE and ESCALATE create blocking hard gates.",
                 "inputSchema": {
@@ -787,8 +936,8 @@ pub fn tool_definitions() -> Value {
                         "blocking": { "type": "boolean" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "arlog_record_decision",
                 "description": "Record a Tier-1 AgentRecorded soft decision bound to the current session (cannot resolve blocking hard gates, issue proof waivers, or supersede prior decisions).",
                 "inputSchema": {
@@ -805,30 +954,9 @@ pub fn tool_definitions() -> Value {
                         "rationale": { "type": "string" }
                     }
                 }
-            },
-            {
-                "name": "arlog_verify_chain",
-                "description": "Verify the full BLAKE3 cryptographic hash chain from genesis through tip on the target branch.",
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "branch": { "type": "string" }
-                    }
-                }
-            },
-            {
-                "name": "arlog_get_branch_state",
-                "description": "Inspect branch state, list available branches, and optionally switch this MCP session's in-memory active branch without mutating .arlog/HEAD.",
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "branch": { "type": "string" },
-                        "switch": { "type": "boolean", "default": false }
-                    }
-                }
-            }
-        ]
-    })
+            }),
+        ]);
+    }
+
+    json!({ "tools": tools })
 }
