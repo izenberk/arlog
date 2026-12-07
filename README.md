@@ -2,16 +2,17 @@
 
 **Local-First Execution Ledger & Proof-Gated Human-Control Gatekeeper** (*"Git for Execution Log"*).
 
-`arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools and sessions).
+`arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools, models, and sessions).
 
-## Highlights (v1.1.2)
+## Highlights (v1.3.0)
 
-- **Proof-Gated Completion:** Agents cannot mark a task `COMPLETED` from self-reported `tool_call` output. Completion requires either an **OS-verified `GREEN` proof** executed directly by `arlog` (`verified_by_os: true`, no shell wrappers) or an explicit **Tier-2 `HumanCli` proof waiver**.
-- **Two-Tier Human Authority (A2H):** MCP agents operate strictly at Tier 1 (`AgentRecorded`)—they can submit blocking `AUTHORIZE` / `ESCALATE` gates and record soft decisions, but only a human at the CLI (Tier 2 `HumanCli`) can set top-level goals, approve blocking gates, issue waivers, revoke decisions, fork branches, or un-halt corrupt ledgers.
-- **Tamper-Evident BLAKE3 Hash Chain & Time-Travel:** Append-only `.jsonl` segments (5 MB rotation, unlimited retention) chained with BLAKE3 digests from `GENESIS`, supporting deterministic `replay --at <seq>` and isolated copy-on-write `fork` branches.
-- **Multi-Process Safe & Daemonless:** Single synchronous Rust binary (~3.6 MB stripped, zero async runtime, `#![forbid(unsafe_code)]`) coordinating concurrent CLI and MCP sessions via RAII POSIX `flock` with 5s fail-fast lock timeouts and split crash recovery (quarantining torn tails while strict-halting on mid-log corruption).
-- **Pre-Storage Redaction & RAM Zeroization:** Linear-time DFA regex filtering strips API keys, tokens, PEM private keys, and credentials before persistence, with `zeroize` + `panic = "unwind"` wiping raw secret buffers on drop or unwind.
-- **Lightweight Stdio MCP Server:** NDJSON JSON-RPC 2.0 over `stdin`/`stdout` (strict `stdout` purity, `256 KiB` hard inbound frame cap, live `.arlog/config.json` hot-reload via BLAKE3 digest).
+- **Proof-Gated Completion & Multi-Proof Suites:** Agents cannot mark a task `COMPLETED` from self-reported `tool_call` output. Completion requires OS-verified `GREEN` proof(s) (`proof` or multi-step `proof_set`) executed directly by `arlog` (`verified_by_os: true`, zero shell wrappers, sequential `proof_suites`) or an explicit **Tier-2 `HumanCli` proof waiver**.
+- **Git-Bound Stale-Proof Guard:** Every OS-verified proof captures pre- and post-execution Git workspace state (`HEAD` + `.gitignore`-aware BLAKE3 working-tree digest). Marking a task `COMPLETED` fails closed with `STALE_PROOF` + structured remediation if tracked/untracked files or `HEAD` changed after the proof ran, or if the proof mutated the workspace mid-run.
+- **Built-In Agent Onboarding (`arlog-ops` Skill Included):** The canonical `arlog-ops` skill is embedded directly inside the `arlog` binary (`arlog skill print` / `arlog skill install --project | --claude | --codex | --gemini | --dir <PATH>`) with symlink and overwrite safety, plus concise `<= 2 KiB` operational `instructions` returned on MCP `initialize`.
+- **Read-Only MCP & Cross-Model Audit Digest:** Launch `arlog mcp --read-only` for second-model reviewers (`redteam-review`) with zero write locks, zero mutations, and strictly read/audit tools: `arlog_get_audit_digest` (inline BLAKE3 verification + 15 deterministic severity-ranked risk flags under a strict `max_chars` budget) and `arlog_get_proof_detail` (UTF-8-safe byte-ranged proof output drill-down).
+- **Filtered Diagnostics, Telemetry & CSV Hygiene:** Filter `arlog tail` by `--type`, `--task`, `--actor`, and `--stage` across branch history and live `--follow`; export spreadsheet-safe RFC-4180 `--csv` with OWASP formula-injection neutralization; inspect byte shares, stale open tasks, handoff utilization, and `session.md` freshness via `arlog stats [--json]`.
+- **Ergonomic Admin, Presets & Session Rollover:** Manage allowlist rules atomically (`arlog allowlist add|list|remove`), opt into language presets (`arlog init --preset rust|node|go|python`), roll over cleanly to genesis-anchored sessions (`arlog session new [--carry-open]`) with `parent_session` lineage, and bind optional `model_id` provenance into the BLAKE3 hash chain.
+- **Two-Tier Human Authority, Multi-Process Safety & Privacy:** Single synchronous Rust binary (zero async runtime, `#![forbid(unsafe_code)]`), RAII POSIX `flock`, split crash recovery, pre-storage DFA regex secret redaction, and `zeroize` + `panic = "unwind"` RAM wiping.
 
 ## Installation
 
@@ -22,18 +23,32 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
 - Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v1.1.2` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v1.3.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v1.1.2
+cargo install --git https://github.com/izenberk/arlog --tag v1.3.0
 
 # Or build from a local clone
-cargo build --release
+cargo build --release --locked
 ./target/release/arlog --version
 ```
+
+### Install the Bundled `arlog-ops` Agent Skill
+
+Every `arlog` binary bundles the version-matched `arlog-ops` skill—no separate download required:
+
+```bash
+arlog skill install --project   # <repo>/.agents/skills/arlog-ops/SKILL.md
+arlog skill install --claude    # ~/.claude/skills/arlog-ops/SKILL.md
+arlog skill install --codex     # ~/.codex/skills/arlog-ops/SKILL.md
+arlog skill install --gemini    # ~/.gemini/config/skills/arlog-ops/SKILL.md
+arlog skill print               # Print embedded SKILL.md to stdout
+```
+
+Pass `--force` to update an existing regular `SKILL.md` file (symlinks are always rejected).
 
 ## Quickstart
 
@@ -41,7 +56,7 @@ cargo build --release
 
 ```bash
 cd /path/to/your/project
-arlog init
+arlog init --preset rust        # Opt-in preset (rust | node | go | python); plain `arlog init` stays empty allowlist
 arlog goal "Implement retry backoff and prove with unit tests"
 ```
 
@@ -49,87 +64,85 @@ arlog goal "Implement retry backoff and prove with unit tests"
 
 > **Tip:** Add `.arlog/` to your project's `.gitignore` if you want the ledger to stay strictly local.
 
-### 2. Configure the Proof Allowlist (`.arlog/config.json`)
+### 2. Manage Proof Allowlist & Proof Suites (`.arlog/config.json`)
 
-Proof execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`, `cmd`, `env`, `xargs`, etc.). Add the direct executables and allowed argument prefixes for your project:
+Proof execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`, `cmd`, `env`, `xargs`, etc.). Manage rules safely via the CLI or edit `.arlog/config.json`:
 
-```json
-{
-  "schema_version": 1,
-  "allowlist": [
-    { "program": "cargo", "allowed_arg_prefixes": ["test", "clippy", "check"], "timeout_secs": 120 },
-    { "program": "pytest", "allowed_arg_prefixes": [], "timeout_secs": 60 },
-    { "program": "npm", "allowed_arg_prefixes": ["test", "run"], "timeout_secs": 120 }
-  ],
-  "custom_redact_patterns": [],
-  "lock_timeout_secs": 5,
-  "log_rotation_bytes": 5242880,
-  "display_tz": "+07:00"
-}
+```bash
+arlog allowlist list
+arlog allowlist add cargo --prefix fmt --prefix clippy --prefix test --timeout 300
+arlog allowlist remove cargo
 ```
 
 Running `arlog mcp` sessions detect `.arlog/config.json` changes automatically before each tool call—revoking a command takes effect immediately without restarting your IDE.
 
 ### 3. Connect AI Agents via MCP
 
-MCP clients (Claude Code, Cursor, Codex, etc.) read `.mcp.json` and launch `arlog mcp`:
+MCP clients (Claude Code, Cursor, Codex, Antigravity, etc.) read `.mcp.json` and launch `arlog mcp`:
 
 ```json
 {
   "mcpServers": {
     "arlog": {
       "command": "arlog",
-      "args": ["mcp"]
+      "args": ["mcp", "--default-actor", "claude-code", "--model-id", "claude-sonnet-4"]
     }
   }
 }
 ```
 
-Add a short instruction to your project's `AGENTS.md` / `CLAUDE.md`:
-1. Start every session by calling `arlog_get_state` (compact `<= 16 KiB` YAML) and `arlog_verify_chain`.
-2. Record architectural choices and edits with `arlog_append_event` (`rationale`, `tool_call`, `file_diff`, `state_update`).
-3. Run verification commands through `arlog_run_proof` (`RED` repro -> `GREEN` fix) before marking tasks `COMPLETED`.
-4. Escalate high-risk actions via `arlog_request_human` (`AUTHORIZE` / `ESCALATE`) and wait for human CLI approval.
+For cross-model auditing (`redteam-review`), run a strictly read-only MCP server (exposes only the 6 read/audit tools and rejects all mutations with `READ_ONLY_MODE`):
 
-## MCP Tools (Tier 1 `AgentRecorded`)
+```bash
+arlog mcp --read-only
+```
 
-| Tool | Purpose |
-| :--- | :--- |
-| `arlog_get_state` | Fetch compact YAML handoff (`<= 16 KiB`, default) or JSON `SessionState` |
-| `arlog_get_recent_events` | Fetch recent events bounded by `limit` (`1..=1000`) and optional `since_seq` |
-| `arlog_append_event` | Append `rationale`, `tool_call`, `file_diff`, or `state_update` (proof-gated on `COMPLETED`) |
-| `arlog_run_proof` | Execute an allowlisted OS command directly (timeout + `16 KiB` redacted output cap) |
-| `arlog_request_human` | Submit `INFORM`, `COLLECT`, `AUTHORIZE`, or `ESCALATE` human requests |
-| `arlog_record_decision` | Record a session-bound Tier-1 soft decision (cannot unlock hard gates or waive proofs) |
-| `arlog_verify_chain` | Verify the full BLAKE3 hash chain from `GENESIS` through branch tip |
-| `arlog_get_branch_state` | Inspect branch state, list branches, or switch the MCP process's in-memory active branch |
+## MCP Tools
 
-## CLI Reference (Tier 2 `HumanCli`)
+| Tool | Read-Only Mode | Purpose |
+| :--- | :---: | :--- |
+| `arlog_get_state` | Yes | Fetch compact YAML handoff (`<= 16 KiB`, default) or JSON `SessionState` |
+| `arlog_get_recent_events` | Yes | Fetch recent events bounded by `limit` (`1..=1000`) and optional `since_seq` |
+| `arlog_verify_chain` | Yes | Verify the full BLAKE3 hash chain from `GENESIS` through branch tip |
+| `arlog_get_branch_state` | Yes | Inspect branch state, list branches, or switch the MCP process's in-memory active branch |
+| `arlog_get_audit_digest` | Yes | Inline BLAKE3 check + deterministic severity-ranked risk flags under `max_chars` (`512..=16384`) |
+| `arlog_get_proof_detail` | Yes | UTF-8-safe byte-ranged slice over persisted `Proof.output_snippet` + capture provenance |
+| `arlog_append_event` | No | Append `rationale`, `tool_call`, `file_diff`, or `state_update` (`COMPLETED` proof-gated; supports `CANCELLED` & `artifacts`) |
+| `arlog_run_proof` | No | Execute an allowlisted OS command directly with timeout, output cap, and pre/post `GitStateBinding` |
+| `arlog_run_proof_suite` | No | Execute a named zero-shell proof suite sequentially (fail-fast) and return `proof_seqs` |
+| `arlog_request_human` | No | Submit `INFORM`, `COLLECT`, `AUTHORIZE`, or `ESCALATE` human requests |
+| `arlog_record_decision` | No | Record a session-bound Tier-1 soft decision (cannot unlock hard gates or waive proofs) |
 
-All commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <OFFSET>` overrides (e.g. `--tz +07:00`, or `ARLOG_TZ=+07:00`, or `"display_tz"` in `.arlog/config.json`; storage always remains canonical UTC `Z`). Otherwise `.arlog/` is discovered upward up to 64 directories.
+## CLI Reference (Tier 2 `HumanCli` & Diagnostics)
+
+All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <OFFSET>` overrides (e.g. `--tz +07:00`, or `ARLOG_TZ=+07:00`, or `"display_tz"` in `.arlog/config.json`; storage always remains canonical UTC `Z`).
 
 | Command | Example | Description |
 | :--- | :--- | :--- |
-| `init` | `arlog init` | Initialize `.arlog/` and safely merge `.mcp.json` |
-| `goal` | `arlog goal "Ship v1.0"` | Record an `intent` event setting the active branch goal |
-| `prove` | `arlog prove --task t1 -- cargo test` | Run allowlisted OS command and record `Proof` (`--allow-red` exits `0` on `RED`) |
-| `status` | `arlog status` | Show Human Control Dashboard (`--handoff`, `--json`) |
-| `report` | `arlog report` (alias: `md`) | Render full Markdown session log (`-w`/`--write` for `session.md`, `--stdout`) |
-| `tail` | `arlog tail -n 20 -f` | Stream recent or live-followed events (`--since-seq`, `--poll-ms`, `--json`) |
+| `init` | `arlog init --preset rust` | Initialize `.arlog/`, safely merge `.mcp.json`, optionally apply language preset |
+| `allowlist` | `arlog allowlist add cargo --prefix test` | Atomically `list`, `add` (`--replace`, `--timeout`), or `remove` allowlist rules |
+| `session` | `arlog session new --carry-open` | Start a fresh genesis-anchored `YYYY-MM-DD-NNN` session with `parent_session` lineage |
+| `skill` | `arlog skill install --gemini` | `print` or `install` the bundled `arlog-ops` skill (`--project`, `--claude`, `--codex`, `--gemini`, `--dir`, `--force`) |
+| `goal` | `arlog goal "Ship v1.3"` / `arlog goal --clear` | Set or clear the active branch goal |
+| `prove` | `arlog prove --task t1 --suite default` | Run allowlisted OS command or named suite (`--allow-red` exits `0` on `RED`) |
+| `status` | `arlog status [--handoff] [--all] [--json]` | Show Human Control Dashboard, compact A2A handoff, or JSON state |
+| `report` | `arlog report [--write] [--summary \| --expand-proofs]` | Render Markdown session log (alias: `md`; folds `GREEN` outputs in `<details>` by default) |
+| `tail` | `arlog tail --type rationale,proof --task t1 --csv` | Stream/filter events (`--type`, `--task`, `--actor`, `--stage`, `-f`, `--json`, formula-safe `--csv`) |
+| `stats` | `arlog stats [--json]` | Read-only ledger telemetry (byte shares, task/proof rates, stale open tasks, handoff meter, `session.md` freshness) |
 | `verify` | `arlog verify` | Verify full BLAKE3 cryptographic hash chain integrity |
-| `replay` | `arlog replay --at 15` | Deterministically reconstruct `SessionState` at sequence `N` (`--json`) |
+| `replay` | `arlog replay --at 15 [--json]` | Deterministically reconstruct `SessionState` at sequence `N` |
 | `fork` | `arlog fork --at 15 --name retry` | Fork an isolated branch anchored to parent `seq` hash |
-| `decide` | `arlog decide --task t1 --waive-proof --decision WAIVED --rationale "Docs only"` | Record Tier-2 decision, resolve gate (`--req`), or issue proof waiver |
+| `decide` | `arlog decide --task t1 --waive-proof --decision WAIVED --rationale "Docs"` | Record Tier-2 decision, resolve gate (`--req`), or issue proof waiver |
 | `approve` | `arlog approve --task deploy-prod` | Approve a pending blocking human gate (`--req` or unambiguous `--task`) |
 | `revoke` | `arlog revoke --seq 12 --reason "Superseded"` | Supersede/revoke a prior decision (Tier 2 only) |
 | `unhalt` | `arlog unhalt --reason "Restored clean log"` | Re-verify full chain under exclusive lock and clear halted state |
-| `mcp` | `arlog mcp` | Run the daemonless stdio JSON-RPC 2.0 MCP server |
-| `update` | `arlog update` | Check (`--check`) or install (`--version <TAG>`, `--force`, `--install-dir <DIR>`) a SHA-256 verified release |
+| `mcp` | `arlog mcp [--read-only] [--default-actor NAME] [--model-id ID]` | Run daemonless stdio JSON-RPC 2.0 MCP server |
+| `update` | `arlog update [--check] [--version TAG]` | Check or install a SHA-256 verified GitHub release |
 
 ### Exit Codes
 
 - `0`: Success (including `Proof(GREEN)`, `prove --allow-red` on `Proof(RED)`, and clean `BrokenPipe` / `stdin` EOF)
-- `1`: Runtime, I/O, lock timeout, allowlist denial, or domain error
+- `1`: Runtime, I/O, lock timeout, allowlist denial, stale proof, git unavailable, read-only mode denial, or domain error
 - `2`: CLI argument, usage, or validation error (including ambiguous `approve --task`)
 - `3`: Integrity or verification failure (`verify` mismatch, corrupt ledger, halted branch, or `Proof(RED)` without `--allow-red`)
 
@@ -139,11 +152,11 @@ All commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <O
 .arlog/
 ├── lock                              # POSIX flock coordination file
 ├── HEAD                              # Active session ID and default branch pointer
-├── config.json                       # Allowlist rules, redaction patterns, and bounds
+├── config.json                       # Allowlist rules, proof_suites, redaction patterns, and bounds
 ├── quarantine/                       # Quarantined torn-tail fragments from crash recovery
 └── sessions/<session-id>/branches/
     └── <branch>/
-        ├── meta.json                 # Branch ancestry (parent_branch, fork_seq, anchor_hash)
+        ├── meta.json                 # Branch & session lineage (parent_session, parent_branch, fork_seq, anchor_hash)
         ├── state.json                # Derived materialized snapshot + persistent SAE windows
         ├── events.jsonl              # Append-only SSOT event log (rotates to .partN.jsonl at 5 MB)
         └── session.md                # Optional on-demand Markdown export (`report --write`)
