@@ -10,7 +10,7 @@ description: >
   silent pre-flight no-op in workspaces without an initialized `arlog` ledger.
 ---
 
-# arlog Operations Adapter (v1.3)
+# arlog Operations Adapter (v1.2)
 
 Operate on an `arlog` execution ledger safely, concisely, and strictly within
 Tier-1 (`AgentRecorded`) vs. Tier-2 (`HumanCli`) authority boundaries.
@@ -110,7 +110,7 @@ unverified self-reported test chatter).
   `remediation` hint and ask the user to update `.arlog/config.json` (e.g. via
   `arlog allowlist add <PROGRAM> --prefix <PREFIX>`).
 
-## MCP Tool Reference (v1.3 — Tier 1 `AgentRecorded` & Read-Only Audit)
+## MCP Tool Reference (v1.2 — Tier 1 `AgentRecorded` & Read-Only Audit)
 
 All tools reject unknown keys (`additionalProperties: false` /
 `deny_unknown_fields`). Identifiers (`task`, `request_id`, `tool`, `actor`,
@@ -198,7 +198,7 @@ Default MCP `model_id` precedence: explicit per-call `model_id` > `arlog mcp --m
       `original_output_bytes`, `output_blake3`, `truncated_at_capture`,
       `has_more`, `next_offset`).
 
-## CLI Reference (v1.3 — Fallback & Tier-2 Human Operations)
+## CLI Reference (v1.2 — Fallback & Tier-2 Human Operations)
 
 Global flags on all commands: `--workspace <PATH>`, `--branch <NAME>`, and
 `--tz <OFFSET>` (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides

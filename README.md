@@ -4,7 +4,7 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools, models, and sessions).
 
-## Highlights (v1.3.0)
+## Highlights (v1.2.0)
 
 - **Proof-Gated Completion & Multi-Proof Suites:** Agents cannot mark a task `COMPLETED` from self-reported `tool_call` output. Completion requires OS-verified `GREEN` proof(s) (`proof` or multi-step `proof_set`) executed directly by `arlog` (`verified_by_os: true`, zero shell wrappers, sequential `proof_suites`) or an explicit **Tier-2 `HumanCli` proof waiver**.
 - **Git-Bound Stale-Proof Guard:** Every OS-verified proof captures pre- and post-execution Git workspace state (`HEAD` + `.gitignore`-aware BLAKE3 working-tree digest). Marking a task `COMPLETED` fails closed with `STALE_PROOF` + structured remediation if tracked/untracked files or `HEAD` changed after the proof ran, or if the proof mutated the workspace mid-run.
@@ -23,13 +23,13 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
 - Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v1.3.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v1.2.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v1.3.0
+cargo install --git https://github.com/izenberk/arlog --tag v1.2.0
 
 # Or build from a local clone
 cargo build --release --locked
@@ -123,7 +123,7 @@ All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `
 | `allowlist` | `arlog allowlist add cargo --prefix test` | Atomically `list`, `add` (`--replace`, `--timeout`), or `remove` allowlist rules |
 | `session` | `arlog session new --carry-open` | Start a fresh genesis-anchored `YYYY-MM-DD-NNN` session with `parent_session` lineage |
 | `skill` | `arlog skill install --gemini` | `print` or `install` the bundled `arlog-ops` skill (`--project`, `--claude`, `--codex`, `--gemini`, `--dir`, `--force`) |
-| `goal` | `arlog goal "Ship v1.3"` / `arlog goal --clear` | Set or clear the active branch goal |
+| `goal` | `arlog goal "Ship v1.2"` / `arlog goal --clear` | Set or clear the active branch goal |
 | `prove` | `arlog prove --task t1 --suite default` | Run allowlisted OS command or named suite (`--allow-red` exits `0` on `RED`) |
 | `status` | `arlog status [--handoff] [--all] [--json]` | Show Human Control Dashboard, compact A2A handoff, or JSON state |
 | `report` | `arlog report [--write] [--summary \| --expand-proofs]` | Render Markdown session log (alias: `md`; folds `GREEN` outputs in `<details>` by default) |
