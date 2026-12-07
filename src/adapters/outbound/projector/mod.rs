@@ -9,8 +9,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
 use crate::core::domain::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, PendingHumanGate, ProofStage,
-    SecurityViolation, SessionState, TaskRecord, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, PendingHumanGate,
+    ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
 };
 use crate::core::ports::Projector;
 
@@ -164,15 +164,20 @@ impl TextProjector {
                 stage,
                 verified_by_os,
                 duration_ms,
+                git_state,
                 ..
             } => {
                 let dur = duration_ms
                     .map(|ms| format!(" duration={ms}ms"))
                     .unwrap_or_default();
+                let git = git_state
+                    .as_ref()
+                    .map(|g| format!(" git={}", format_git_binding_token(g)))
+                    .unwrap_or_default();
                 (
                     "PROOF",
                     format!(
-                        "task={} stage={} verified={} exit={}{dur} cmd={}",
+                        "task={} stage={} verified={} exit={}{dur}{git} cmd={}",
                         sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
                         proof_stage_str(*stage),
                         verified_by_os,
@@ -513,6 +518,36 @@ pub(crate) fn sorted_pending_gates(state: &SessionState) -> Vec<&PendingHumanGat
             .then_with(|| a.request_id.cmp(&b.request_id)),
     });
     gates
+}
+
+pub(crate) fn format_git_binding_token(binding: &GitStateBinding) -> String {
+    match binding {
+        GitStateBinding::NotAGitRepo => "non-git".to_owned(),
+        GitStateBinding::Git {
+            head_sha,
+            is_dirty,
+            digest_truncated,
+            mutated_during_proof,
+            ..
+        } => {
+            let base = match head_sha.as_deref() {
+                Some(sha) => sha.get(..7).unwrap_or(sha),
+                None => "unborn",
+            };
+            let mut token = String::with_capacity(base.len().saturating_add(24));
+            token.push_str(base);
+            if *is_dirty {
+                token.push_str("+dirty");
+            }
+            if *mutated_during_proof {
+                token.push_str("!mutated");
+            }
+            if *digest_truncated {
+                token.push_str("!truncated");
+            }
+            sanitize::sanitize_single_line(&token, MAX_IDENTIFIER_DISPLAY_BYTES)
+        }
+    }
 }
 
 pub(crate) fn short_hash(hash: &str) -> String {

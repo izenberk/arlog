@@ -39,6 +39,7 @@ fn task_record(status: TaskStatus) -> TaskRecord {
         latest_proof_seq: None,
         latest_proof_stage: None,
         latest_proof_verified: false,
+        latest_proof_git: None,
         latest_rationale_seq: None,
         modified_files: Vec::new(),
         attempts: 0,
@@ -242,6 +243,7 @@ fn o3_halted_branch_banner_survives_saturation() {
                     duration_ms: None,
                     output_bytes: None,
                     output_blake3: None,
+                    git_state: None,
                 },
             )
         })
@@ -302,6 +304,7 @@ fn o4_anti_spoofing_sanitization_all_views() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
     );
 
@@ -400,6 +403,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 duration_ms: None,
                 output_bytes: None,
                 output_blake3: None,
+                git_state: None,
             },
         ),
         make_event(
@@ -559,6 +563,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                     duration_ms: None,
                     output_bytes: None,
                     output_blake3: None,
+                    git_state: None,
                 },
             )
         })
@@ -828,6 +833,7 @@ fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
     );
 
@@ -1314,6 +1320,7 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 duration_ms: Some(420),
                 output_bytes: None,
                 output_blake3: None,
+                git_state: None,
             },
         ),
         make_event(
@@ -1330,6 +1337,7 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 duration_ms: Some(850),
                 output_bytes: Some(10_240),
                 output_blake3: Some(fake_digest.clone()),
+                git_state: None,
             },
         ),
         make_event(

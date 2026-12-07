@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroize;
 
-use crate::core::domain::{MAX_ID_BYTES, VERIFIER_ACTOR, validate_identifier};
+use crate::core::domain::{
+    MAX_ID_BYTES, MAX_MCP_REMEDIATION_BYTES, VERIFIER_ACTOR, validate_identifier,
+};
 use crate::error::ArlogError;
 
 use super::{
@@ -97,6 +99,8 @@ pub enum McpToolErrorCode {
     EventNotFound,
     MissingVerificationProof,
     InvalidCompletionEvidence,
+    StaleProof,
+    WorkspaceStateUnavailable,
     TaskBlockedByHumanGate,
     UnauthorizedAuthority,
     VerifierImpersonation,
@@ -125,6 +129,8 @@ impl McpToolErrorCode {
             ArlogError::EventNotFound { .. } => Self::EventNotFound,
             ArlogError::MissingVerificationProof { .. } => Self::MissingVerificationProof,
             ArlogError::InvalidCompletionEvidence { .. } => Self::InvalidCompletionEvidence,
+            ArlogError::StaleProof { .. } => Self::StaleProof,
+            ArlogError::WorkspaceStateUnavailable { .. } => Self::WorkspaceStateUnavailable,
             ArlogError::TaskBlockedByHumanGate { .. } => Self::TaskBlockedByHumanGate,
             ArlogError::UnauthorizedAuthority { .. } => Self::UnauthorizedAuthority,
             ArlogError::VerifierImpersonation { .. } => Self::VerifierImpersonation,
@@ -315,12 +321,89 @@ pub fn tool_ok_response(id: JsonRpcId, text: String) -> Value {
     )
 }
 
+pub fn remediation_for_error(err: &ArlogError) -> &'static str {
+    match err {
+        ArlogError::AlreadyInitialized => {
+            "Workspace already has an initialized .arlog ledger; proceed with read or append commands."
+        }
+        ArlogError::NotInitialized => {
+            "Workspace has no initialized .arlog ledger. Ask a human operator to run `arlog init`."
+        }
+        ArlogError::InvalidInput { .. } => {
+            "Fix the invalid argument value according to the tool schema and error message, then retry."
+        }
+        ArlogError::PayloadLimitExceeded { .. } => {
+            "Shorten event text fields so the serialized event stays within 65,536 bytes, then retry."
+        }
+        ArlogError::UnsupportedSchemaVersion { .. } => {
+            "Upgrade arlog to a version compatible with this workspace schema_version."
+        }
+        ArlogError::BranchNotFound { .. } => {
+            "Call arlog_get_branch_state to list valid branches and retry with an existing branch name."
+        }
+        ArlogError::BranchAlreadyExists { .. } => {
+            "Choose a different branch name or inspect the existing branch via arlog_get_branch_state."
+        }
+        ArlogError::BranchHalted { .. } => {
+            "Stop ledger mutations and ask a human operator to recover the branch via `arlog unhalt --reason \"<reason>\"`."
+        }
+        ArlogError::EventNotFound { .. } => {
+            "Call arlog_get_recent_events to inspect valid sequence numbers on this branch and retry."
+        }
+        ArlogError::MissingVerificationProof { .. } => {
+            "Run an allowlisted verification command via arlog_run_proof until GREEN, then retry COMPLETED with proof or proof_set evidence."
+        }
+        ArlogError::InvalidCompletionEvidence { .. } => {
+            "Reference the latest OS-verified GREEN proof seq(s) for this task (or an active Tier-2 HumanCli proof waiver) and retry."
+        }
+        ArlogError::StaleProof { .. } => {
+            "Workspace git state changed or proof was mutated/truncated. Stabilize the working tree and re-run arlog_run_proof, or request a Tier-2 waiver via `arlog decide --waive-proof`."
+        }
+        ArlogError::WorkspaceStateUnavailable { .. } => {
+            "Ensure git is installed and the repository is healthy (not corrupt or locked), then retry."
+        }
+        ArlogError::TaskBlockedByHumanGate { .. } => {
+            "Pause work on this task and wait for a human operator to resolve the pending gate via `arlog approve` or `arlog decide`."
+        }
+        ArlogError::UnauthorizedAuthority { .. } => {
+            "This action requires Tier-2 HumanCli authority. Submit a request via arlog_request_human or ask the operator to run the CLI command."
+        }
+        ArlogError::VerifierImpersonation { .. } => {
+            "Do not set actor to `arlog-verifier`; omit actor or supply your agent identifier."
+        }
+        ArlogError::AllowlistDenied { .. } => {
+            "Ask a human operator to add the command rule to .arlog/config.json allowlist (or run an allowlisted suite), then retry."
+        }
+        ArlogError::ProofTimeout { .. } => {
+            "Narrow the verification command scope or ask a human operator to increase timeout_secs in .arlog/config.json, then re-run arlog_run_proof."
+        }
+        ArlogError::ProofExecutionFailed { .. } => {
+            "Verify the target binary exists on PATH and stays within output drain limits, then re-run arlog_run_proof."
+        }
+        ArlogError::RateLimitExceeded { .. } => {
+            "Security audit rate limit reached; stop repeating rejected actions and resolve the underlying policy violation."
+        }
+        ArlogError::LockTimeout { .. } => {
+            "Another arlog process holds .arlog/lock. Retry shortly or check for a stuck process."
+        }
+        ArlogError::CorruptLedger { .. } | ArlogError::HashChainMismatch { .. } => {
+            "Stop mutations immediately and ask a human operator to run `arlog verify` and inspect ledger integrity."
+        }
+        ArlogError::Serialization { .. } | ArlogError::Io { .. } => {
+            "Check local filesystem permissions and disk health, then retry; escalate to a human operator if persistent."
+        }
+    }
+}
+
 pub fn tool_err_response(id: JsonRpcId, err: &ArlogError) -> Value {
     let code = McpToolErrorCode::from_arlog_error(err);
     let clean_msg = sanitize_single_line(&err.to_string(), MAX_TOOL_ERROR_MSG_BYTES);
+    let clean_remediation =
+        sanitize_single_line(remediation_for_error(err), MAX_MCP_REMEDIATION_BYTES);
     let payload = json!({
         "code": code,
         "message": clean_msg,
+        "remediation": clean_remediation,
     });
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
         "{\"code\":\"SERIALIZATION\",\"message\":\"failed to serialize tool error\"}".to_owned()

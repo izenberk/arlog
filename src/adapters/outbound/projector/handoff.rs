@@ -9,8 +9,9 @@ use super::sanitize::{sanitize_single_line, yaml_quote};
 use super::{
     MAX_HANDOFF_BYTES, MAX_HANDOFF_COMPLETED_TASKS, MAX_HANDOFF_DELTA_FIELD_BYTES,
     MAX_HANDOFF_MODIFIED_FILES, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
-    a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str, security_violation_str,
-    short_hash, sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
+    a2h_intent_str, authority_tier_str, format_display_ts, format_git_binding_token,
+    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, task_status_str,
+    verification_badge, windowed_tasks,
 };
 
 // Worst-case empty section + omission footer reservations (in UTF-8 bytes)
@@ -641,6 +642,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             duration_ms,
             output_bytes,
             output_blake3: _,
+            git_state,
         } => {
             // Raw output_snippet is strictly omitted in compact handoff (90% token saving).
             let _ = writeln!(
@@ -661,6 +663,13 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             }
             if let Some(bytes) = output_bytes {
                 let _ = writeln!(out, "    output_bytes: {bytes}");
+            }
+            if let Some(binding) = git_state {
+                let _ = writeln!(
+                    out,
+                    "    git: {}",
+                    yaml_quote(&format_git_binding_token(binding))
+                );
             }
         }
         EventDetail::StateUpdate {

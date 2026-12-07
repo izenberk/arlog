@@ -40,6 +40,16 @@ pub enum ArlogError {
     #[error("invalid completion evidence for task `{task}`: {reason}")]
     InvalidCompletionEvidence { task: String, reason: &'static str },
 
+    #[error("stale proof #{proof_seq} for task `{task}`: {reason}")]
+    StaleProof {
+        task: String,
+        proof_seq: u64,
+        reason: String,
+    },
+
+    #[error("workspace git state unavailable: {reason}")]
+    WorkspaceStateUnavailable { reason: String },
+
     #[error("task `{task}` is blocked by pending human gate `{request_id}`")]
     TaskBlockedByHumanGate { task: String, request_id: String },
 

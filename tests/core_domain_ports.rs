@@ -70,6 +70,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
         EventDetail::StateUpdate {
             task: "Fix Redis Timeout".to_owned(),
@@ -280,6 +281,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         duration_ms: None,
         output_bytes: None,
         output_blake3: None,
+        git_state: None,
     };
     assert!(exact_snippet.validate().is_ok());
 
@@ -293,6 +295,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         duration_ms: None,
         output_bytes: None,
         output_blake3: None,
+        git_state: None,
     };
     assert!(matches!(
         oversize_snippet.validate(),
@@ -491,6 +494,7 @@ fn o7_root_and_fork_state_initialization() {
             latest_proof_seq: Some(10),
             latest_proof_stage: Some(ProofStage::Red),
             latest_proof_verified: true,
+            latest_proof_git: None,
             latest_rationale_seq: Some(9),
             modified_files: vec!["src/worker.rs".to_owned()],
             attempts: 1,
@@ -1246,6 +1250,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
     };
     state.apply_event(&red_ev);
@@ -1270,6 +1275,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
     };
     state.apply_event(&green_ev);
@@ -1554,6 +1560,7 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             duration_ms: Some(10),
             output_bytes: Some(100),
             output_blake3: Some(bad_hex.to_owned()),
+            git_state: None,
         };
         assert!(matches!(
             bad_proof.validate(),

@@ -14,7 +14,8 @@ use crate::core::domain::bounds::{
     validate_identifier,
 };
 use crate::core::domain::event::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, ProofStage, SecurityViolation, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, ProofStage,
+    SecurityViolation, TaskStatus, UntrackedPolicy,
 };
 use crate::error::ArlogError;
 
@@ -125,6 +126,8 @@ pub struct TaskRecord {
     pub latest_proof_seq: Option<u64>,
     pub latest_proof_stage: Option<ProofStage>,
     pub latest_proof_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_proof_git: Option<GitStateBinding>,
     pub latest_rationale_seq: Option<u64>,
     pub modified_files: Vec<String>,
     pub attempts: u32,
@@ -248,6 +251,8 @@ pub struct Config {
     pub log_rotation_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_tz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_untracked_policy: Option<UntrackedPolicy>,
 }
 
 impl Default for Config {
@@ -261,11 +266,16 @@ impl Default for Config {
             lock_timeout_secs: LOCK_TIMEOUT_SECS,
             log_rotation_bytes: LOG_ROTATION_BYTES,
             display_tz: None,
+            git_untracked_policy: None,
         }
     }
 }
 
 impl Config {
+    pub fn effective_git_untracked_policy(&self) -> UntrackedPolicy {
+        self.git_untracked_policy.unwrap_or_default()
+    }
+
     pub fn validate(&self) -> Result<(), ArlogError> {
         if self.schema_version != SCHEMA_VERSION_V1 {
             return Err(ArlogError::UnsupportedSchemaVersion {

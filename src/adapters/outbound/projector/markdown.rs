@@ -7,8 +7,9 @@ use super::sanitize::{
 };
 use super::{
     MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, MarkdownProofMode,
-    a2h_intent_str, authority_tier_str, format_display_ts, proof_stage_str, security_violation_str,
-    short_hash, sorted_pending_gates, sorted_tasks, task_status_str, verification_badge,
+    a2h_intent_str, authority_tier_str, format_display_ts, format_git_binding_token,
+    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, sorted_tasks,
+    task_status_str, verification_badge,
 };
 
 // Full-fidelity single-line ceiling for Markdown non-snippet fields (upstream max event is 64 KB).
@@ -349,6 +350,7 @@ fn render_event(
             duration_ms,
             output_bytes,
             output_blake3,
+            git_state,
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);
@@ -366,6 +368,10 @@ fn render_event(
             );
             if let Some(ms) = duration_ms {
                 let _ = write!(out, " | **Duration:** `{ms}ms`");
+            }
+            if let Some(binding) = git_state {
+                let token = format_git_binding_token(binding);
+                let _ = write!(out, " | **Git:** {}", markdown_inline_code(&token));
             }
             let _ = writeln!(out);
             let _ = writeln!(out, "- **Command:** {}", markdown_inline_code(&safe_cmd));

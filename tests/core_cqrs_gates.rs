@@ -981,6 +981,7 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::ProofFailed,

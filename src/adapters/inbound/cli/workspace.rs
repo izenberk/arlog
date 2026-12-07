@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 use crate::adapters::outbound::filestore::io::atomic_write_json;
 use crate::adapters::outbound::filestore::{ARLOG_DIR_NAME, MAX_CONFIG_JSON_BYTES};
 use crate::adapters::outbound::{
-    Blake3Hasher, FileStore, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
+    Blake3Hasher, FileStore, GitWorkspaceStateProvider, OsProofVerifier, RegexRedactor,
+    SystemClock, TextProjector,
 };
 use crate::core::domain::{Config, ProofSuiteStep, parse_tz_offset_secs, validate_identifier};
 use crate::core::ports::LedgerStore;
@@ -30,6 +31,7 @@ pub type ConcreteCommandService = CommandService<
     Arc<RegexRedactor>,
     Arc<Blake3Hasher>,
     Arc<ConcreteVerifier>,
+    Arc<GitWorkspaceStateProvider>,
 >;
 pub type ConcreteQueryService = QueryService<Arc<ConcreteStore>, Arc<Blake3Hasher>, TextProjector>;
 
@@ -186,17 +188,20 @@ fn build_command_service(
     hasher: &Arc<Blake3Hasher>,
     config: Config,
 ) -> Result<ConcreteCommandService, ArlogError> {
+    let untracked_policy = config.effective_git_untracked_policy();
     let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
     let verifier = Arc::new(
         OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
             .with_green_output_max_bytes(config.green_output_max_bytes)?,
     );
-    Ok(CommandService::new(
+    let workspace_state = Arc::new(GitWorkspaceStateProvider::new(root, untracked_policy));
+    Ok(CommandService::with_workspace_state(
         Arc::clone(store),
         Arc::clone(clock),
         redactor,
         Arc::clone(hasher),
         verifier,
+        workspace_state,
     ))
 }
 

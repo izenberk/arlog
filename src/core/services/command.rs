@@ -2,13 +2,15 @@ use zeroize::Zeroizing;
 
 use crate::core::domain::{
     A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
-    EventDetail, HumanDecisionInput, HumanRequestInput, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
-    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS, ProofStage,
-    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
-    SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name, validate_identifier,
+    EventDetail, GitStateBinding, HumanDecisionInput, HumanRequestInput, MAX_EVENT_BYTES,
+    MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
+    ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision,
+    SecurityViolation, SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name,
+    validate_identifier,
 };
 use crate::core::ports::{
-    Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, ProofRunner, Redactor,
+    Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
+    ProofRunner, Redactor, WorkspaceStateProvider,
 };
 use crate::error::ArlogError;
 
@@ -20,15 +22,16 @@ use super::{
 
 const REDACT_MARKER_PREFIX: &str = "[REDACTED:";
 
-pub struct CommandService<S, C, R, H, V> {
+pub struct CommandService<S, C, R, H, V, W = NoopWorkspaceStateProvider> {
     store: S,
     clock: C,
     redactor: R,
     hasher: H,
     verifier: V,
+    workspace_state: W,
 }
 
-impl<S, C, R, H, V> CommandService<S, C, R, H, V>
+impl<S, C, R, H, V> CommandService<S, C, R, H, V, NoopWorkspaceStateProvider>
 where
     S: LedgerStore,
     C: Clock,
@@ -37,12 +40,41 @@ where
     V: ProofRunner,
 {
     pub fn new(store: S, clock: C, redactor: R, hasher: H, verifier: V) -> Self {
+        Self::with_workspace_state(
+            store,
+            clock,
+            redactor,
+            hasher,
+            verifier,
+            NoopWorkspaceStateProvider,
+        )
+    }
+}
+
+impl<S, C, R, H, V, W> CommandService<S, C, R, H, V, W>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+    W: WorkspaceStateProvider,
+{
+    pub fn with_workspace_state(
+        store: S,
+        clock: C,
+        redactor: R,
+        hasher: H,
+        verifier: V,
+        workspace_state: W,
+    ) -> Self {
         Self {
             store,
             clock,
             redactor,
             hasher,
             verifier,
+            workspace_state,
         }
     }
 
@@ -252,6 +284,9 @@ where
         }
 
         let reported_timeout_secs = timeout_override.unwrap_or(DEFAULT_PROOF_TIMEOUT_SECS);
+        // Probe workspace git state strictly outside `.arlog/lock` before running command.
+        let pre_git_state = self.workspace_state.capture_workspace_state()?;
+
         // Execute external command strictly outside `.arlog/lock`.
         let exec_res = self.verifier.execute_proof_with_timeout_override(
             program,
@@ -260,6 +295,13 @@ where
             DEFAULT_PROOF_TIMEOUT_SECS,
             MAX_PROOF_OUTPUT_BYTES,
         );
+        // Probe workspace git state strictly outside `.arlog/lock` after command exits cleanly.
+        let bound_git_state = if matches!(&exec_res, Ok(res) if !res.timed_out) {
+            let post_git_state = self.workspace_state.capture_workspace_state()?;
+            Some(reconcile_proof_git_state(pre_git_state, post_git_state))
+        } else {
+            None
+        };
         let cmd_display = self.format_proof_cmd(program, args);
 
         self.store.with_write_tx(branch, |tx| {
@@ -287,6 +329,7 @@ where
                         duration_ms: Some(res.duration_ms),
                         output_bytes,
                         output_blake3,
+                        git_state: bound_git_state,
                     };
                     self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, detail, "run_proof")
                 }
@@ -423,13 +466,14 @@ where
     }
 }
 
-impl<S, C, R, H, V> CommandPort for CommandService<S, C, R, H, V>
+impl<S, C, R, H, V, W> CommandPort for CommandService<S, C, R, H, V, W>
 where
     S: LedgerStore,
     C: Clock,
     R: Redactor,
     H: Hasher,
     V: ProofRunner,
+    W: WorkspaceStateProvider,
 {
     fn init_workspace(&self) -> Result<(), ArlogError> {
         self.store.init()
@@ -481,6 +525,35 @@ where
         let mut guard = ZeroizeDetailGuard::new(payload);
         validate_branch_name(branch)?;
         validate_identifier("actor", actor)?;
+
+        let needs_git_freshness = actor != VERIFIER_ACTOR
+            && guard
+                .as_ref()
+                .is_some_and(|detail| raw_detail_bytes(detail) <= MAX_RAW_INPUT_BYTES)
+            && matches!(
+                guard.as_ref(),
+                Some(EventDetail::StateUpdate {
+                    status: TaskStatus::Completed,
+                    evidence: Some(
+                        CompletionEvidence::Proof { .. } | CompletionEvidence::ProofSet { .. }
+                    ),
+                    ..
+                })
+            );
+        let current_workspace_state = if needs_git_freshness {
+            let pre_state = self.store.load_state(branch)?;
+            if pre_state.halted {
+                return Err(ArlogError::BranchHalted {
+                    branch: branch.to_owned(),
+                    reason: pre_state
+                        .halt_reason
+                        .unwrap_or_else(|| "branch is halted".to_owned()),
+                });
+            }
+            Some(self.workspace_state.capture_workspace_state()?)
+        } else {
+            None
+        };
 
         self.store.with_write_tx(branch, |tx| {
             let mut state = load_unhalted_state(tx)?;
@@ -577,7 +650,13 @@ where
                 if *status == TaskStatus::Completed
                     && let Some(ev) = evidence
                 {
-                    validate_completion_evidence(tx, &state, task, ev)?;
+                    validate_completion_evidence(
+                        tx,
+                        &state,
+                        task,
+                        ev,
+                        current_workspace_state.as_ref(),
+                    )?;
                 }
             }
 
@@ -1112,11 +1191,162 @@ fn ensure_no_blocking_gate(state: &SessionState, task: &str) -> Result<(), Arlog
     Ok(())
 }
 
+fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> GitStateBinding {
+    if pre == post {
+        return post;
+    }
+    match post {
+        GitStateBinding::Git {
+            head_sha,
+            is_dirty,
+            working_tree_digest,
+            untracked_policy,
+            digest_truncated,
+            ..
+        } => GitStateBinding::Git {
+            head_sha,
+            is_dirty,
+            working_tree_digest,
+            untracked_policy,
+            digest_truncated,
+            mutated_during_proof: true,
+        },
+        GitStateBinding::NotAGitRepo => match pre {
+            GitStateBinding::Git {
+                head_sha,
+                is_dirty,
+                working_tree_digest,
+                untracked_policy,
+                digest_truncated,
+                ..
+            } => GitStateBinding::Git {
+                head_sha,
+                is_dirty,
+                working_tree_digest,
+                untracked_policy,
+                digest_truncated,
+                mutated_during_proof: true,
+            },
+            GitStateBinding::NotAGitRepo => GitStateBinding::NotAGitRepo,
+        },
+    }
+}
+
+fn validate_proof_git_freshness(
+    task: &str,
+    proof_seq: u64,
+    proof_git_state: Option<&GitStateBinding>,
+    current_workspace_state: Option<&GitStateBinding>,
+) -> Result<(), ArlogError> {
+    let Some(proof_binding) = proof_git_state else {
+        // Legacy pre-Slice-15 Proof without git_state remains backward-compatible.
+        return Ok(());
+    };
+    let current = current_workspace_state.ok_or_else(|| ArlogError::WorkspaceStateUnavailable {
+        reason: "current workspace git state was not captured prior to completion".to_owned(),
+    })?;
+
+    match (proof_binding, current) {
+        (GitStateBinding::NotAGitRepo, GitStateBinding::NotAGitRepo) => Ok(()),
+        (GitStateBinding::NotAGitRepo, GitStateBinding::Git { .. }) => {
+            Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason: "workspace became a git repository after non-git proof ran".to_owned(),
+            })
+        }
+        (GitStateBinding::Git { .. }, GitStateBinding::NotAGitRepo) => {
+            Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason: "workspace is no longer a git repository since proof ran".to_owned(),
+            })
+        }
+        (
+            GitStateBinding::Git {
+                mutated_during_proof: true,
+                ..
+            },
+            _,
+        ) => Err(ArlogError::StaleProof {
+            task: task.to_owned(),
+            proof_seq,
+            reason: "workspace mutated while proof was executing".to_owned(),
+        }),
+        (
+            GitStateBinding::Git {
+                digest_truncated: true,
+                ..
+            },
+            _,
+        ) => Err(ArlogError::StaleProof {
+            task: task.to_owned(),
+            proof_seq,
+            reason: "proof working-tree digest was truncated; cannot verify freshness".to_owned(),
+        }),
+        (
+            _,
+            GitStateBinding::Git {
+                digest_truncated: true,
+                ..
+            },
+        ) => Err(ArlogError::StaleProof {
+            task: task.to_owned(),
+            proof_seq,
+            reason: "current workspace working-tree digest is truncated; cannot verify freshness"
+                .to_owned(),
+        }),
+        (
+            GitStateBinding::Git {
+                head_sha: proof_head,
+                is_dirty: proof_dirty,
+                working_tree_digest: proof_digest,
+                untracked_policy: proof_policy,
+                ..
+            },
+            GitStateBinding::Git {
+                head_sha: cur_head,
+                is_dirty: cur_dirty,
+                working_tree_digest: cur_digest,
+                untracked_policy: cur_policy,
+                ..
+            },
+        ) => {
+            if proof_policy != cur_policy {
+                return Err(ArlogError::StaleProof {
+                    task: task.to_owned(),
+                    proof_seq,
+                    reason: format!(
+                        "git untracked policy changed from `{}` to `{}` since proof ran",
+                        proof_policy.as_str(),
+                        cur_policy.as_str()
+                    ),
+                });
+            }
+            if proof_head != cur_head {
+                return Err(ArlogError::StaleProof {
+                    task: task.to_owned(),
+                    proof_seq,
+                    reason: "git HEAD commit changed since proof ran".to_owned(),
+                });
+            }
+            if proof_dirty != cur_dirty || proof_digest != cur_digest {
+                return Err(ArlogError::StaleProof {
+                    task: task.to_owned(),
+                    proof_seq,
+                    reason: "working tree changed since proof ran".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 fn validate_single_green_proof<Tx: LedgerWriteTx>(
     tx: &mut Tx,
     task: &str,
     seq: u64,
-) -> Result<(), ArlogError> {
+) -> Result<Option<GitStateBinding>, ArlogError> {
     let referenced = tx
         .read_event(seq)?
         .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
@@ -1129,6 +1359,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx>(
             exit_code,
             stage,
             verified_by_os,
+            git_state,
             ..
         } => {
             if !*verified_by_os {
@@ -1149,7 +1380,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx>(
                     reason: "proof event task does not match StateUpdate task",
                 });
             }
-            Ok(())
+            Ok(git_state.clone())
         }
         _ => Err(ArlogError::InvalidCompletionEvidence {
             task: task.to_owned(),
@@ -1163,11 +1394,12 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
     state: &SessionState,
     task: &str,
     evidence: &CompletionEvidence,
+    current_workspace_state: Option<&GitStateBinding>,
 ) -> Result<(), ArlogError> {
     evidence.validate_bounds(task)?;
     match evidence {
         CompletionEvidence::Proof { seq } => {
-            validate_single_green_proof(tx, task, *seq)?;
+            let proof_git_state = validate_single_green_proof(tx, task, *seq)?;
 
             let is_latest = state
                 .tasks
@@ -1180,6 +1412,12 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                     reason: "proof is stale or superseded by a newer proof for this task",
                 });
             }
+            validate_proof_git_freshness(
+                task,
+                *seq,
+                proof_git_state.as_ref(),
+                current_workspace_state,
+            )?;
             Ok(())
         }
         CompletionEvidence::ProofSet { seqs } => {
@@ -1202,7 +1440,13 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                         reason: "proof in proof_set predates a failed proof for this task",
                     });
                 }
-                validate_single_green_proof(tx, task, seq)?;
+                let proof_git_state = validate_single_green_proof(tx, task, seq)?;
+                validate_proof_git_freshness(
+                    task,
+                    seq,
+                    proof_git_state.as_ref(),
+                    current_workspace_state,
+                )?;
             }
             Ok(())
         }
@@ -1259,6 +1503,10 @@ struct ZeroizeDetailGuard(Option<EventDetail>);
 impl ZeroizeDetailGuard {
     fn new(detail: EventDetail) -> Self {
         Self(Some(detail))
+    }
+
+    fn as_ref(&self) -> Option<&EventDetail> {
+        self.0.as_ref()
     }
 
     fn as_mut(&mut self) -> Option<&mut EventDetail> {

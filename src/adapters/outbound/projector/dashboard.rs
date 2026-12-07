@@ -5,8 +5,9 @@ use crate::core::domain::{CompletionEvidence, ProofStage, SessionState};
 use super::sanitize::sanitize_single_line;
 use super::{
     MAX_DASHBOARD_COMPLETED_TASKS, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
-    VerificationBadge, a2h_intent_str, authority_tier_str, proof_stage_str, security_violation_str,
-    short_hash, sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
+    VerificationBadge, a2h_intent_str, authority_tier_str, format_git_binding_token,
+    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, task_status_str,
+    verification_badge, windowed_tasks,
 };
 
 pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -> String {
@@ -238,6 +239,11 @@ fn format_proof_summary(
     record: &crate::core::domain::TaskRecord,
     badge: VerificationBadge,
 ) -> String {
+    let git_suffix = record
+        .latest_proof_git
+        .as_ref()
+        .map(|g| format!(" [{}]", format_git_binding_token(g)))
+        .unwrap_or_default();
     match (
         badge,
         &record.completion_evidence,
@@ -262,12 +268,12 @@ fn format_proof_summary(
                 let extra = seqs.len().saturating_sub(MAX_PROOF_SET_SEQS);
                 let _ = write!(joined, ", ... (+{extra} more)");
             }
-            format!("OS-VERIFIED GREEN (proof_set: {joined})")
+            format!("OS-VERIFIED GREEN (proof_set: {joined}){git_suffix}")
         }
         (VerificationBadge::Proven, _, Some(seq), Some(ProofStage::Green))
             if record.latest_proof_verified =>
         {
-            format!("OS-VERIFIED GREEN (#{seq})")
+            format!("OS-VERIFIED GREEN (#{seq}){git_suffix}")
         }
         (_, _, Some(seq), Some(stage)) => {
             let prefix = if record.latest_proof_verified {
@@ -275,7 +281,7 @@ fn format_proof_summary(
             } else {
                 ""
             };
-            format!("{prefix}{} (#{seq})", proof_stage_str(stage))
+            format!("{prefix}{} (#{seq}){git_suffix}", proof_stage_str(stage))
         }
         _ => "NONE".to_owned(),
     }

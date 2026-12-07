@@ -3,8 +3,8 @@ use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
     MAX_ARTIFACT_PATH_BYTES, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
-    MAX_PROOF_SET_SEQS, MAX_STATE_UPDATE_ARTIFACTS, SCHEMA_VERSION_V1, validate_branch_name,
-    validate_identifier,
+    MAX_PROOF_SET_SEQS, MAX_STATE_UPDATE_ARTIFACTS, SCHEMA_VERSION_V1, is_lowercase_hex,
+    validate_branch_name, validate_identifier,
 };
 use crate::error::ArlogError;
 
@@ -70,6 +70,8 @@ pub enum EventDetail {
         output_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_blake3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_state: Option<GitStateBinding>,
     },
     StateUpdate {
         task: String,
@@ -132,6 +134,71 @@ pub enum SecurityViolation {
     HumanDecisionOverrideAttempt,
     PayloadLimitExceeded,
     TornTailRecovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UntrackedPolicy {
+    #[default]
+    IncludeContent,
+    NamesOnly,
+    Ignore,
+}
+
+impl UntrackedPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IncludeContent => "include_content",
+            Self::NamesOnly => "names_only",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitStateBinding {
+    Git {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        is_dirty: bool,
+        working_tree_digest: String,
+        untracked_policy: UntrackedPolicy,
+        #[serde(default, skip_serializing_if = "is_false")]
+        digest_truncated: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mutated_during_proof: bool,
+    },
+    NotAGitRepo,
+}
+
+impl GitStateBinding {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        match self {
+            Self::NotAGitRepo => Ok(()),
+            Self::Git {
+                head_sha,
+                working_tree_digest,
+                ..
+            } => {
+                if let Some(sha) = head_sha
+                    && !((sha.len() == 40 || sha.len() == 64) && is_lowercase_hex(sha))
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "git_state.head_sha",
+                        reason: "must be a 40- or 64-character lowercase hexadecimal commit SHA",
+                    });
+                }
+                if working_tree_digest.len() != 64 || !is_lowercase_hex(working_tree_digest) {
+                    return Err(ArlogError::InvalidInput {
+                        field: "git_state.working_tree_digest",
+                        reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +367,7 @@ impl EventDetail {
                 task,
                 output_snippet,
                 output_blake3,
+                git_state,
                 ..
             } => {
                 validate_identifier("task", task)?;
@@ -310,13 +378,15 @@ impl EventDetail {
                     });
                 }
                 if let Some(hex) = output_blake3
-                    && (hex.len() != 64
-                        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                    && (hex.len() != 64 || !is_lowercase_hex(hex))
                 {
                     return Err(ArlogError::InvalidInput {
                         field: "output_blake3",
                         reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
                     });
+                }
+                if let Some(binding) = git_state {
+                    binding.validate()?;
                 }
                 Ok(())
             }

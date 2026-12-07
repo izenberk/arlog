@@ -37,6 +37,20 @@ pub const MIN_TZ_OFFSET_SECS: i32 = -43_200; // -12:00
 pub const MAX_TZ_OFFSET_SECS: i32 = 50_400; // +14:00
 pub const MAX_TZ_STRING_BYTES: usize = 6;
 
+pub const GIT_PROBE_TIMEOUT_SECS: u64 = 5;
+pub const MAX_GIT_STDOUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub const MAX_GIT_STDERR_BYTES: usize = 65_536; // 64 KiB
+pub const MAX_GIT_HASH_FILES: usize = 1_000;
+pub const MAX_GIT_HASH_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_GIT_HASH_TOTAL_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_MCP_REMEDIATION_BYTES: usize = 256;
+
+pub fn is_lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn validate_green_output_max_bytes(max_bytes: usize) -> Result<(), ArlogError> {
     if max_bytes == 0 || (MIN_GREEN_OUTPUT_MAX_BYTES..=MAX_PROOF_OUTPUT_BYTES).contains(&max_bytes)
     {

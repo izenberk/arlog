@@ -312,6 +312,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         duration_ms: None,
         output_bytes: None,
         output_blake3: None,
+        git_state: None,
     };
     redactor.sanitize_payload(&mut proof);
     assert_eq!(
@@ -326,6 +327,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             duration_ms: None,
             output_bytes: None,
             output_blake3: None,
+            git_state: None,
         }
     );
 

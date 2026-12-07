@@ -16,6 +16,7 @@ fn default_task_record() -> TaskRecord {
         latest_proof_seq: None,
         latest_proof_stage: None,
         latest_proof_verified: false,
+        latest_proof_git: None,
         latest_rationale_seq: None,
         modified_files: Vec::new(),
         attempts: 0,
@@ -46,6 +47,7 @@ impl SessionState {
                 exit_code,
                 stage,
                 verified_by_os,
+                git_state,
                 ..
             } => {
                 let record = self
@@ -55,6 +57,7 @@ impl SessionState {
                 record.latest_proof_seq = Some(event.seq);
                 record.latest_proof_stage = Some(*stage);
                 record.latest_proof_verified = *verified_by_os && *exit_code == 0;
+                record.latest_proof_git = git_state.clone();
                 record.attempts = record.attempts.saturating_add(1);
                 if *stage == ProofStage::Red || *exit_code != 0 {
                     record.failed_proofs = record.failed_proofs.saturating_add(1);

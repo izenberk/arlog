@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use crate::core::domain::{BranchMeta, Event, EventDetail, ProofExecutionResult, SessionState};
+use crate::core::domain::{
+    BranchMeta, Event, EventDetail, GitStateBinding, ProofExecutionResult, SessionState,
+};
 use crate::error::ArlogError;
 
 pub trait LedgerWriteTx {
@@ -107,6 +109,19 @@ pub trait ProofRunner {
             timeout_override.unwrap_or(default_timeout_secs),
             max_output_bytes,
         )
+    }
+}
+
+pub trait WorkspaceStateProvider {
+    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopWorkspaceStateProvider;
+
+impl WorkspaceStateProvider for NoopWorkspaceStateProvider {
+    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
+        Ok(GitStateBinding::NotAGitRepo)
     }
 }
 
@@ -361,5 +376,17 @@ impl<T: ProofRunner + ?Sized> ProofRunner for Arc<T> {
             default_timeout_secs,
             max_output_bytes,
         )
+    }
+}
+
+impl<T: WorkspaceStateProvider + ?Sized> WorkspaceStateProvider for &T {
+    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
+        (**self).capture_workspace_state()
+    }
+}
+
+impl<T: WorkspaceStateProvider + ?Sized> WorkspaceStateProvider for Arc<T> {
+    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
+        (**self).capture_workspace_state()
     }
 }
