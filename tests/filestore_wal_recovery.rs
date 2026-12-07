@@ -49,6 +49,7 @@ fn append_intent(
             session: tx.session_id().to_owned(),
             branch: tx.branch().to_owned(),
             actor: "dev".to_owned(),
+            model_id: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -387,6 +388,7 @@ fn o7_cow_fork_ancestry_isolation_and_cycle_guard() {
     let (session_id, _) = store.active_session_and_branch().expect("active");
     let fork_meta = BranchMeta {
         session_id,
+        parent_session: None,
         branch: "fix-retry".to_owned(),
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(3),
@@ -559,6 +561,7 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             session: tx.session_id().to_owned(),
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
+            model_id: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -585,6 +588,7 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             session: tx.session_id().to_owned(),
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
+            model_id: None,
             prev_hash: "wrong-prev-hash".to_owned(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -611,6 +615,7 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             session: tx.session_id().to_owned(),
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
+            model_id: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -733,6 +738,7 @@ fn rt_high4_create_fork_validates_parent_anchor_and_leaves_no_orphan() {
     // Bogus anchor_hash must fail before creating the branch directory.
     let bad_meta = BranchMeta {
         session_id,
+        parent_session: None,
         branch: "bad-fork".to_owned(),
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(1),

@@ -309,6 +309,7 @@ impl LedgerStore for MemStore {
             MemBranch {
                 meta: BranchMeta {
                     session_id: sid.clone(),
+                    parent_session: None,
                     branch: "main".to_owned(),
                     parent_branch: None,
                     fork_seq: None,

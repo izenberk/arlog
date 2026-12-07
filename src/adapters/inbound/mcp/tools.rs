@@ -61,10 +61,22 @@ enum AppendEventKind {
 struct AppendEventArgs {
     branch: Option<String>,
     actor: Option<String>,
+    model_id: Option<String>,
     #[serde(rename = "type")]
     event_type: AppendEventKind,
     #[allow(dead_code)]
     payload: IgnoredAny,
+}
+
+impl Drop for AppendEventArgs {
+    fn drop(&mut self) {
+        if let Some(a) = &mut self.actor {
+            a.zeroize();
+        }
+        if let Some(m) = &mut self.model_id {
+            m.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +209,7 @@ impl Drop for RunProofSuiteArgs {
 struct RequestHumanArgs {
     branch: Option<String>,
     actor: Option<String>,
+    model_id: Option<String>,
     request_id: String,
     task: String,
     intent: A2HIntent,
@@ -208,6 +221,12 @@ struct RequestHumanArgs {
 
 impl Drop for RequestHumanArgs {
     fn drop(&mut self) {
+        if let Some(a) = &mut self.actor {
+            a.zeroize();
+        }
+        if let Some(m) = &mut self.model_id {
+            m.zeroize();
+        }
         self.question.zeroize();
         for opt in &mut self.options {
             opt.zeroize();
@@ -220,6 +239,7 @@ impl Drop for RequestHumanArgs {
 struct RecordDecisionArgs {
     branch: Option<String>,
     actor: Option<String>,
+    model_id: Option<String>,
     request_id: Option<String>,
     task: Option<String>,
     decision: String,
@@ -228,6 +248,12 @@ struct RecordDecisionArgs {
 
 impl Drop for RecordDecisionArgs {
     fn drop(&mut self) {
+        if let Some(a) = &mut self.actor {
+            a.zeroize();
+        }
+        if let Some(m) = &mut self.model_id {
+            m.zeroize();
+        }
         self.decision.zeroize();
         self.rationale.zeroize();
     }
@@ -251,6 +277,7 @@ pub fn dispatch_tool_call(
     tool_name: &str,
     raw_arguments: Option<&Value>,
     default_actor: &str,
+    default_model_id: Option<&str>,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
@@ -267,12 +294,16 @@ pub fn dispatch_tool_call(
     match tool_name {
         "arlog_get_state" => handle_get_state(args_val, active_branch, rt),
         "arlog_get_recent_events" => handle_get_recent_events(args_val, active_branch, rt),
-        "arlog_append_event" => handle_append_event(args_val, default_actor, active_branch, rt),
+        "arlog_append_event" => {
+            handle_append_event(args_val, default_actor, default_model_id, active_branch, rt)
+        }
         "arlog_run_proof" => handle_run_proof(args_val, active_branch, rt),
         "arlog_run_proof_suite" => handle_run_proof_suite(args_val, active_branch, rt),
-        "arlog_request_human" => handle_request_human(args_val, default_actor, active_branch, rt),
+        "arlog_request_human" => {
+            handle_request_human(args_val, default_actor, default_model_id, active_branch, rt)
+        }
         "arlog_record_decision" => {
-            handle_record_decision(args_val, default_actor, active_branch, rt)
+            handle_record_decision(args_val, default_actor, default_model_id, active_branch, rt)
         }
         "arlog_verify_chain" => handle_verify_chain(args_val, active_branch, rt),
         "arlog_get_branch_state" => handle_get_branch_state(args_val, active_branch, rt),
@@ -368,6 +399,7 @@ fn handle_get_recent_events(
 fn handle_append_event(
     raw: &Value,
     default_actor: &str,
+    default_model_id: Option<&str>,
     active_branch: &str,
     rt: &WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
@@ -384,6 +416,7 @@ fn handle_append_event(
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
     let actor = args.actor.as_deref().unwrap_or(default_actor);
+    let model_id = args.model_id.as_deref().or(default_model_id);
 
     let detail = match args.event_type {
         AppendEventKind::Rationale => {
@@ -439,10 +472,13 @@ fn handle_append_event(
         }
     };
 
-    match rt
-        .command
-        .append_event(branch, actor, AuthorityTier::AgentRecorded, detail)
-    {
+    match rt.command.append_event_with_model(
+        branch,
+        actor,
+        model_id,
+        AuthorityTier::AgentRecorded,
+        detail,
+    ) {
         Ok(event) => encode_json_result(&event, "serialize appended event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -516,6 +552,7 @@ fn handle_run_proof_suite(
 fn handle_request_human(
     raw: &Value,
     default_actor: &str,
+    default_model_id: Option<&str>,
     active_branch: &str,
     rt: &WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
@@ -525,6 +562,7 @@ fn handle_request_human(
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
     let actor = args.actor.as_deref().unwrap_or(default_actor);
+    let model_id = args.model_id.as_deref().or(default_model_id);
     let blocking = args.blocking.unwrap_or(matches!(
         args.intent,
         A2HIntent::Authorize | A2HIntent::Escalate
@@ -545,7 +583,10 @@ fn handle_request_human(
         blocking,
     };
 
-    match rt.command.request_human(branch, actor, input) {
+    match rt
+        .command
+        .request_human_with_model(branch, actor, model_id, input)
+    {
         Ok(event) => encode_json_result(&event, "serialize human request event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -554,6 +595,7 @@ fn handle_request_human(
 fn handle_record_decision(
     raw: &Value,
     default_actor: &str,
+    default_model_id: Option<&str>,
     active_branch: &str,
     rt: &WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
@@ -563,6 +605,7 @@ fn handle_record_decision(
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
     let actor = args.actor.as_deref().unwrap_or(default_actor);
+    let model_id = args.model_id.as_deref().or(default_model_id);
 
     // Strictly hardcode Tier 1 AgentRecorded — never allow waiver or superseding via MCP.
     let input = HumanDecisionInput {
@@ -575,7 +618,10 @@ fn handle_record_decision(
         is_proof_waiver: false,
     };
 
-    match rt.command.record_human_decision(branch, actor, input) {
+    match rt
+        .command
+        .record_human_decision_with_model(branch, actor, model_id, input)
+    {
         Ok(event) => encode_json_result(&event, "serialize decision event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -679,6 +725,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "branch": { "type": "string" },
                         "actor": { "type": "string" },
+                        "model_id": { "type": "string" },
                         "type": { "type": "string", "enum": ["rationale", "tool_call", "file_diff", "state_update"] },
                         "payload": { "type": "object" }
                     }
@@ -727,6 +774,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "branch": { "type": "string" },
                         "actor": { "type": "string" },
+                        "model_id": { "type": "string" },
                         "request_id": { "type": "string" },
                         "task": { "type": "string" },
                         "intent": { "type": "string", "enum": ["INFORM", "COLLECT", "AUTHORIZE", "ESCALATE"] },
@@ -750,6 +798,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "branch": { "type": "string" },
                         "actor": { "type": "string" },
+                        "model_id": { "type": "string" },
                         "request_id": { "type": "string" },
                         "task": { "type": "string" },
                         "decision": { "type": "string" },

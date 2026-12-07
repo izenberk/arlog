@@ -85,7 +85,13 @@ where
             });
         }
         let events = self.store.read_all(branch)?;
-        replay_state_until(branch, &events, target_seq, &self.hasher)
+        let mut replayed = replay_state_until(branch, &events, target_seq, &self.hasher)?;
+        if let Ok(current) = self.store.load_state(branch)
+            && current.session_id == replayed.session_id
+        {
+            replayed.parent_session = current.parent_session;
+        }
+        Ok(replayed)
     }
 
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {

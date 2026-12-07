@@ -21,11 +21,12 @@ use crate::adapters::outbound::filestore::segments::{
     append_line_with_rotation, segment_path_for_index,
 };
 use crate::core::domain::{
-    BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS, SCHEMA_VERSION_V1,
-    SessionState, validate_branch_name, validate_identifier, validate_serialized_event_size,
-    validate_session_id,
+    BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS,
+    MAX_SESSIONS_PER_UTC_DAY, SCHEMA_VERSION_V1, SessionState, validate_branch_name,
+    validate_identifier, validate_serialized_event_size, validate_session_id,
 };
 use crate::core::ports::{Clock, Hasher, LedgerStore, LedgerWriteTx};
+use crate::core::services::plan_session_rollover;
 use crate::error::ArlogError;
 
 pub const ARLOG_DIR_NAME: &str = ".arlog";
@@ -46,6 +47,18 @@ pub struct HeadPointer {
     pub schema_version: u16,
     pub session_id: String,
     pub default_branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRolloverResult {
+    pub new_session_id: String,
+    pub parent_session: String,
+    pub source_branch: String,
+    pub carried_tasks: usize,
+    pub carried_gates: usize,
+    pub carried_decisions: usize,
+    pub carried_goal: bool,
+    pub events_written: usize,
 }
 
 pub struct FileStore<H, C> {
@@ -155,6 +168,250 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         config.validate()?;
         let (_guard, _, _) = self.lock_and_load_workspace(true)?;
         atomic_write_json(&self.config_path(), config, "save workspace config")
+    }
+
+    /// Atomically reads, mutates, validates, and writes `.arlog/config.json`
+    /// under a single exclusive `.arlog/lock` acquisition.
+    pub fn update_config<F, R>(&self, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(&mut Config) -> Result<R, ArlogError>,
+    {
+        let (_guard, _, mut config) = self.lock_and_load_workspace(true)?;
+        let out = f(&mut config)?;
+        config.validate()?;
+        atomic_write_json(&self.config_path(), &config, "save workspace config")?;
+        Ok(out)
+    }
+
+    pub fn init_with_config(&self, config: &Config) -> Result<(), ArlogError> {
+        config.validate()?;
+        if self.head_path().is_file() {
+            return Err(ArlogError::AlreadyInitialized);
+        }
+
+        fs::create_dir_all(&self.arlog_dir).map_err(|source| ArlogError::Io {
+            context: "create .arlog directory",
+            source,
+        })?;
+
+        let _guard = FileLockGuard::acquire_exclusive(&self.lock_path(), config.lock_timeout_secs)?;
+
+        if self.head_path().is_file() {
+            return Err(ArlogError::AlreadyInitialized);
+        }
+
+        let session_id = self.derive_initial_session_id();
+        validate_session_id(&session_id)?;
+        let main_dir = self.branch_dir(&session_id, DEFAULT_BRANCH);
+        fs::create_dir_all(self.quarantine_dir()).map_err(|source| ArlogError::Io {
+            context: "create quarantine directory",
+            source,
+        })?;
+        fs::create_dir_all(&main_dir).map_err(|source| ArlogError::Io {
+            context: "create main branch directory",
+            source,
+        })?;
+
+        let meta = BranchMeta {
+            session_id: session_id.clone(),
+            parent_session: None,
+            branch: DEFAULT_BRANCH.to_owned(),
+            parent_branch: None,
+            fork_seq: None,
+            anchor_hash: GENESIS_HASH.to_owned(),
+        };
+        let state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
+
+        atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write main meta")?;
+        atomic_write_json(&main_dir.join(STATE_FILE_NAME), &state, "write main state")?;
+        let seg = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(segment_path_for_index(&main_dir, 1))
+            .map_err(|source| ArlogError::Io {
+                context: "create main events.jsonl",
+                source,
+            })?;
+        seg.sync_all().map_err(|source| ArlogError::Io {
+            context: "sync main events.jsonl",
+            source,
+        })?;
+        sync_dir(&main_dir)?;
+
+        atomic_write_json(&self.config_path(), config, "write workspace config")?;
+        let head = HeadPointer {
+            schema_version: SCHEMA_VERSION_V1,
+            session_id,
+            default_branch: DEFAULT_BRANCH.to_owned(),
+        };
+        atomic_write_json(&self.head_path(), &head, "write HEAD pointer")
+    }
+
+    /// Creates a new genesis-anchored session (`YYYY-MM-DD-NNN`) with `parent_session`
+    /// metadata and optional event-seeded carryover, swapping `.arlog/HEAD` atomically
+    /// under exclusive workspace lock.
+    pub fn rollover_session(
+        &self,
+        source_branch: &str,
+        carry_open: bool,
+        actor: &str,
+    ) -> Result<SessionRolloverResult, ArlogError> {
+        validate_branch_name(source_branch)?;
+        validate_identifier("actor", actor)?;
+        let (_guard, head, config) = self.lock_and_load_workspace(true)?;
+
+        let source_branches_root = self.branches_root(&head.session_id);
+        let source_dir = source_branches_root.join(source_branch);
+        if !source_dir.is_dir() {
+            return Err(ArlogError::BranchNotFound {
+                branch: source_branch.to_owned(),
+            });
+        }
+
+        let (source_state, _) = read_branch_overlay(&source_dir, &self.hasher)?;
+        if source_state.halted {
+            return Err(ArlogError::BranchHalted {
+                branch: source_state.branch,
+                reason: source_state
+                    .halt_reason
+                    .unwrap_or_else(|| "branch is halted".to_owned()),
+            });
+        }
+        let source_events = read_full_chain(&source_branches_root, source_branch, &self.hasher)?;
+
+        let new_session_id = self.allocate_next_session_id(&head.session_id)?;
+        let plan = plan_session_rollover(
+            &source_state,
+            &source_events,
+            &new_session_id,
+            carry_open,
+            actor,
+            &self.clock,
+            &self.hasher,
+        )?;
+
+        let sessions_root = self.arlog_dir.join(SESSIONS_DIR_NAME);
+        let new_session_dir = sessions_root.join(&new_session_id);
+        fs::create_dir(&new_session_dir).map_err(|source| ArlogError::Io {
+            context: "create rolled session directory",
+            source,
+        })?;
+
+        let write_result = (|| -> Result<(), ArlogError> {
+            let branches_root = new_session_dir.join(BRANCHES_DIR_NAME);
+            let main_dir = branches_root.join(DEFAULT_BRANCH);
+            fs::create_dir_all(&main_dir).map_err(|source| ArlogError::Io {
+                context: "create rolled main branch directory",
+                source,
+            })?;
+
+            let meta = BranchMeta {
+                session_id: new_session_id.clone(),
+                parent_session: Some(head.session_id.clone()),
+                branch: DEFAULT_BRANCH.to_owned(),
+                parent_branch: None,
+                fork_seq: None,
+                anchor_hash: GENESIS_HASH.to_owned(),
+            };
+            atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write rolled meta")?;
+            let seg = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(segment_path_for_index(&main_dir, 1))
+                .map_err(|source| ArlogError::Io {
+                    context: "create rolled events.jsonl",
+                    source,
+                })?;
+            seg.sync_all().map_err(|source| ArlogError::Io {
+                context: "sync rolled events.jsonl",
+                source,
+            })?;
+
+            for (_ev, serialized) in &plan.events {
+                append_line_with_rotation(&main_dir, serialized, config.log_rotation_bytes)?;
+            }
+
+            atomic_write_json(
+                &main_dir.join(STATE_FILE_NAME),
+                &plan.final_state,
+                "write rolled state",
+            )?;
+            sync_dir(&main_dir)?;
+            sync_dir(&branches_root)?;
+            sync_dir(&new_session_dir)?;
+            sync_dir(&sessions_root)?;
+
+            let new_head = HeadPointer {
+                schema_version: SCHEMA_VERSION_V1,
+                session_id: new_session_id.clone(),
+                default_branch: DEFAULT_BRANCH.to_owned(),
+            };
+            atomic_write_json(&self.head_path(), &new_head, "swap HEAD pointer")
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_dir_all(&new_session_dir);
+        }
+        write_result?;
+
+        Ok(SessionRolloverResult {
+            new_session_id,
+            parent_session: head.session_id,
+            source_branch: source_branch.to_owned(),
+            carried_tasks: plan.carried_tasks,
+            carried_gates: plan.carried_gates,
+            carried_decisions: plan.carried_decisions,
+            carried_goal: plan.carried_goal,
+            events_written: plan.events.len(),
+        })
+    }
+
+    fn allocate_next_session_id(&self, active_session_id: &str) -> Result<String, ArlogError> {
+        let ts = self.clock.utc_rfc3339();
+        let date_prefix = ts.get(..10).unwrap_or("session");
+        let prefix = format!("{date_prefix}-");
+
+        let mut max_num: u16 = 0;
+        let parse_suffix = |name: &str| -> Option<u16> {
+            let rest = name.strip_prefix(&prefix)?;
+            if rest.len() != 3 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rest.parse::<u16>().ok()
+        };
+
+        if let Some(n) = parse_suffix(active_session_id) {
+            max_num = max_num.max(n);
+        }
+
+        let sessions_root = self.arlog_dir.join(SESSIONS_DIR_NAME);
+        if sessions_root.is_dir() {
+            for entry in fs::read_dir(&sessions_root).map_err(|source| ArlogError::Io {
+                context: "scan sessions directory",
+                source,
+            })? {
+                let entry = entry.map_err(|source| ArlogError::Io {
+                    context: "read session entry",
+                    source,
+                })?;
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(n) = parse_suffix(name)
+                {
+                    max_num = max_num.max(n);
+                }
+            }
+        }
+
+        let next_num = max_num.saturating_add(1);
+        if next_num > MAX_SESSIONS_PER_UTC_DAY {
+            return Err(ArlogError::InvalidInput {
+                field: "session_id",
+                reason: "exceeded maximum of 999 sessions for current UTC date",
+            });
+        }
+        let candidate = format!("{date_prefix}-{next_num:03}");
+        validate_session_id(&candidate)?;
+        Ok(candidate)
     }
 
     pub fn write_session_markdown(
@@ -438,66 +695,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         Self: 'a;
 
     fn init(&self) -> Result<(), ArlogError> {
-        if self.head_path().is_file() {
-            return Err(ArlogError::AlreadyInitialized);
-        }
-
-        fs::create_dir_all(&self.arlog_dir).map_err(|source| ArlogError::Io {
-            context: "create .arlog directory",
-            source,
-        })?;
-
-        let config = Config::default();
-        let _guard = FileLockGuard::acquire_exclusive(&self.lock_path(), config.lock_timeout_secs)?;
-
-        if self.head_path().is_file() {
-            return Err(ArlogError::AlreadyInitialized);
-        }
-
-        let session_id = self.derive_initial_session_id();
-        validate_session_id(&session_id)?;
-        let main_dir = self.branch_dir(&session_id, DEFAULT_BRANCH);
-        fs::create_dir_all(self.quarantine_dir()).map_err(|source| ArlogError::Io {
-            context: "create quarantine directory",
-            source,
-        })?;
-        fs::create_dir_all(&main_dir).map_err(|source| ArlogError::Io {
-            context: "create main branch directory",
-            source,
-        })?;
-
-        let meta = BranchMeta {
-            session_id: session_id.clone(),
-            branch: DEFAULT_BRANCH.to_owned(),
-            parent_branch: None,
-            fork_seq: None,
-            anchor_hash: GENESIS_HASH.to_owned(),
-        };
-        let state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
-
-        atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write main meta")?;
-        atomic_write_json(&main_dir.join(STATE_FILE_NAME), &state, "write main state")?;
-        let seg = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(segment_path_for_index(&main_dir, 1))
-            .map_err(|source| ArlogError::Io {
-                context: "create main events.jsonl",
-                source,
-            })?;
-        seg.sync_all().map_err(|source| ArlogError::Io {
-            context: "sync main events.jsonl",
-            source,
-        })?;
-        sync_dir(&main_dir)?;
-
-        atomic_write_json(&self.config_path(), &config, "write default config")?;
-        let head = HeadPointer {
-            schema_version: SCHEMA_VERSION_V1,
-            session_id,
-            default_branch: DEFAULT_BRANCH.to_owned(),
-        };
-        atomic_write_json(&self.head_path(), &head, "write HEAD pointer")
+        self.init_with_config(&Config::default())
     }
 
     fn with_write_tx<F, R>(&self, branch: &str, f: F) -> Result<R, ArlogError>

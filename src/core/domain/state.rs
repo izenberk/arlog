@@ -43,6 +43,8 @@ const FORBIDDEN_SHELL_WRAPPERS: &[&str] = &[
 pub struct SessionState {
     pub schema_version: u16,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
     pub branch: String,
     pub parent_branch: Option<String>,
     pub fork_seq: Option<u64>,
@@ -60,9 +62,18 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn new_root(session_id: impl Into<String>, branch: impl Into<String>) -> Self {
+        Self::new_session_root(session_id, branch, None)
+    }
+
+    pub fn new_session_root(
+        session_id: impl Into<String>,
+        branch: impl Into<String>,
+        parent_session: Option<String>,
+    ) -> Self {
         Self {
             schema_version: SCHEMA_VERSION_V1,
             session_id: session_id.into(),
+            parent_session,
             branch: branch.into(),
             parent_branch: None,
             fork_seq: None,
@@ -81,6 +92,9 @@ impl SessionState {
 
     pub fn from_fork(meta: &BranchMeta, base_state: &Self) -> Result<Self, ArlogError> {
         validate_identifier("session_id", &meta.session_id)?;
+        if let Some(parent_session) = &meta.parent_session {
+            validate_identifier("parent_session", parent_session)?;
+        }
         validate_branch_name(&meta.branch)?;
         validate_identifier("anchor_hash", &meta.anchor_hash)?;
         let fork_seq = meta.fork_seq.ok_or(ArlogError::InvalidInput {
@@ -103,6 +117,10 @@ impl SessionState {
         Ok(Self {
             schema_version: SCHEMA_VERSION_V1,
             session_id: meta.session_id.clone(),
+            parent_session: meta
+                .parent_session
+                .clone()
+                .or_else(|| base_state.parent_session.clone()),
             branch: meta.branch.clone(),
             parent_branch: meta.parent_branch.clone(),
             fork_seq: Some(fork_seq),
@@ -205,6 +223,8 @@ impl SaeRateWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchMeta {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
     pub branch: String,
     pub parent_branch: Option<String>,
     pub fork_seq: Option<u64>,

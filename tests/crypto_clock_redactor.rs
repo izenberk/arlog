@@ -22,6 +22,7 @@ fn sample_event() -> Event {
         session: "2026-10-21-001".to_owned(),
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "dev".to_owned(),
+        model_id: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail: EventDetail::Intent {

@@ -3,10 +3,12 @@ use crate::core::domain::MAX_EVENT_BYTES;
 pub mod command;
 pub mod query;
 pub mod replay;
+pub mod session;
 
 pub use command::CommandService;
 pub use query::QueryService;
 pub use replay::{replay_state_until, verify_event_chain};
+pub use session::{RolloverPlan, plan_session_rollover};
 
 pub const DEFAULT_GOAL_ACTOR: &str = "dev";
 pub const MAX_RECENT_EVENTS_LIMIT: usize = 1_000;

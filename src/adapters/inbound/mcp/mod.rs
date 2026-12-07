@@ -22,6 +22,13 @@ pub const ERR_INVALID_PARAMS: i32 = -32602;
 pub const ERR_INTERNAL: i32 = -32603;
 pub const ERR_NOT_INITIALIZED: i32 = -32002;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct McpServerConfig {
+    pub tz_override: Option<i32>,
+    pub default_actor: Option<String>,
+    pub default_model_id: Option<String>,
+}
+
 pub fn serve_mcp<R, WOut, WErr>(
     workspace_root: PathBuf,
     initial_branch: Option<&str>,
@@ -34,7 +41,14 @@ where
     WOut: Write,
     WErr: Write,
 {
-    serve_mcp_with_tz(workspace_root, initial_branch, None, stdin, stdout, stderr)
+    serve_mcp_with_config(
+        workspace_root,
+        initial_branch,
+        McpServerConfig::default(),
+        stdin,
+        stdout,
+        stderr,
+    )
 }
 
 pub fn serve_mcp_with_tz<R, WOut, WErr>(
@@ -50,10 +64,37 @@ where
     WOut: Write,
     WErr: Write,
 {
-    server::run_server_with_tz(
+    serve_mcp_with_config(
         workspace_root,
         initial_branch,
-        tz_override,
+        McpServerConfig {
+            tz_override,
+            default_actor: None,
+            default_model_id: None,
+        },
+        stdin,
+        stdout,
+        stderr,
+    )
+}
+
+pub fn serve_mcp_with_config<R, WOut, WErr>(
+    workspace_root: PathBuf,
+    initial_branch: Option<&str>,
+    config: McpServerConfig,
+    stdin: R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8
+where
+    R: BufRead,
+    WOut: Write,
+    WErr: Write,
+{
+    server::run_server_with_config(
+        workspace_root,
+        initial_branch,
+        config,
         stdin,
         stdout,
         stderr,

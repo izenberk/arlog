@@ -44,6 +44,26 @@ pub const MAX_GIT_HASH_FILES: usize = 1_000;
 pub const MAX_GIT_HASH_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_GIT_HASH_TOTAL_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_MCP_REMEDIATION_BYTES: usize = 256;
+pub const MAX_SESSIONS_PER_UTC_DAY: u16 = 999;
+pub const MAX_EMBEDDED_SKILL_BYTES: usize = 32_768;
+pub const MAX_MCP_INSTRUCTIONS_BYTES: usize = 2_048;
+
+pub fn validate_model_id(value: &str) -> Result<(), ArlogError> {
+    if value.trim().is_empty() {
+        return Err(ArlogError::InvalidInput {
+            field: "model_id",
+            reason: "must not be empty or whitespace-only",
+        });
+    }
+    validate_identifier("model_id", value)?;
+    if value.trim() == VERIFIER_ACTOR {
+        return Err(ArlogError::InvalidInput {
+            field: "model_id",
+            reason: "must not impersonate arlog-verifier",
+        });
+    }
+    Ok(())
+}
 
 pub fn is_lowercase_hex(value: &str) -> bool {
     value

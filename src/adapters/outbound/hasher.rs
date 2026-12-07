@@ -35,6 +35,11 @@ impl Blake3Hasher {
             })?;
         feed_len_prefixed(&mut hasher, &detail_bytes);
 
+        if let Some(model_id) = &event.model_id {
+            hasher.update(b"model_id\0");
+            feed_len_prefixed(&mut hasher, model_id.as_bytes());
+        }
+
         Ok(hasher.finalize())
     }
 }

@@ -266,8 +266,19 @@ impl TextProjector {
             }
         };
 
+        let model_part = event
+            .model_id
+            .as_deref()
+            .map(|m| {
+                format!(
+                    " model={}",
+                    sanitize_single_line(m, MAX_IDENTIFIER_DISPLAY_BYTES)
+                )
+            })
+            .unwrap_or_default();
+
         format!(
-            "#{} [{ts}] [{branch}] ({actor}) {kind}: {detail_summary}",
+            "#{} [{ts}] [{branch}] ({actor}{model_part}) {kind}: {detail_summary}",
             event.seq
         )
     }

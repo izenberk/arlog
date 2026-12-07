@@ -6,7 +6,7 @@ use crate::core::domain::{
     MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
     ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision,
     SecurityViolation, SessionState, TaskStatus, VERIFIER_ACTOR, validate_branch_name,
-    validate_identifier,
+    validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
     Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
@@ -83,6 +83,7 @@ where
         tx: &mut Tx,
         state: &mut SessionState,
         actor: &str,
+        model_id: Option<&str>,
         detail: EventDetail,
         action_label: &str,
     ) -> Result<Event, ArlogError> {
@@ -103,6 +104,7 @@ where
             session: tx.session_id().to_owned(),
             branch: tx.branch().to_owned(),
             actor: actor.to_owned(),
+            model_id: model_id.map(str::to_owned),
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail,
@@ -176,6 +178,7 @@ where
                     session: tx.session_id().to_owned(),
                     branch: tx.branch().to_owned(),
                     actor: VERIFIER_ACTOR.to_owned(),
+                    model_id: None,
                     prev_hash: state.last_hash.clone(),
                     hash: String::new(),
                     detail: EventDetail::SecurityAudit {
@@ -331,7 +334,7 @@ where
                         output_blake3,
                         git_state: bound_git_state,
                     };
-                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, detail, "run_proof")
+                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, None, detail, "run_proof")
                 }
                 Ok(res) => {
                     let reason = if res.output_snippet.is_empty() {
@@ -456,6 +459,7 @@ where
                 tx,
                 &mut state,
                 DEFAULT_GOAL_ACTOR,
+                None,
                 EventDetail::Intent {
                     goal: String::new(),
                     cleared: true,
@@ -464,67 +468,21 @@ where
             )
         })
     }
-}
 
-impl<S, C, R, H, V, W> CommandPort for CommandService<S, C, R, H, V, W>
-where
-    S: LedgerStore,
-    C: Clock,
-    R: Redactor,
-    H: Hasher,
-    V: ProofRunner,
-    W: WorkspaceStateProvider,
-{
-    fn init_workspace(&self) -> Result<(), ArlogError> {
-        self.store.init()
-    }
-
-    fn set_goal(&self, branch: &str, goal: Zeroizing<String>) -> Result<Event, ArlogError> {
-        validate_branch_name(branch)?;
-        if goal.len() > MAX_RAW_INPUT_BYTES {
-            let raw_bytes = goal.len();
-            drop(goal);
-            return self.reject_oversized_raw_input(branch, raw_bytes, "set_goal");
-        }
-        if goal.trim().is_empty() {
-            return Err(ArlogError::InvalidInput {
-                field: "goal",
-                reason: "must not be empty",
-            });
-        }
-        let clean_goal = self.redactor.sanitize_text(goal);
-        if clean_goal.trim().is_empty() {
-            return Err(ArlogError::InvalidInput {
-                field: "goal",
-                reason: "must not be empty",
-            });
-        }
-
-        self.store.with_write_tx(branch, |tx| {
-            let mut state = load_unhalted_state(tx)?;
-            self.sign_and_persist(
-                tx,
-                &mut state,
-                DEFAULT_GOAL_ACTOR,
-                EventDetail::Intent {
-                    goal: clean_goal,
-                    cleared: false,
-                },
-                "set_goal",
-            )
-        })
-    }
-
-    fn append_event(
+    pub fn append_event_with_model(
         &self,
         branch: &str,
         actor: &str,
+        model_id: Option<&str>,
         caller_tier: AuthorityTier,
         payload: EventDetail,
     ) -> Result<Event, ArlogError> {
         let mut guard = ZeroizeDetailGuard::new(payload);
         validate_branch_name(branch)?;
         validate_identifier("actor", actor)?;
+        if let Some(m) = model_id {
+            validate_model_id(m)?;
+        }
 
         let needs_git_freshness = actor != VERIFIER_ACTOR
             && guard
@@ -666,28 +624,29 @@ where
                 reason: "missing event payload",
             })?;
 
-            self.sign_and_persist(tx, &mut state, actor, sanitized_detail, "append_event")
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                actor,
+                model_id,
+                sanitized_detail,
+                "append_event",
+            )
         })
     }
 
-    fn run_proof(
-        &self,
-        branch: &str,
-        task: &str,
-        program: &str,
-        args: &[&str],
-    ) -> Result<Event, ArlogError> {
-        self.run_proof_with_timeout(branch, task, program, args, None)
-    }
-
-    fn request_human(
+    pub fn request_human_with_model(
         &self,
         branch: &str,
         actor: &str,
+        model_id: Option<&str>,
         req: HumanRequestInput,
     ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
         validate_identifier("actor", actor)?;
+        if let Some(m) = model_id {
+            validate_model_id(m)?;
+        }
         validate_identifier("request_id", &req.request_id)?;
         validate_identifier("task", &req.task)?;
         if req.options.len() > MAX_HUMAN_OPTIONS {
@@ -762,18 +721,22 @@ where
                 options: clean_options,
                 blocking: req.blocking,
             };
-            self.sign_and_persist(tx, &mut state, actor, detail, "request_human")
+            self.sign_and_persist(tx, &mut state, actor, model_id, detail, "request_human")
         })
     }
 
-    fn record_human_decision(
+    pub fn record_human_decision_with_model(
         &self,
         branch: &str,
         actor: &str,
+        model_id: Option<&str>,
         dec: HumanDecisionInput,
     ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
         validate_identifier("actor", actor)?;
+        if let Some(m) = model_id {
+            validate_model_id(m)?;
+        }
         if let Some(req_id) = &dec.request_id {
             validate_identifier("request_id", req_id)?;
         }
@@ -914,8 +877,104 @@ where
                 supersedes_seq: dec.supersedes_seq,
                 is_proof_waiver: dec.is_proof_waiver,
             };
-            self.sign_and_persist(tx, &mut state, actor, detail, "record_human_decision")
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                actor,
+                model_id,
+                detail,
+                "record_human_decision",
+            )
         })
+    }
+}
+
+impl<S, C, R, H, V, W> CommandPort for CommandService<S, C, R, H, V, W>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+    W: WorkspaceStateProvider,
+{
+    fn init_workspace(&self) -> Result<(), ArlogError> {
+        self.store.init()
+    }
+
+    fn set_goal(&self, branch: &str, goal: Zeroizing<String>) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        if goal.len() > MAX_RAW_INPUT_BYTES {
+            let raw_bytes = goal.len();
+            drop(goal);
+            return self.reject_oversized_raw_input(branch, raw_bytes, "set_goal");
+        }
+        if goal.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "goal",
+                reason: "must not be empty",
+            });
+        }
+        let clean_goal = self.redactor.sanitize_text(goal);
+        if clean_goal.trim().is_empty() {
+            return Err(ArlogError::InvalidInput {
+                field: "goal",
+                reason: "must not be empty",
+            });
+        }
+
+        self.store.with_write_tx(branch, |tx| {
+            let mut state = load_unhalted_state(tx)?;
+            self.sign_and_persist(
+                tx,
+                &mut state,
+                DEFAULT_GOAL_ACTOR,
+                None,
+                EventDetail::Intent {
+                    goal: clean_goal,
+                    cleared: false,
+                },
+                "set_goal",
+            )
+        })
+    }
+
+    fn append_event(
+        &self,
+        branch: &str,
+        actor: &str,
+        caller_tier: AuthorityTier,
+        payload: EventDetail,
+    ) -> Result<Event, ArlogError> {
+        self.append_event_with_model(branch, actor, None, caller_tier, payload)
+    }
+
+    fn run_proof(
+        &self,
+        branch: &str,
+        task: &str,
+        program: &str,
+        args: &[&str],
+    ) -> Result<Event, ArlogError> {
+        self.run_proof_with_timeout(branch, task, program, args, None)
+    }
+
+    fn request_human(
+        &self,
+        branch: &str,
+        actor: &str,
+        req: HumanRequestInput,
+    ) -> Result<Event, ArlogError> {
+        self.request_human_with_model(branch, actor, None, req)
+    }
+
+    fn record_human_decision(
+        &self,
+        branch: &str,
+        actor: &str,
+        dec: HumanDecisionInput,
+    ) -> Result<Event, ArlogError> {
+        self.record_human_decision_with_model(branch, actor, None, dec)
     }
 
     fn fork_branch(
@@ -979,6 +1038,7 @@ where
 
             let meta = BranchMeta {
                 session_id: tx.session_id().to_owned(),
+                parent_session: source_state.parent_session.clone(),
                 branch: new_branch.to_owned(),
                 parent_branch: Some(source_branch.to_owned()),
                 fork_seq: Some(at_seq),
@@ -1028,7 +1088,7 @@ where
                 supersedes_seq: None,
                 is_proof_waiver: false,
             };
-            self.sign_and_persist(tx, &mut rebuilt_state, actor, detail, "unhalt_branch")
+            self.sign_and_persist(tx, &mut rebuilt_state, actor, None, detail, "unhalt_branch")
         })
     }
 }

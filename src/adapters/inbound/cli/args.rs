@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+
+use crate::core::domain::InitPreset;
 
 use super::{
     DEFAULT_CLI_ACTOR, DEFAULT_HANDOFF_TAIL_LIMIT, DEFAULT_TAIL_LIMIT, DEFAULT_TAIL_POLL_MS,
@@ -59,9 +61,34 @@ pub enum Command {
     /// Verify ledger integrity and clear a halted branch (Tier 2 HumanCli)
     Unhalt(UnhaltArgs),
     /// Run the daemonless stdio JSON-RPC 2.0 MCP server
-    Mcp,
+    Mcp(McpArgs),
+    /// Manage proof execution allowlist rules in .arlog/config.json (Tier 2 HumanCli)
+    Allowlist(AllowlistArgs),
+    /// Manage ledger session rollover (Tier 2 HumanCli)
+    Session(SessionArgs),
+    /// Print or install the bundled arlog-ops agent skill
+    Skill(SkillArgs),
     /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
     Update(UpdateArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PresetArg {
+    Rust,
+    Node,
+    Go,
+    Python,
+}
+
+impl From<PresetArg> for InitPreset {
+    fn from(value: PresetArg) -> Self {
+        match value {
+            PresetArg::Rust => Self::Rust,
+            PresetArg::Node => Self::Node,
+            PresetArg::Go => Self::Go,
+            PresetArg::Python => Self::Python,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -73,6 +100,10 @@ pub struct InitArgs {
     /// Command name or path written into .mcp.json for the arlog server
     #[arg(long, default_value = "arlog")]
     pub mcp_bin: String,
+
+    /// Opt-in language preset populating narrow allowlist rules and a starter `default` proof suite
+    #[arg(long, value_enum)]
+    pub preset: Option<PresetArg>,
 }
 
 #[derive(Debug, Args)]
@@ -289,4 +320,137 @@ pub struct UpdateArgs {
     /// Override destination directory instead of replacing the running binary path
     #[arg(long)]
     pub install_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct McpArgs {
+    /// Default actor recorded on MCP tool events when omitted (overrides ARLOG_ACTOR and clientInfo.name)
+    #[arg(long)]
+    pub default_actor: Option<String>,
+
+    /// Default optional model_id metadata attached to MCP tool events (overrides ARLOG_MODEL_ID)
+    #[arg(long)]
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AllowlistArgs {
+    #[command(subcommand)]
+    pub command: AllowlistCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AllowlistCommand {
+    /// List configured proof allowlist rules
+    List {
+        /// Emit allowlist rules as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or replace an allowlist rule for a program
+    Add(AllowlistAddArgs),
+    /// Remove an allowlist rule for a program
+    Remove(AllowlistRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AllowlistAddArgs {
+    /// Program executable name or path (shell wrappers are forbidden)
+    pub program: String,
+
+    /// Allowed first-argument prefix (repeatable; required unless --allow-any-args is passed)
+    #[arg(
+        long = "prefix",
+        conflicts_with = "allow_any_args",
+        allow_hyphen_values = true
+    )]
+    pub prefix: Vec<String>,
+
+    /// Explicitly allow any argument vector for this program (empty prefix list)
+    #[arg(long, conflicts_with = "prefix")]
+    pub allow_any_args: bool,
+
+    /// Optional per-rule execution timeout in seconds (1..=3600)
+    #[arg(long)]
+    pub timeout: Option<u64>,
+
+    /// Overwrite an existing allowlist rule for the same program
+    #[arg(long)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AllowlistRemoveArgs {
+    /// Program name to remove from the allowlist
+    pub program: String,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionArgs {
+    #[command(subcommand)]
+    pub command: SessionCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// Start a fresh genesis-anchored session (YYYY-MM-DD-NNN) and swap .arlog/HEAD atomically
+    New(SessionNewArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SessionNewArgs {
+    /// Carry over active goal, open tasks, unresolved gates, and active non-waiver Tier-2 decisions as genesis events
+    #[arg(long)]
+    pub carry_open: bool,
+
+    /// Actor recorded on carryover events when --carry-open is set
+    #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillArgs {
+    #[command(subcommand)]
+    pub command: SkillCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    /// Print the bundled arlog-ops SKILL.md to stdout
+    Print,
+    /// Install the bundled arlog-ops SKILL.md to a target directory or tool preset
+    Install(SkillInstallArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("skill_target")
+        .required(true)
+        .multiple(false)
+        .args(["dir", "project", "claude", "codex", "gemini"])
+))]
+pub struct SkillInstallArgs {
+    /// Explicit base directory where `arlog-ops/SKILL.md` will be installed
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    /// Install into `<workspace-or-cwd>/.agents/skills/arlog-ops/SKILL.md`
+    #[arg(long)]
+    pub project: bool,
+
+    /// Install into `~/.claude/skills/arlog-ops/SKILL.md`
+    #[arg(long)]
+    pub claude: bool,
+
+    /// Install into `~/.codex/skills/arlog-ops/SKILL.md`
+    #[arg(long)]
+    pub codex: bool,
+
+    /// Install into `~/.gemini/config/skills/arlog-ops/SKILL.md`
+    #[arg(long)]
+    pub gemini: bool,
+
+    /// Overwrite an existing regular `SKILL.md` file (symlinks are still rejected)
+    #[arg(long)]
+    pub force: bool,
 }

@@ -8,14 +8,15 @@ use zeroize::Zeroizing;
 
 use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
-    AuthorityTier, EventDetail, HumanDecisionInput, ProofStage, validate_branch_name,
+    AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, ProofStage,
+    build_preset_config, validate_branch_name,
 };
 use crate::core::ports::{CommandPort, LedgerStore, Projector, QueryPort};
 use crate::error::ArlogError;
 
 use super::args::{
-    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, ProveArgs, ReplayArgs, ReportArgs,
-    RevokeArgs, StatusArgs, TailArgs, UnhaltArgs,
+    ApproveArgs, DecideArgs, ForkArgs, GoalArgs, InitArgs, McpArgs, ProveArgs, ReplayArgs,
+    ReportArgs, RevokeArgs, SessionArgs, SessionCommand, StatusArgs, TailArgs, UnhaltArgs,
 };
 use super::workspace::{
     WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
@@ -86,10 +87,15 @@ pub(crate) fn handle_init<WOut: Write>(
         Some(prepare_mcp_json_merge(target_root, &args.mcp_bin)?)
     };
 
+    let initial_config = match args.preset {
+        Some(preset_arg) => build_preset_config(InitPreset::from(preset_arg)),
+        None => Config::default(),
+    };
+
     let clock = Arc::new(SystemClock::new());
     let hasher = Arc::new(Blake3Hasher);
     let store = FileStore::new(target_root, hasher, clock);
-    store.init()?;
+    store.init_with_config(&initial_config)?;
 
     let mcp_note = if let Some(doc) = prepared_mcp {
         let mcp_path = write_mcp_json_atomic(target_root, &doc)?;
@@ -99,12 +105,92 @@ pub(crate) fn handle_init<WOut: Write>(
     };
 
     let (session_id, default_branch) = store.active_session_and_branch()?;
+    let preset_note = match args.preset {
+        Some(p) => format!(", preset: {}", InitPreset::from(p).as_str()),
+        None => String::new(),
+    };
     let msg = format!(
-        "Initialized arlog workspace at {} (session: {session_id}, branch: {default_branch}){mcp_note}",
+        "Initialized arlog workspace at {} (session: {session_id}, branch: {default_branch}{preset_note}){mcp_note}",
         store.arlog_dir().display()
     );
     let _ = writeln_out(stdout, &msg)?;
+
+    if args.preset.is_none()
+        && let Some(hint) = detect_manifest_allowlist_hint(target_root)
+    {
+        let _ = writeln_out(stdout, &hint)?;
+    }
+
     Ok(EXIT_OK)
+}
+
+fn detect_manifest_allowlist_hint(root: &Path) -> Option<String> {
+    const MANIFESTS: &[(&str, &str, &str)] = &[
+        (
+            "Cargo.toml",
+            "rust",
+            "arlog allowlist add cargo --prefix fmt --prefix clippy --prefix test --prefix check",
+        ),
+        (
+            "package.json",
+            "node",
+            "arlog allowlist add npm --prefix test --prefix run",
+        ),
+        (
+            "go.mod",
+            "go",
+            "arlog allowlist add go --prefix test --prefix vet --prefix build",
+        ),
+        (
+            "pyproject.toml",
+            "python",
+            "arlog allowlist add pytest --prefix -q --prefix -k --prefix tests",
+        ),
+    ];
+    for (manifest, preset_name, cmd_hint) in MANIFESTS {
+        if root.join(manifest).is_file() {
+            return Some(format!(
+                "Hint: detected {manifest} (allowlist is deny-by-default). Configure verification via `{cmd_hint}` (or initialize fresh workspaces with `--preset {preset_name}`)."
+            ));
+        }
+    }
+    None
+}
+
+pub(crate) fn handle_session<WOut: Write>(
+    args: SessionArgs,
+    rt: &WorkspaceRuntime,
+    branch_override: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    match args.command {
+        SessionCommand::New(new_args) => {
+            let source_branch = rt.resolve_branch(branch_override)?;
+            let res =
+                rt.store
+                    .rollover_session(&source_branch, new_args.carry_open, &new_args.actor)?;
+            let summary = if new_args.carry_open {
+                format!(
+                    "Started new session `{}` (parent: `{}`, source branch: `{}`; carried goal={}, tasks={}, gates={}, decisions={}, events={})",
+                    res.new_session_id,
+                    res.parent_session,
+                    res.source_branch,
+                    res.carried_goal,
+                    res.carried_tasks,
+                    res.carried_gates,
+                    res.carried_decisions,
+                    res.events_written
+                )
+            } else {
+                format!(
+                    "Started new session `{}` (parent: `{}`, branch: `main`)",
+                    res.new_session_id, res.parent_session
+                )
+            };
+            let _ = writeln_out(stdout, &summary)?;
+            Ok(EXIT_OK)
+        }
+    }
 }
 
 pub(crate) fn handle_goal<WOut: Write>(
@@ -583,27 +669,59 @@ pub(crate) fn handle_unhalt<WOut: Write>(
     Ok(EXIT_OK)
 }
 
+pub(crate) struct McpLaunchContext<'a> {
+    pub cwd: &'a Path,
+    pub workspace_override: Option<&'a Path>,
+    pub branch_override: Option<&'a str>,
+    pub tz_override: Option<i32>,
+}
+
 pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
-    cwd: &Path,
-    workspace_override: Option<&Path>,
-    branch_override: Option<&str>,
-    tz_override: Option<i32>,
+    args: McpArgs,
+    ctx: McpLaunchContext<'_>,
     stdin: RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> u8 {
     // MCP stdout purity: NEVER write diagnostics to stdout in `arlog mcp`.
-    let root = match discover_workspace_root(cwd, workspace_override) {
+    let default_actor = match args.default_actor {
+        Some(flag_val) => Some(flag_val),
+        None => match std::env::var("ARLOG_ACTOR") {
+            Ok(val) => Some(val),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                let _ = writeln!(stderr, "error: invalid ARLOG_ACTOR: must be valid UTF-8");
+                return EXIT_USAGE;
+            }
+        },
+    };
+    let default_model_id = match args.model_id {
+        Some(flag_val) => Some(flag_val),
+        None => match std::env::var("ARLOG_MODEL_ID") {
+            Ok(val) => Some(val),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                let _ = writeln!(stderr, "error: invalid ARLOG_MODEL_ID: must be valid UTF-8");
+                return EXIT_USAGE;
+            }
+        },
+    };
+
+    let root = match discover_workspace_root(ctx.cwd, ctx.workspace_override) {
         Ok(root) => root,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
             return EXIT_ERROR;
         }
     };
-    crate::adapters::inbound::mcp::serve_mcp_with_tz(
+    crate::adapters::inbound::mcp::serve_mcp_with_config(
         root,
-        branch_override,
-        tz_override,
+        ctx.branch_override,
+        crate::adapters::inbound::mcp::McpServerConfig {
+            tz_override: ctx.tz_override,
+            default_actor,
+            default_model_id,
+        },
         stdin,
         stdout,
         stderr,

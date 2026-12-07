@@ -961,6 +961,7 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
                 session: tx.session_id().to_owned(),
                 branch: "main".to_owned(),
                 actor: "arlog-verifier".to_owned(),
+                model_id: None,
                 prev_hash: state.last_hash.clone(),
                 hash: String::new(),
                 detail: EventDetail::Proof {
@@ -1174,6 +1175,7 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         session: "2026-12-07-001".to_owned(),
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
+        model_id: None,
         prev_hash: "GENESIS".to_owned(),
         hash: "c".repeat(64),
         detail: EventDetail::Proof {

@@ -219,6 +219,7 @@ pub fn recover_and_reconcile_write<H: Hasher, C: Clock>(
             session: meta.session_id.clone(),
             branch: meta.branch.clone(),
             actor: VERIFIER_ACTOR.to_owned(),
+            model_id: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::SecurityAudit {
@@ -338,7 +339,11 @@ pub fn prepare_unhalt_state<H: Hasher>(
     }
 
     let full_events = read_full_chain(branches_root, branch, hasher)?;
-    let mut rebuilt = SessionState::new_root(meta.session_id.clone(), meta.branch.clone());
+    let mut rebuilt = SessionState::new_session_root(
+        meta.session_id.clone(),
+        meta.branch.clone(),
+        meta.parent_session.clone(),
+    );
     rebuilt.parent_branch = meta.parent_branch.clone();
     rebuilt.fork_seq = meta.fork_seq;
     rebuilt.anchor_hash = meta.anchor_hash.clone();

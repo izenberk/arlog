@@ -42,6 +42,16 @@ pub(crate) fn render_markdown_session(
     }
 
     let _ = writeln!(out, "- **Session:** {}", markdown_inline_code(&session));
+    if let Some(parent_session) = &state.parent_session {
+        let safe_parent = sanitize_single_line(parent_session, MAX_IDENTIFIER_DISPLAY_BYTES);
+        if !safe_parent.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Parent Session:** {}",
+                markdown_inline_code(&safe_parent)
+            );
+        }
+    }
     let _ = writeln!(out, "- **Branch:** {}", markdown_inline_code(&branch));
     let _ = writeln!(out, "- **Last Seq:** `{}`", state.last_seq);
     let _ = writeln!(out, "- **Last Hash:** {}", markdown_inline_code(&last_hash));
@@ -249,9 +259,16 @@ fn render_event(
         event.seq,
         event_type_label(&event.detail)
     );
+    let model_segment = event
+        .model_id
+        .as_deref()
+        .map(|m| sanitize_single_line(m, MAX_IDENTIFIER_DISPLAY_BYTES))
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" | **Model:** {}", markdown_inline_code(&m)))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "- **Actor:** {} | **ID:** {} | **Hash:** {} (prev: {})",
+        "- **Actor:** {}{model_segment} | **ID:** {} | **Hash:** {} (prev: {})",
         markdown_inline_code(&actor),
         markdown_inline_code(&id),
         markdown_inline_code(&hash),

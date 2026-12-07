@@ -7,19 +7,25 @@ use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
-use crate::adapters::inbound::cli::{EXIT_ERROR, EXIT_OK};
+use crate::adapters::inbound::cli::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use crate::core::domain::validate_branch_name;
 
+use super::McpServerConfig;
 use super::protocol::{
-    InboundMessage, JsonRpcId, ZeroizingValue, derive_default_actor, error_response,
-    negotiate_protocol_version, ok_response, parse_json_rpc_message, tool_err_response,
-    tool_ok_response,
+    InboundMessage, JsonRpcId, MCP_INITIALIZE_INSTRUCTIONS, ZeroizingValue, derive_default_actor,
+    error_response, negotiate_protocol_version, ok_response, parse_json_rpc_message,
+    tool_err_response, tool_ok_response, validate_configured_actor, validate_configured_model_id,
 };
 use super::tools::{ToolDispatchOutcome, dispatch_tool_call, tool_definitions};
 use super::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
     ERR_NOT_INITIALIZED, INITIAL_FRAME_BUF_CAPACITY, MAX_MCP_FRAME_BYTES,
 };
+
+struct ConfiguredDefaults<'a> {
+    actor: Option<&'a str>,
+    model_id: Option<&'a str>,
+}
 
 enum LifecycleState {
     Uninitialized,
@@ -64,10 +70,10 @@ enum WriteOutcome {
     IoError(io::Error),
 }
 
-pub fn run_server_with_tz<R, WOut, WErr>(
+pub fn run_server_with_config<R, WOut, WErr>(
     workspace_root: PathBuf,
     initial_branch: Option<&str>,
-    tz_override: Option<i32>,
+    config: McpServerConfig,
     mut stdin: R,
     stdout: &mut WOut,
     stderr: &mut WErr,
@@ -77,7 +83,28 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let mut rt = match WorkspaceRuntime::open_with_tz_override(workspace_root, tz_override) {
+    let configured_actor = match config.default_actor.as_deref() {
+        Some(raw) => match validate_configured_actor(raw, "default_actor") {
+            Ok(valid) => Some(valid),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: invalid MCP default actor: {err}");
+                return EXIT_USAGE;
+            }
+        },
+        None => None,
+    };
+    let configured_model_id = match config.default_model_id.as_deref() {
+        Some(raw) => match validate_configured_model_id(raw, "model_id") {
+            Ok(valid) => Some(valid),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: invalid MCP model_id: {err}");
+                return EXIT_USAGE;
+            }
+        },
+        None => None,
+    };
+
+    let mut rt = match WorkspaceRuntime::open_with_tz_override(workspace_root, config.tz_override) {
         Ok(rt) => rt,
         Err(err) => {
             let _ = writeln!(
@@ -136,7 +163,16 @@ where
 
         let response = match std::str::from_utf8(&line_buf) {
             Ok(raw_str) => match parse_json_rpc_message(raw_str) {
-                Ok(msg) => handle_message(msg, &mut lifecycle, &mut active_branch, &mut rt),
+                Ok(msg) => handle_message(
+                    msg,
+                    &mut lifecycle,
+                    ConfiguredDefaults {
+                        actor: configured_actor.as_deref(),
+                        model_id: configured_model_id.as_deref(),
+                    },
+                    &mut active_branch,
+                    &mut rt,
+                ),
                 Err(proto_err) => Some(error_response(
                     proto_err.id,
                     proto_err.code,
@@ -203,6 +239,7 @@ fn read_bounded_frame<R: BufRead>(stdin: &mut R, buf: &mut Vec<u8>) -> FrameRead
 fn handle_message(
     msg: InboundMessage,
     lifecycle: &mut LifecycleState,
+    defaults: ConfiguredDefaults<'_>,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> Option<Value> {
@@ -219,6 +256,7 @@ fn handle_message(
             &method,
             params,
             lifecycle,
+            defaults,
             active_branch,
             rt,
         )),
@@ -230,11 +268,12 @@ fn handle_request(
     method: &str,
     params: Option<ZeroizingValue>,
     lifecycle: &mut LifecycleState,
+    defaults: ConfiguredDefaults<'_>,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> Value {
     match method {
-        "initialize" => handle_initialize(id, params, lifecycle),
+        "initialize" => handle_initialize(id, params, defaults.actor, lifecycle),
         "ping" => {
             drop(params);
             ok_response(id, json!({}))
@@ -262,7 +301,14 @@ fn handle_request(
                 }
                 LifecycleState::Initialized { default_actor } => default_actor.clone(),
             };
-            handle_tools_call(id, params, &default_actor, active_branch, rt)
+            handle_tools_call(
+                id,
+                params,
+                &default_actor,
+                defaults.model_id,
+                active_branch,
+                rt,
+            )
         }
         _ => {
             drop(params);
@@ -278,6 +324,7 @@ fn handle_request(
 fn handle_initialize(
     id: JsonRpcId,
     params: Option<ZeroizingValue>,
+    configured_actor: Option<&str>,
     lifecycle: &mut LifecycleState,
 ) -> Value {
     let parsed_params: Option<InitializeParams> = match params {
@@ -308,11 +355,16 @@ fn handle_initialize(
         .and_then(|p| p.protocol_version.as_deref());
     let negotiated_version = negotiate_protocol_version(requested_version);
 
-    let client_name = parsed_params
-        .as_ref()
-        .and_then(|p| p.client_info.as_ref())
-        .and_then(|ci| ci.name.as_deref());
-    let default_actor = derive_default_actor(client_name);
+    let default_actor = match configured_actor {
+        Some(configured) => configured.to_owned(),
+        None => {
+            let client_name = parsed_params
+                .as_ref()
+                .and_then(|p| p.client_info.as_ref())
+                .and_then(|ci| ci.name.as_deref());
+            derive_default_actor(client_name)
+        }
+    };
 
     *lifecycle = LifecycleState::Initialized { default_actor };
 
@@ -326,7 +378,8 @@ fn handle_initialize(
             "serverInfo": {
                 "name": "arlog",
                 "version": env!("CARGO_PKG_VERSION")
-            }
+            },
+            "instructions": MCP_INITIALIZE_INSTRUCTIONS
         }),
     )
 }
@@ -335,6 +388,7 @@ fn handle_tools_call(
     id: JsonRpcId,
     params: Option<ZeroizingValue>,
     default_actor: &str,
+    default_model_id: Option<&str>,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> Value {
@@ -378,6 +432,7 @@ fn handle_tools_call(
         &call_params.name,
         raw_arguments,
         default_actor,
+        default_model_id,
         active_branch,
         rt,
     ) {

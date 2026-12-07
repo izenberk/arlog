@@ -4,7 +4,7 @@ use zeroize::Zeroize;
 use crate::core::domain::bounds::{
     MAX_ARTIFACT_PATH_BYTES, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
     MAX_PROOF_SET_SEQS, MAX_STATE_UPDATE_ARTIFACTS, SCHEMA_VERSION_V1, is_lowercase_hex,
-    validate_branch_name, validate_identifier,
+    validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::error::ArlogError;
 
@@ -21,6 +21,8 @@ pub struct Event {
     pub session: String,
     pub branch: String,
     pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     pub prev_hash: String,
     pub hash: String,
     #[serde(flatten)]
@@ -304,6 +306,9 @@ impl Event {
         validate_identifier("session", &self.session)?;
         validate_branch_name(&self.branch)?;
         validate_identifier("actor", &self.actor)?;
+        if let Some(model_id) = &self.model_id {
+            validate_model_id(model_id)?;
+        }
         validate_identifier("prev_hash", &self.prev_hash)?;
         if self.hash.len() > MAX_ID_BYTES || self.hash.chars().any(char::is_control) {
             return Err(ArlogError::InvalidInput {

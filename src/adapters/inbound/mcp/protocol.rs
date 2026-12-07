@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroize;
 
 use crate::core::domain::{
-    MAX_ID_BYTES, MAX_MCP_REMEDIATION_BYTES, VERIFIER_ACTOR, validate_identifier,
+    MAX_ID_BYTES, MAX_MCP_REMEDIATION_BYTES, VERIFIER_ACTOR, validate_identifier, validate_model_id,
 };
 use crate::error::ArlogError;
 
@@ -13,6 +13,14 @@ use super::{
 };
 
 const MAX_TOOL_ERROR_MSG_BYTES: usize = 1_024;
+
+pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "\
+arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. Tier-2 HumanCli).
+1. Session Start: Call arlog_get_state (format: \"handoff\") and arlog_verify_chain before planning or editing.
+2. Halt Safety: If halted=true or chain verification fails, stop all ledger mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
+3. Authority Boundary: Agents operate at Tier-1 only. Never bypass or forge Tier-2 actions (allowlist edits, approvals, waivers, session rollover); use arlog_request_human for blocking gates.
+4. OS-Verified Proofs & Stale-Proof Guard: Never mark a task COMPLETED without prior OS-verified GREEN proof(s) via arlog_run_proof_suite or arlog_run_proof (reference exact seqs via proof or proof_set). Finish ALL repository file edits before running your final proof(s); post-proof edits fail closed with STALE_PROOF unless waived by a human (`arlog decide --waive-proof`).
+5. Signal Discipline: Log meaningful transitions (rationale, milestone file_diff, state_update with artifacts) rather than micro-read noise; cancel abandoned tasks with CANCELLED + note. Run `arlog skill print` for the full arlog-ops reference.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -253,6 +261,34 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     DEFAULT_PROTOCOL_VERSION
 }
 
+/// Validates an explicitly configured MCP default actor (`--default-actor` or `ARLOG_ACTOR`).
+/// Fails closed on empty/whitespace-only, oversized, control chars, or `arlog-verifier`.
+pub fn validate_configured_actor(raw: &str, field: &'static str) -> Result<String, ArlogError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "must not be empty or whitespace-only",
+        });
+    }
+    validate_identifier(field, raw)?;
+    if trimmed == VERIFIER_ACTOR {
+        return Err(ArlogError::VerifierImpersonation {
+            actor: raw.to_owned(),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates an explicitly configured MCP model ID (`--model-id` or `ARLOG_MODEL_ID`).
+pub fn validate_configured_model_id(raw: &str, field: &'static str) -> Result<String, ArlogError> {
+    validate_model_id(raw).map_err(|err| match err {
+        ArlogError::InvalidInput { reason, .. } => ArlogError::InvalidInput { field, reason },
+        other => other,
+    })?;
+    Ok(raw.trim().to_owned())
+}
+
 /// Derives a safe default actor identifier from `initialize.params.clientInfo.name`.
 /// Falls back to `DEFAULT_MCP_ACTOR` if empty, invalid, or equal to `arlog-verifier`.
 pub fn derive_default_actor(client_name: Option<&str>) -> String {
@@ -484,5 +520,10 @@ mod tests {
         );
         assert_eq!(derive_default_actor(Some("   ")), "agent-mcp");
         assert_eq!(derive_default_actor(Some("cursor")), "cursor");
+        assert!(!super::MCP_INITIALIZE_INSTRUCTIONS.is_empty());
+        assert!(
+            super::MCP_INITIALIZE_INSTRUCTIONS.len()
+                <= crate::core::domain::MAX_MCP_INSTRUCTIONS_BYTES
+        );
     }
 }

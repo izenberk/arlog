@@ -28,6 +28,12 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
         let _ = writeln!(out, "Status  : [HALTED] {reason}");
     }
     let _ = writeln!(out, "Session : {session}");
+    if let Some(parent_session) = &state.parent_session {
+        let safe_parent = sanitize_single_line(parent_session, MAX_IDENTIFIER_DISPLAY_BYTES);
+        if !safe_parent.is_empty() {
+            let _ = writeln!(out, "Parent  : {safe_parent}");
+        }
+    }
     let _ = writeln!(
         out,
         "Branch  : {branch} (seq: {}, hash: {last_hash})",

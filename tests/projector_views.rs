@@ -23,6 +23,7 @@ fn make_event(seq: u64, branch: &str, actor: &str, detail: EventDetail) -> Event
         session: "2026-12-02-001".to_owned(),
         branch: branch.to_owned(),
         actor: actor.to_owned(),
+        model_id: None,
         prev_hash: if seq <= 1 {
             "GENESIS".to_owned()
         } else {

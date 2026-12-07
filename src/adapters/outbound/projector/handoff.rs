@@ -171,6 +171,13 @@ fn append_header(out: &mut String, state: &SessionState) {
 
     let _ = writeln!(out, "schema_version: {}", state.schema_version);
     let _ = writeln!(out, "session: {session}");
+    if let Some(parent_session) = &state.parent_session {
+        let safe_parent = yaml_quote(&sanitize_single_line(
+            parent_session,
+            MAX_IDENTIFIER_DISPLAY_BYTES,
+        ));
+        let _ = writeln!(out, "parent_session: {safe_parent}");
+    }
     let _ = writeln!(out, "branch: {branch}");
     let _ = writeln!(out, "last_seq: {}", state.last_seq);
     let _ = writeln!(out, "last_hash: {last_hash}");
@@ -502,6 +509,13 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
         yaml_quote(event_type_snake(&event.detail))
     );
     let _ = writeln!(out, "    actor: {actor}");
+    if let Some(model_id) = &event.model_id {
+        let safe_model = yaml_quote(&sanitize_single_line(
+            model_id,
+            MAX_IDENTIFIER_DISPLAY_BYTES,
+        ));
+        let _ = writeln!(out, "    model_id: {safe_model}");
+    }
     let _ = writeln!(out, "    ts: {ts}");
 
     if event.branch != state.branch {

@@ -1,5 +1,7 @@
+mod allowlist;
 pub mod args;
 mod handlers;
+pub mod skill;
 pub mod update;
 pub mod workspace;
 
@@ -85,13 +87,16 @@ where
             tz_flag,
             stdout,
         ),
-        Command::Mcp => match resolve_cli_or_env_tz(tz_flag) {
+        Command::Mcp(mcp_args) => match resolve_cli_or_env_tz(tz_flag) {
             Ok(tz_override) => {
                 return handlers::handle_mcp(
-                    cwd,
-                    workspace_override,
-                    branch_override,
-                    tz_override,
+                    mcp_args,
+                    handlers::McpLaunchContext {
+                        cwd,
+                        workspace_override,
+                        branch_override,
+                        tz_override,
+                    },
                     stdin,
                     stdout,
                     stderr,
@@ -103,6 +108,14 @@ where
                 return code;
             }
         },
+        Command::Skill(skill_args) => skill::handle_skill(
+            skill_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+        ),
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,
@@ -136,7 +149,13 @@ where
                 }
                 Command::Revoke(a) => handlers::handle_revoke(a, &rt, branch_override, stdout),
                 Command::Unhalt(a) => handlers::handle_unhalt(a, &rt, branch_override, stdout),
-                Command::Init(_) | Command::Mcp | Command::Update(_) => unreachable!(),
+                Command::Allowlist(a) => {
+                    allowlist::handle_allowlist(a, &rt, branch_override, stdout)
+                }
+                Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
+                Command::Init(_) | Command::Mcp(_) | Command::Skill(_) | Command::Update(_) => {
+                    unreachable!()
+                }
             },
             Err(err) => Err(err),
         },
