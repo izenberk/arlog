@@ -1,9 +1,9 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Slice / Goal:** **Slice 19 (`19-orchestration-governance`)** implemented, independently red-teamed (10/10 findings — 2 Critical, 4 High, 4 Medium — remediated + 6 regression tests added), and OS-verified on `main` (uncommitted working tree ready for commit/tag); **`v1.3` Orchestration-First milestone complete (Slices 18 + 19)**.
-- **Git State:** `main` ahead of `edffd87` with `docs/briefs/19-orchestration-governance.md`, `docs/specs/19-orchestration-governance.md`, Slice 19 implementation (`src/core/services/governance.rs`, `src/adapters/inbound/cli/mode.rs`, additive domain/reducer/command/query/audit/projector/MCP updates), updated slim `skills/arlog-ops/{SKILL.md,references/cli.md}`, and `tests/orchestration_governance.rs`.
-- **Stage in Loop:** Slice 19 `COMPLETED` — ready to commit Slice 19, rebuild/install the `v1.3.0` binary (to activate Slice 18 + 19 MCP/CLI features in self-dogfooding), tag `v1.3.0`, and plan `v2.0` Cross-Machine MCP Server/Client & Sync.
+- **Slice / Goal:** **`v1.3.0` Released** — Slices 18 (`18-cross-session-context-bus`) and 19 (`19-orchestration-governance`) committed, OS-verified, tagged `v1.3.0`, and pushed to `origin` (`v1.3` Orchestration-First milestone complete).
+- **Git State:** `main` tagged `v1.3.0` with `Cargo.toml`/`Cargo.lock` bumped to `1.3.0`, updated `README.md`, `docs/adr/0006-v1-3-orchestration-roadmap.md`, Slices 18 & 19 briefs/specs/implementations/tests, and slim `skills/arlog-ops/{SKILL.md,references/cli.md}`.
+- **Stage in Loop:** `v1.3.0` shipped — ready to optionally roll over session (`arlog session new`) and kick off **`v2.0` (Cross-Machine MCP Server/Client & Multi-Machine Sync)** via `req-analyzer`.
 
 ### 2. Completed & Verified
 - **Slices 1–17 (`v1.0.0` -> `v1.2.0`):** Shipped and tagged `v1.2.0`.
