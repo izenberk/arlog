@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
-    MAX_ARTIFACT_PATH_BYTES, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
-    MAX_PROOF_SET_SEQS, MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS,
-    MAX_TASK_CONTEXT_FILES, MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char,
-    is_lowercase_hex, validate_branch_name, validate_context_path, validate_identifier,
-    validate_model_id,
+    DEFAULT_AUTONOMOUS_MAX_TASKS, DEFAULT_MAX_AUDIT_ROUNDS, MAX_ARTIFACT_PATH_BYTES,
+    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS,
+    MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_CONTEXT_FILES,
+    MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char, is_lowercase_hex,
+    validate_audit_verdict_summary, validate_autonomous_max_tasks, validate_branch_name,
+    validate_context_path, validate_identifier, validate_model_id,
 };
 use crate::error::ArlogError;
 
@@ -25,6 +26,8 @@ pub struct Event {
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
     pub prev_hash: String,
     pub hash: String,
     #[serde(flatten)]
@@ -92,6 +95,16 @@ pub enum EventDetail {
         depends_on: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claim: Option<TaskClaimAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_class: Option<TaskClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_contract: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<TaskPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit_verdict: Option<AuditVerdict>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_approval_seq: Option<u64>,
     },
     HumanRequest {
         request_id: String,
@@ -111,6 +124,8 @@ pub enum EventDetail {
         supersedes_seq: Option<u64>,
         #[serde(default)]
         is_proof_waiver: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autonomous_grant_tasks: Option<u32>,
     },
     SecurityAudit {
         violation_type: SecurityViolation,
@@ -147,6 +162,142 @@ pub enum SecurityViolation {
     PayloadLimitExceeded,
     TornTailRecovered,
     TaskClaimViolation,
+    StepContractViolation,
+    RoleViolation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationMode {
+    #[default]
+    HumanManual,
+    MasterSupervised,
+    MasterAutonomous,
+}
+
+impl OrchestrationMode {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::HumanManual)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanManual => "human_manual",
+            Self::MasterSupervised => "master_supervised",
+            Self::MasterAutonomous => "master_autonomous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskClass {
+    #[default]
+    Feature,
+    Chore,
+}
+
+impl TaskClass {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Feature)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Chore => "chore",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskPhase {
+    SpecLocked,
+    Implemented,
+    Audited,
+}
+
+impl TaskPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpecLocked => "SPEC_LOCKED",
+            Self::Implemented => "IMPLEMENTED",
+            Self::Audited => "AUDITED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AuditVerdictOutcome {
+    Pass,
+    NeedsRemediation,
+}
+
+impl AuditVerdictOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::NeedsRemediation => "NEEDS_REMEDIATION",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerdict {
+    pub outcome: AuditVerdictOutcome,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Orchestrator,
+    Architect,
+    Implementer,
+    Auditor,
+}
+
+impl AgentRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Architect => "architect",
+            Self::Implementer => "implementer",
+            Self::Auditor => "auditor",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, ArlogError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "orchestrator" => Ok(Self::Orchestrator),
+            "architect" => Ok(Self::Architect),
+            "implementer" => Ok(Self::Implementer),
+            "auditor" => Ok(Self::Auditor),
+            _ => Err(ArlogError::InvalidInput {
+                field: "role",
+                reason: "must be one of: orchestrator, architect, implementer, auditor",
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernancePolicy {
+    pub mode: OrchestrationMode,
+    pub max_audit_rounds: u32,
+    pub autonomous_max_tasks: u32,
+}
+
+impl Default for GovernancePolicy {
+    fn default() -> Self {
+        Self {
+            mode: OrchestrationMode::HumanManual,
+            max_audit_rounds: DEFAULT_MAX_AUDIT_ROUNDS,
+            autonomous_max_tasks: DEFAULT_AUTONOMOUS_MAX_TASKS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,15 +489,27 @@ impl Event {
         self.detail.validate()?;
         if let EventDetail::StateUpdate {
             task,
-            evidence: Some(ev),
+            evidence,
+            spec_approval_seq,
             ..
         } = &self.detail
-            && ev.referenced_seq() >= self.seq
         {
-            return Err(ArlogError::InvalidCompletionEvidence {
-                task: task.clone(),
-                reason: "completion evidence must reference a prior event seq",
-            });
+            if let Some(ev) = evidence
+                && ev.referenced_seq() >= self.seq
+            {
+                return Err(ArlogError::InvalidCompletionEvidence {
+                    task: task.clone(),
+                    reason: "completion evidence must reference a prior event seq",
+                });
+            }
+            if let Some(approval_seq) = spec_approval_seq
+                && (*approval_seq == 0 || *approval_seq >= self.seq)
+            {
+                return Err(ArlogError::InvalidInput {
+                    field: "spec_approval_seq",
+                    reason: "must be >= 1 and reference a prior event seq",
+                });
+            }
         }
         Ok(())
     }
@@ -424,6 +587,11 @@ impl EventDetail {
                 context_files,
                 depends_on,
                 claim,
+                task_class,
+                step_contract,
+                phase,
+                audit_verdict,
+                spec_approval_seq,
             } => {
                 validate_identifier("task", task)?;
                 if artifacts.len() > MAX_STATE_UPDATE_ARTIFACTS {
@@ -507,6 +675,82 @@ impl EventDetail {
                         }
                     }
                 }
+                if let Some(approval_seq) = spec_approval_seq {
+                    if *approval_seq == 0 {
+                        return Err(ArlogError::InvalidInput {
+                            field: "spec_approval_seq",
+                            reason: "must be >= 1",
+                        });
+                    }
+                    if *phase != Some(TaskPhase::SpecLocked) {
+                        return Err(ArlogError::InvalidInput {
+                            field: "spec_approval_seq",
+                            reason: "is only allowed when phase is SPEC_LOCKED",
+                        });
+                    }
+                }
+                if let Some(verdict) = audit_verdict {
+                    validate_audit_verdict_summary(&verdict.summary)?;
+                    if *status != TaskStatus::InProgress {
+                        return Err(ArlogError::InvalidInput {
+                            field: "audit_verdict",
+                            reason: "audit_verdict requires status IN_PROGRESS",
+                        });
+                    }
+                    if evidence.is_some()
+                        || note.is_some()
+                        || claim.is_some()
+                        || !artifacts.is_empty()
+                        || spec_path.is_some()
+                        || !context_files.is_empty()
+                        || !depends_on.is_empty()
+                        || task_class.is_some()
+                        || step_contract.is_some()
+                        || spec_approval_seq.is_some()
+                    {
+                        return Err(ArlogError::InvalidInput {
+                            field: "audit_verdict",
+                            reason: "audit_verdict cannot be combined with note, artifacts, pointers, claim, class, step_contract, spec_approval_seq, or completion evidence",
+                        });
+                    }
+                    match verdict.outcome {
+                        AuditVerdictOutcome::Pass if *phase != Some(TaskPhase::Audited) => {
+                            return Err(ArlogError::InvalidInput {
+                                field: "phase",
+                                reason: "audit_verdict PASS requires phase AUDITED",
+                            });
+                        }
+                        AuditVerdictOutcome::NeedsRemediation if phase.is_some() => {
+                            return Err(ArlogError::InvalidInput {
+                                field: "phase",
+                                reason: "audit_verdict NEEDS_REMEDIATION must not specify phase",
+                            });
+                        }
+                        _ => {}
+                    }
+                } else if *phase == Some(TaskPhase::Audited) {
+                    return Err(ArlogError::InvalidInput {
+                        field: "audit_verdict",
+                        reason: "phase AUDITED requires audit_verdict with outcome PASS",
+                    });
+                }
+                if matches!(phase, Some(TaskPhase::SpecLocked | TaskPhase::Implemented)) {
+                    if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                        return Err(ArlogError::InvalidInput {
+                            field: "phase",
+                            reason: "SPEC_LOCKED/IMPLEMENTED phase cannot be combined with terminal status",
+                        });
+                    }
+                    if matches!(
+                        claim,
+                        Some(TaskClaimAction::Claim | TaskClaimAction::Reclaim { .. })
+                    ) {
+                        return Err(ArlogError::InvalidInput {
+                            field: "claim",
+                            reason: "phase handoff (SPEC_LOCKED/IMPLEMENTED) auto-releases claims and cannot be combined with claim/reclaim",
+                        });
+                    }
+                }
                 if *status == TaskStatus::Cancelled
                     && note.as_deref().is_none_or(|n| n.trim().is_empty())
                 {
@@ -557,6 +801,7 @@ impl EventDetail {
                 authority_tier,
                 session_id,
                 is_proof_waiver,
+                autonomous_grant_tasks,
                 ..
             } => {
                 if let Some(req_id) = request_id {
@@ -566,6 +811,15 @@ impl EventDetail {
                     validate_identifier("task", task_name)?;
                 }
                 validate_identifier("session_id", session_id)?;
+                if let Some(grant_tasks) = autonomous_grant_tasks {
+                    if *authority_tier != AuthorityTier::HumanCli {
+                        return Err(ArlogError::UnauthorizedAuthority {
+                            required: AuthorityTier::HumanCli,
+                            actual: *authority_tier,
+                        });
+                    }
+                    validate_autonomous_max_tasks(*grant_tasks)?;
+                }
                 if *is_proof_waiver {
                     if *authority_tier != AuthorityTier::HumanCli {
                         return Err(ArlogError::UnauthorizedAuthority {
@@ -649,6 +903,7 @@ impl EventDetail {
                 context_files,
                 depends_on,
                 claim,
+                audit_verdict,
                 ..
             } => {
                 task.zeroize();
@@ -669,6 +924,9 @@ impl EventDetail {
                 }
                 if let Some(TaskClaimAction::Reclaim { reason }) = claim {
                     reason.zeroize();
+                }
+                if let Some(verdict) = audit_verdict {
+                    verdict.summary.zeroize();
                 }
             }
             Self::HumanRequest {

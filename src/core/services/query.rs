@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 
 use crate::core::domain::{
-    AuthorityTier, Event, MAX_HANDOFF_BUDGET_BYTES, PendingHumanGate, RecordedDecision,
-    SaeRateWindow, SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus,
-    validate_branch_name, validate_identifier, validate_task_handoff_budget,
+    AuthorityTier, Event, GovernancePolicy, MAX_HANDOFF_BUDGET_BYTES, PendingHumanGate,
+    RecordedDecision, SaeRateWindow, SecurityViolation, SessionState, TaskContextPacket,
+    TaskDependencyStatus, validate_branch_name, validate_identifier, validate_task_handoff_budget,
 };
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort};
 use crate::error::ArlogError;
 
 use super::diagnostics::{
     AuditDigestOutput, AuditDigestRequest, EventFilter, LedgerStats, ProofDetail,
-    ProofDetailRequest, build_audit_digest, compute_ledger_stats, extract_proof_detail,
+    ProofDetailRequest, build_audit_digest_with_policy, compute_ledger_stats, extract_proof_detail,
     filter_recent_events,
 };
 use super::replay::{replay_state_until, verify_event_chain};
@@ -22,6 +22,7 @@ pub struct QueryService<S, H, P> {
     store: S,
     hasher: H,
     projector: P,
+    governance: GovernancePolicy,
 }
 
 impl<S, H, P> QueryService<S, H, P>
@@ -35,7 +36,17 @@ where
             store,
             hasher,
             projector,
+            governance: GovernancePolicy::default(),
         }
+    }
+
+    pub fn with_governance(mut self, policy: GovernancePolicy) -> Self {
+        self.governance = policy;
+        self
+    }
+
+    pub fn governance_policy(&self) -> GovernancePolicy {
+        self.governance
     }
 
     pub fn get_filtered_events(
@@ -77,7 +88,9 @@ where
             let skip = events.len().saturating_sub(DEFAULT_STATS_HANDOFF_TAIL);
             events.get(skip..).unwrap_or(&[])
         };
-        let handoff = self.projector.to_compact_handoff(&state, delta);
+        let handoff = self
+            .projector
+            .to_compact_handoff_with_policy(&state, delta, self.governance);
         Ok(compute_ledger_stats(
             &state,
             &events,
@@ -94,7 +107,7 @@ where
     ) -> Result<AuditDigestOutput, ArlogError> {
         validate_branch_name(branch)?;
         let (state, events) = self.store.read_branch_for_audit(branch)?;
-        build_audit_digest(&state, &events, &self.hasher, req)
+        build_audit_digest_with_policy(&state, &events, &self.hasher, req, self.governance)
     }
 
     pub fn get_proof_detail(
@@ -117,7 +130,8 @@ where
         validate_identifier("task", task)?;
         validate_task_handoff_budget(max_bytes)?;
         let state = self.store.load_state(branch)?;
-        self.projector.to_task_handoff(&state, task, max_bytes)
+        self.projector
+            .to_task_handoff_with_policy(&state, task, max_bytes, self.governance)
     }
 
     pub fn get_task_context(
@@ -187,6 +201,9 @@ where
             halted: state.halted,
             halt_reason: state.halt_reason,
             current_goal: state.current_goal,
+            orchestration_mode: self.governance.mode,
+            max_audit_rounds: self.governance.max_audit_rounds,
+            autonomous_grant: state.autonomous_grant,
             task: task.to_owned(),
             record,
             dependencies,
@@ -238,7 +255,9 @@ where
         } else {
             self.store.read_recent(branch, tail_limit, None)?
         };
-        Ok(self.projector.to_compact_handoff(&state, &delta))
+        Ok(self
+            .projector
+            .to_compact_handoff_with_policy(&state, &delta, self.governance))
     }
 
     fn verify_chain(&self, branch: &str) -> Result<u64, ArlogError> {

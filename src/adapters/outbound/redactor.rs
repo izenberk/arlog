@@ -209,6 +209,7 @@ impl Redactor for RegexRedactor {
                 spec_path,
                 context_files,
                 claim,
+                audit_verdict,
                 ..
             } => {
                 self.redact_opt_field_in_place(note);
@@ -221,6 +222,9 @@ impl Redactor for RegexRedactor {
                 }
                 if let Some(crate::core::domain::TaskClaimAction::Reclaim { reason }) = claim {
                     self.redact_field_in_place(reason);
+                }
+                if let Some(verdict) = audit_verdict {
+                    self.redact_field_in_place(&mut verdict.summary);
                 }
             }
             EventDetail::HumanRequest {

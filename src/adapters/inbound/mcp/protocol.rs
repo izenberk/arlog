@@ -16,16 +16,21 @@ const MAX_TOOL_ERROR_MSG_BYTES: usize = 1_024;
 
 pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "\
 arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. Tier-2 HumanCli).
-1. Session Start: Call arlog_get_state (pass `task` for a compact <=2 KiB task packet, or omit for branch handoff) and arlog_verify_chain before planning or editing.
-2. Halt Safety: If halted=true or chain verification fails, stop all ledger mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
-3. Authority & Claim Boundary: Agents operate at Tier-1 only; never bypass Tier-2 actions (allowlist, approvals, waivers, session rollover). Branches enforce at most 1 active mutating task claim; unauthorized mutations or claim conflicts emit SecurityAudit alerts. Forced reclaim requires a non-empty reason.
-4. OS-Verified Proofs & Stale-Proof Guard: Never mark COMPLETED without prior OS-verified GREEN proof(s) via arlog_run_proof_suite or arlog_run_proof (reference exact seqs via proof or proof_set). Finish ALL file edits before final proofs; post-proof edits fail closed with STALE_PROOF unless waived (`arlog decide --waive-proof`).
-5. Audit & Drill-Down: Use arlog_get_audit_digest and arlog_get_proof_detail for cross-model review. Run `arlog skill print` (or `--cli-ref`) for arlog-ops docs.";
+1. Session Start: Call arlog_get_state (pass `task` for <=2 KiB task packet) and arlog_verify_chain before planning or editing.
+2. Halt Safety: If halted=true or chain verification fails, stop mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
+3. Authority, Claims & Governance: Agents are Tier-1 only (modes/grants/allowlist/waivers/approvals are Tier-2 CLI). Max 1 active mutating claim per branch; phase handoffs (SPEC_LOCKED/IMPLEMENTED) auto-release claims. In orchestrated modes, feature tasks follow SPEC_LOCKED -> IMPLEMENTED -> AUDITED(PASS) -> COMPLETED (distinct-actor audit; 3-round circuit breaker escalates to Human).
+4. OS-Verified Proofs: Run arlog_run_proof_suite/arlog_run_proof after ALL edits and cite exact seqs via proof or proof_set; post-proof edits fail with STALE_PROOF unless waived.
+5. Audit & Docs: Use arlog_get_audit_digest and arlog_get_proof_detail for review. Run `arlog skill print` (or `--cli-ref`) for docs.";
 
 pub const MCP_READ_ONLY_INSTRUCTIONS: &str = "\
 arlog MCP server is running in READ-ONLY audit mode (zero mutations, zero write locks, zero proof execution).
 Available read/audit tools: arlog_get_state, arlog_get_recent_events, arlog_verify_chain, arlog_get_branch_state (in-memory switch only), arlog_get_audit_digest (deterministic risk flags + char budget), and arlog_get_proof_detail (byte-ranged proof snippet drill-down).
 Start reviews with arlog_get_audit_digest and inspect flagged proof seqs via arlog_get_proof_detail.";
+
+pub const MCP_AUDITOR_INSTRUCTIONS: &str = "\
+arlog MCP server is running with --role auditor (read/audit tools + verdict-only state_update).
+Allowed mutations: ONLY arlog_append_event(type: \"state_update\", status: \"IN_PROGRESS\", audit_verdict: { outcome: \"PASS\"|\"NEEDS_REMEDIATION\", summary }) with phase \"AUDITED\" for PASS (omit phase for NEEDS_REMEDIATION).
+Forbidden: file_diff, rationale, tool_call, run_proof, claims, pointers, and COMPLETED. Core enforces distinct-actor separation from task implementers.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -114,6 +119,11 @@ pub enum McpToolErrorCode {
     TaskClaimConflict,
     ActiveClaimLimitExceeded,
     UnauthorizedTaskMutation,
+    StepContractViolation,
+    SelfAuditForbidden,
+    RoleUnauthorized,
+    AutonomousBudgetExhausted,
+    AutonomousGrantRequired,
     MissingVerificationProof,
     InvalidCompletionEvidence,
     StaleProof,
@@ -149,6 +159,11 @@ impl McpToolErrorCode {
             ArlogError::TaskClaimConflict { .. } => Self::TaskClaimConflict,
             ArlogError::ActiveClaimLimitExceeded { .. } => Self::ActiveClaimLimitExceeded,
             ArlogError::UnauthorizedTaskMutation { .. } => Self::UnauthorizedTaskMutation,
+            ArlogError::StepContractViolation { .. } => Self::StepContractViolation,
+            ArlogError::SelfAuditForbidden { .. } => Self::SelfAuditForbidden,
+            ArlogError::RoleUnauthorized { .. } => Self::RoleUnauthorized,
+            ArlogError::AutonomousBudgetExhausted { .. } => Self::AutonomousBudgetExhausted,
+            ArlogError::AutonomousGrantRequired { .. } => Self::AutonomousGrantRequired,
             ArlogError::MissingVerificationProof { .. } => Self::MissingVerificationProof,
             ArlogError::InvalidCompletionEvidence { .. } => Self::InvalidCompletionEvidence,
             ArlogError::StaleProof { .. } => Self::StaleProof,
@@ -413,6 +428,21 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         ArlogError::UnauthorizedTaskMutation { .. } => {
             "Do not mutate another actor's claimed task. Coordinate with the orchestrator or wait for release/reclaim."
         }
+        ArlogError::StepContractViolation { .. } => {
+            "Follow the Step Contract order (SPEC_LOCKED -> IMPLEMENTED with fresh GREEN proof -> AUDITED PASS -> COMPLETED) and satisfy mode human-approval rules."
+        }
+        ArlogError::SelfAuditForbidden { .. } => {
+            "An implementer actor cannot audit its own task. Spawn an independent auditor with a distinct actor identity (`arlog mcp --role auditor`)."
+        }
+        ArlogError::RoleUnauthorized { .. } => {
+            "This MCP server's --role does not permit this operation. Hand off to the appropriately roled worker or orchestrator."
+        }
+        ArlogError::AutonomousBudgetExhausted { .. } => {
+            "Autonomous run task cap reached. Pause and ask a human operator to issue a fresh grant via `arlog mode grant --tasks <N>`."
+        }
+        ArlogError::AutonomousGrantRequired { .. } => {
+            "master_autonomous mode requires an active Tier-2 run grant. Ask a human operator to run `arlog mode grant --tasks <N>`."
+        }
         ArlogError::MissingVerificationProof { .. } => {
             "Run an allowlisted verification command via arlog_run_proof until GREEN, then retry COMPLETED with proof or proof_set evidence."
         }
@@ -558,6 +588,11 @@ mod tests {
         assert!(!super::MCP_READ_ONLY_INSTRUCTIONS.is_empty());
         assert!(
             super::MCP_READ_ONLY_INSTRUCTIONS.len()
+                <= crate::core::domain::MAX_MCP_INSTRUCTIONS_BYTES
+        );
+        assert!(!super::MCP_AUDITOR_INSTRUCTIONS.is_empty());
+        assert!(
+            super::MCP_AUDITOR_INSTRUCTIONS.len()
                 <= crate::core::domain::MAX_MCP_INSTRUCTIONS_BYTES
         );
     }

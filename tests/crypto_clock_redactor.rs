@@ -23,6 +23,7 @@ fn sample_event() -> Event {
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
+        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail: EventDetail::Intent {
@@ -367,6 +368,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         session_id: "sess-INTERNAL_TOKEN".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: false,
+        autonomous_grant_tasks: None,
     };
     redactor.sanitize_payload(&mut dec);
     assert_eq!(
@@ -380,6 +382,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             session_id: "sess-INTERNAL_TOKEN".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            autonomous_grant_tasks: None,
         }
     );
 
@@ -435,6 +438,11 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
+        task_class: None,
+        step_contract: None,
+        phase: None,
+        audit_verdict: None,
+        spec_approval_seq: None,
     };
     redactor.sanitize_payload(&mut state_upd);
     assert_eq!(
@@ -449,6 +457,11 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
+            task_class: None,
+            step_contract: None,
+            phase: None,
+            audit_verdict: None,
+            spec_approval_seq: None,
         }
     );
 

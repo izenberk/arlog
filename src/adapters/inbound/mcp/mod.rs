@@ -5,6 +5,8 @@ pub mod tools;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+use crate::core::domain::AgentRole;
+
 pub const MAX_MCP_FRAME_BYTES: usize = 262_144;
 pub const INITIAL_FRAME_BUF_CAPACITY: usize = 8_192;
 pub const DEFAULT_MCP_ACTOR: &str = "agent-mcp";
@@ -28,6 +30,7 @@ pub struct McpServerConfig {
     pub default_actor: Option<String>,
     pub default_model_id: Option<String>,
     pub read_only: bool,
+    pub role: Option<AgentRole>,
 }
 
 pub fn serve_mcp<R, WOut, WErr>(
@@ -73,6 +76,7 @@ where
             default_actor: None,
             default_model_id: None,
             read_only: false,
+            role: None,
         },
         stdin,
         stdout,

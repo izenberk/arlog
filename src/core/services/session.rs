@@ -99,6 +99,7 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
             branch: DEFAULT_BRANCH.to_owned(),
             actor: actor.to_owned(),
             model_id: None,
+            role: None,
             prev_hash: final_state.last_hash.clone(),
             hash: String::new(),
             detail,
@@ -131,11 +132,12 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
         carried_goal = true;
     }
 
-    // 2. Non-superseded, non-waiver Tier-2 HumanCli decisions (ascending seq)
+    // 2. Non-superseded, non-waiver, non-autonomous-grant Tier-2 HumanCli decisions (ascending seq)
     for (&orig_seq, rec) in &source_state.decisions {
         if rec.authority_tier != AuthorityTier::HumanCli
             || rec.superseded_by.is_some()
             || rec.is_proof_waiver
+            || rec.autonomous_grant_tasks.is_some()
         {
             continue;
         }
@@ -197,6 +199,7 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
             session_id: new_session_id.to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            autonomous_grant_tasks: None,
         })?;
         carried_decisions = carried_decisions.saturating_add(1);
     }
@@ -221,6 +224,11 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
                 context_files: rec.context_files.clone(),
                 depends_on: rec.depends_on.clone(),
                 claim: None,
+                task_class: (!rec.task_class.is_default()).then_some(rec.task_class),
+                step_contract: rec.step_contract_enabled.then_some(true),
+                phase: None,
+                audit_verdict: None,
+                spec_approval_seq: None,
             })?;
             carried_task_names.insert(task_name.as_str());
             carried_tasks = carried_tasks.saturating_add(1);

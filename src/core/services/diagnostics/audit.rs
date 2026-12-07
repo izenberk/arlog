@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::core::domain::{
-    AUDIT_HIGH_RETRY_THRESHOLD, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS, Event,
-    EventDetail, GitStateBinding, MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS,
-    MIN_AUDIT_DIGEST_MAX_CHARS, ProofStage, SessionState, TaskRecord, TaskStatus, VERIFIER_ACTOR,
-    truncate_utf8_summary, validate_identifier,
+    AUDIT_HIGH_RETRY_THRESHOLD, AuditVerdictOutcome, CompletionEvidence,
+    DEFAULT_AUDIT_DIGEST_MAX_CHARS, Event, EventDetail, GitStateBinding, GovernancePolicy,
+    MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
+    OrchestrationMode, ProofStage, SecurityViolation, SessionState, TaskClass, TaskPhase,
+    TaskRecord, TaskStatus, VERIFIER_ACTOR, truncate_utf8_summary, validate_identifier,
 };
 use crate::core::ports::Hasher;
 use crate::core::services::replay::verify_event_chain;
@@ -56,14 +57,19 @@ pub enum RiskFlagCode {
     ProofDigestTruncated,
     UnresolvedBlockingGate,
     TaskClaimViolation,
+    StepContractViolation,
+    RoleViolation,
+    AuditCircuitBreakerTripped,
     SecurityAlert,
     ForcedClaimReclaim,
+    SameModelAudit,
     FailedProofUnrecovered,
     HighRetryLoop,
     ProofDirtyTree,
     ProofNonGit,
     StaleOpenTask,
     MissingTaskRationale,
+    UnroledOrchestratedMutation,
     SingleIdentityExecution,
 }
 
@@ -94,6 +100,18 @@ pub struct AuditTaskSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<&'static str>,
     pub modified_files_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_class: Option<TaskClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TaskPhase>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub audit_rounds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_audit_outcome: Option<AuditVerdictOutcome>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,11 +128,23 @@ pub struct AuditEventRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditAutonomousGrantSummary {
+    pub decision_seq: u64,
+    pub actor: String,
+    pub consumed: usize,
+    pub max_tasks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditDigest {
     pub session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
     pub branch: String,
+    #[serde(skip_serializing_if = "OrchestrationMode::is_default")]
+    pub orchestration_mode: OrchestrationMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autonomous_grant: Option<AuditAutonomousGrantSummary>,
     pub last_seq: u64,
     pub total_events: usize,
     pub scoped_events: usize,
@@ -152,6 +182,16 @@ pub fn build_audit_digest<H: Hasher>(
     events: &[Event],
     hasher: &H,
     req: &AuditDigestRequest,
+) -> Result<AuditDigestOutput, ArlogError> {
+    build_audit_digest_with_policy(state, events, hasher, req, GovernancePolicy::default())
+}
+
+pub fn build_audit_digest_with_policy<H: Hasher>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    req: &AuditDigestRequest,
+    policy: GovernancePolicy,
 ) -> Result<AuditDigestOutput, ArlogError> {
     if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&req.max_chars) {
         return Err(ArlogError::InvalidInput {
@@ -212,7 +252,7 @@ pub fn build_audit_digest<H: Hasher>(
     collect_proof_flags(&scoped, &mut flags);
     collect_gate_and_security_flags(state, &scoped, req.task.as_deref(), &mut flags);
     collect_task_flags(state, events, req.task.as_deref(), &mut flags);
-    collect_identity_flags(&scoped, &mut flags);
+    collect_identity_flags(&scoped, policy, &mut flags);
 
     flags.sort_by(|a, b| {
         a.severity
@@ -230,6 +270,16 @@ pub fn build_audit_digest<H: Hasher>(
         session: state.session_id.clone(),
         parent_session: state.parent_session.clone(),
         branch: state.branch.clone(),
+        orchestration_mode: policy.mode,
+        autonomous_grant: state
+            .autonomous_grant
+            .as_ref()
+            .map(|g| AuditAutonomousGrantSummary {
+                decision_seq: g.decision_seq,
+                actor: truncate_utf8_summary(&g.actor, 64).unwrap_or_else(|| g.actor.clone()),
+                consumed: g.consumed_tasks.len(),
+                max_tasks: g.max_tasks.min(policy.autonomous_max_tasks),
+            }),
         last_seq: state.last_seq,
         total_events: events.len(),
         scoped_events: scoped.len(),
@@ -402,11 +452,7 @@ fn collect_gate_and_security_flags(
                 continue;
             }
             reported_violations.insert(*violation);
-            let code = if *violation == crate::core::domain::SecurityViolation::TaskClaimViolation {
-                RiskFlagCode::TaskClaimViolation
-            } else {
-                RiskFlagCode::SecurityAlert
-            };
+            let code = map_security_violation_flag(*violation);
             flags.push(AuditRiskFlag {
                 severity: RiskSeverity::High,
                 code,
@@ -433,11 +479,7 @@ fn collect_gate_and_security_flags(
             }
         }
         for (violation, (latest_seq, count)) in audit_only {
-            let code = if violation == crate::core::domain::SecurityViolation::TaskClaimViolation {
-                RiskFlagCode::TaskClaimViolation
-            } else {
-                RiskFlagCode::SecurityAlert
-            };
+            let code = map_security_violation_flag(violation);
             flags.push(AuditRiskFlag {
                 severity: RiskSeverity::High,
                 code,
@@ -471,6 +513,44 @@ fn collect_task_flags(
                 task: Some(name.clone()),
                 seq: Some(*decision_seq),
                 detail: format!("completed via Tier-2 human waiver #{decision_seq}"),
+            });
+        }
+
+        if let Some(gate_id) = &rec.circuit_breaker_gate_id {
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::High,
+                code: RiskFlagCode::AuditCircuitBreakerTripped,
+                task: Some(name.clone()),
+                seq: Some(rec.last_updated_seq),
+                detail: truncate_utf8_summary(
+                    &format!(
+                        "audit circuit breaker tripped after {} rounds (gate `{gate_id}`)",
+                        rec.total_audit_rounds
+                    ),
+                    MAX_FLAG_DETAIL_BYTES,
+                )
+                .unwrap_or_default(),
+            });
+        }
+
+        if let Some(verdict) = &rec.latest_audit_verdict
+            && let Some(auditor_model) = &verdict.model_id
+            && (rec.implemented_model.as_deref() == Some(auditor_model.as_str())
+                || rec.implementer_models.iter().any(|m| m == auditor_model))
+        {
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Medium,
+                code: RiskFlagCode::SameModelAudit,
+                task: Some(name.clone()),
+                seq: Some(verdict.seq),
+                detail: truncate_utf8_summary(
+                    &format!(
+                        "auditor `{}` used same model_id `{auditor_model}` as implementer",
+                        verdict.actor
+                    ),
+                    MAX_FLAG_DETAIL_BYTES,
+                )
+                .unwrap_or_default(),
             });
         }
 
@@ -538,15 +618,69 @@ fn collect_task_flags(
     }
 }
 
-fn collect_identity_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
+fn map_security_violation_flag(violation: SecurityViolation) -> RiskFlagCode {
+    match violation {
+        SecurityViolation::TaskClaimViolation => RiskFlagCode::TaskClaimViolation,
+        SecurityViolation::StepContractViolation => RiskFlagCode::StepContractViolation,
+        SecurityViolation::RoleViolation => RiskFlagCode::RoleViolation,
+        _ => RiskFlagCode::SecurityAlert,
+    }
+}
+
+fn collect_identity_flags(
+    scoped: &[&Event],
+    policy: GovernancePolicy,
+    flags: &mut Vec<AuditRiskFlag>,
+) {
     let mut non_verifier_count = 0usize;
     let mut identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+    let mut unroled_mutations = 0usize;
+    let mut latest_unroled_seq: Option<u64> = None;
     for ev in scoped {
         if ev.actor == VERIFIER_ACTOR {
             continue;
         }
         non_verifier_count = non_verifier_count.saturating_add(1);
         identities.insert((ev.actor.as_str(), ev.model_id.as_deref()));
+
+        if policy.mode != OrchestrationMode::HumanManual && ev.role.is_none() {
+            let is_rollover_carryover = matches!(
+                &ev.detail,
+                EventDetail::StateUpdate {
+                    note: Some(n),
+                    ..
+                } if n.starts_with("Carried over from session ")
+            );
+            let is_tier1_mutation = !is_rollover_carryover
+                && matches!(
+                    ev.detail,
+                    EventDetail::Rationale { .. }
+                        | EventDetail::ToolCall { .. }
+                        | EventDetail::FileDiff { .. }
+                        | EventDetail::StateUpdate { .. }
+                        | EventDetail::HumanRequest { .. }
+                        | EventDetail::HumanDecision {
+                            authority_tier: crate::core::domain::AuthorityTier::AgentRecorded,
+                            ..
+                        }
+                );
+            if is_tier1_mutation {
+                unroled_mutations = unroled_mutations.saturating_add(1);
+                latest_unroled_seq = Some(ev.seq);
+            }
+        }
+    }
+    if unroled_mutations > 0 {
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Low,
+            code: RiskFlagCode::UnroledOrchestratedMutation,
+            task: None,
+            seq: latest_unroled_seq,
+            detail: format!(
+                "{unroled_mutations} Tier-1 mutation(s) recorded without explicit MCP --role in `{}` mode",
+                policy.mode.as_str()
+            ),
+        });
     }
     if non_verifier_count >= 2
         && identities.len() == 1
@@ -613,6 +747,11 @@ fn collect_task_summaries(
                 latest_rationale_seq: rec.latest_rationale_seq,
                 evidence,
                 modified_files_count: rec.modified_files.len(),
+                task_class: (!rec.task_class.is_default() || rec.phase.is_some())
+                    .then_some(rec.task_class),
+                phase: rec.phase,
+                audit_rounds: rec.total_audit_rounds,
+                latest_audit_outcome: rec.latest_audit_verdict.as_ref().map(|v| v.outcome),
             }
         })
         .collect()
@@ -671,6 +810,15 @@ fn enforce_digest_budget(digest: &mut AuditDigest, max_chars: usize) -> Result<S
     while !digest.tasks.is_empty() {
         digest.tasks.pop();
         digest.omitted_tasks = digest.omitted_tasks.saturating_add(1);
+        json = serialize_digest(digest)?;
+        if fits_budget(&json, max_chars) {
+            return Ok(json);
+        }
+    }
+
+    // Step 2b: Drop optional autonomous_grant summary before evicting risk flags.
+    if digest.autonomous_grant.is_some() {
+        digest.autonomous_grant = None;
         json = serialize_digest(digest)?;
         if fits_budget(&json, max_chars) {
             return Ok(json);

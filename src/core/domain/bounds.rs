@@ -72,6 +72,53 @@ pub const MAX_ACTIVE_CLAIMS_PER_BRANCH: usize = 1;
 pub const MAX_EMBEDDED_CORE_SKILL_BYTES: usize = 8_192;
 pub const MAX_EMBEDDED_CLI_REF_BYTES: usize = 16_384;
 
+pub const DEFAULT_MAX_AUDIT_ROUNDS: u32 = 3;
+pub const MIN_MAX_AUDIT_ROUNDS: u32 = 1;
+pub const MAX_MAX_AUDIT_ROUNDS: u32 = 10;
+pub const DEFAULT_AUTONOMOUS_MAX_TASKS: u32 = 5;
+pub const MIN_AUTONOMOUS_MAX_TASKS: u32 = 1;
+pub const MAX_AUTONOMOUS_MAX_TASKS: u32 = 20;
+pub const MAX_AUDIT_VERDICT_SUMMARY_BYTES: usize = 2_048;
+pub const MAX_TASK_LINEAGE_ENTRIES: usize = 32;
+pub const MAX_TASK_IMPLEMENTER_ACTORS: usize = 32;
+pub const MAX_TASK_IMPLEMENTER_MODELS: usize = 16;
+
+pub fn validate_max_audit_rounds(rounds: u32) -> Result<(), ArlogError> {
+    if (MIN_MAX_AUDIT_ROUNDS..=MAX_MAX_AUDIT_ROUNDS).contains(&rounds) {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "max_audit_rounds",
+            reason: "must be between 1 and 10 rounds",
+        })
+    }
+}
+
+pub fn validate_autonomous_max_tasks(tasks: u32) -> Result<(), ArlogError> {
+    if (MIN_AUTONOMOUS_MAX_TASKS..=MAX_AUTONOMOUS_MAX_TASKS).contains(&tasks) {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "autonomous_max_tasks",
+            reason: "must be between 1 and 20 tasks",
+        })
+    }
+}
+
+pub fn validate_audit_verdict_summary(summary: &str) -> Result<(), ArlogError> {
+    if summary.trim().is_empty()
+        || summary.len() > MAX_AUDIT_VERDICT_SUMMARY_BYTES
+        || summary.chars().any(char::is_control)
+        || contains_bidi_char(summary)
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "audit_verdict.summary",
+            reason: "must be non-empty, <= 2048 bytes, without control or BiDi characters",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_task_handoff_budget(max_bytes: usize) -> Result<(), ArlogError> {
     if (MIN_TASK_HANDOFF_BYTES..=MAX_TASK_HANDOFF_BYTES).contains(&max_bytes) {
         Ok(())

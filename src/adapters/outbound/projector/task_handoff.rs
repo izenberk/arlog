@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use crate::core::domain::{
-    AuthorityTier, PendingHumanGate, RecordedDecision, SaeRateWindow, SecurityViolation,
-    SessionState, TaskRecord, validate_task_handoff_budget,
+    AuthorityTier, GovernancePolicy, OrchestrationMode, PendingHumanGate, RecordedDecision,
+    SaeRateWindow, SecurityViolation, SessionState, TaskRecord, validate_task_handoff_budget,
 };
 use crate::error::ArlogError;
 
@@ -23,6 +23,7 @@ pub(crate) fn render_task_handoff(
     state: &SessionState,
     task: &str,
     max_bytes: usize,
+    policy: GovernancePolicy,
 ) -> Result<String, ArlogError> {
     validate_task_handoff_budget(max_bytes)?;
     let record = state
@@ -61,6 +62,7 @@ pub(crate) fn render_task_handoff(
         state,
         task,
         record,
+        policy,
         id_cap,
         text_cap,
         max_bytes.saturating_sub(tier1_floor),
@@ -78,13 +80,15 @@ pub(crate) fn render_task_handoff(
     );
     append_tier1_alerts(&mut out, state, max_bytes);
 
-    // Tier 2: Actionable task context (goal, spec_path, proof, rationale, depends_on, context_files)
+    // Tier 2: Actionable task context (goal, spec_path, audit verdict, proof, rationale, depends_on, context_files)
     append_tier2_scalars(&mut out, state, record, text_cap, max_bytes);
+    append_tier2_audit_verdict(&mut out, record, id_cap, text_cap, max_bytes);
     append_tier2_proof_and_rationale(&mut out, record, text_cap, max_bytes);
     append_tier2_pointers(&mut out, state, record, id_cap, text_cap, max_bytes);
 
-    // Tier 3: Supporting context (active decisions, modified_files, last_error)
+    // Tier 3: Supporting context (active decisions, lineage, modified_files, last_error)
     append_tier3_decisions(&mut out, state, task, text_cap, max_bytes);
+    append_tier3_lineage(&mut out, record, id_cap, max_bytes);
     append_tier3_modified_and_error(&mut out, record, text_cap, max_bytes);
 
     Ok(out)
@@ -128,11 +132,13 @@ fn yaml_quote_bounded(raw: &str, max_quoted_bytes: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_tier0_header(
     out: &mut String,
     state: &SessionState,
     task: &str,
     record: &TaskRecord,
+    policy: GovernancePolicy,
     id_cap: usize,
     text_cap: usize,
     tier0_limit: usize,
@@ -181,6 +187,58 @@ fn append_tier0_header(
         tier0_limit,
     );
     let _ = try_push(out, &format!("verification: {badge}\n"), tier0_limit);
+    if policy.mode != OrchestrationMode::HumanManual {
+        let _ = try_push(
+            out,
+            &format!("mode: {}\n", yaml_quote(policy.mode.as_str())),
+            tier0_limit,
+        );
+    }
+    if !record.task_class.is_default() || record.phase.is_some() {
+        let _ = try_push(
+            out,
+            &format!("task_class: {}\n", yaml_quote(record.task_class.as_str())),
+            tier0_limit,
+        );
+    }
+    if let Some(phase) = record.phase {
+        let _ = try_push(
+            out,
+            &format!("phase: {}\n", yaml_quote(phase.as_str())),
+            tier0_limit,
+        );
+    }
+    if record.audit_round_in_window > 0 || record.total_audit_rounds > 0 {
+        let _ = try_push(
+            out,
+            &format!(
+                "audit_round: \"{}/{} (total {})\"\n",
+                record.audit_round_in_window, policy.max_audit_rounds, record.total_audit_rounds
+            ),
+            tier0_limit,
+        );
+    }
+    if let Some(parent_session) = &state.parent_session {
+        let safe_parent = yaml_quote_bounded(parent_session, id_cap);
+        let _ = try_push(
+            out,
+            &format!("parent_session: {safe_parent}\n"),
+            tier0_limit,
+        );
+    }
+    if let Some(grant) = &state.autonomous_grant {
+        let cap = grant.max_tasks.min(policy.autonomous_max_tasks);
+        let _ = try_push(
+            out,
+            &format!(
+                "autonomous_grant: \"#{} {}/{}\"\n",
+                grant.decision_seq,
+                grant.consumed_tasks.len(),
+                cap
+            ),
+            tier0_limit,
+        );
+    }
 
     if state.halted
         && let Some(reason) = &state.halt_reason
@@ -367,6 +425,34 @@ fn append_tier2_scalars(
     }
 }
 
+fn append_tier2_audit_verdict(
+    out: &mut String,
+    record: &TaskRecord,
+    id_cap: usize,
+    text_cap: usize,
+    max_bytes: usize,
+) {
+    let Some(verdict) = &record.latest_audit_verdict else {
+        return;
+    };
+    let actor = yaml_quote_bounded(&verdict.actor, id_cap);
+    let outcome = yaml_quote(verdict.outcome.as_str());
+    let summary = yaml_quote_bounded(&verdict.summary, text_cap);
+    let mut block = format!(
+        "latest_audit:\n  seq: {}\n  outcome: {outcome}\n  actor: {actor}\n",
+        verdict.seq
+    );
+    if let Some(m) = &verdict.model_id {
+        let model = yaml_quote_bounded(m, id_cap);
+        let _ = writeln!(block, "  model_id: {model}");
+    }
+    let _ = writeln!(block, "  summary: {summary}");
+    if !try_push(out, &block, max_bytes) {
+        let compact = format!("latest_audit_outcome: {outcome}\n");
+        let _ = try_push(out, &compact, max_bytes);
+    }
+}
+
 fn append_tier2_proof_and_rationale(
     out: &mut String,
     record: &TaskRecord,
@@ -550,6 +636,57 @@ fn append_tier3_decisions(
         let omitted = relevant.len().saturating_sub(written);
         if omitted > 0 {
             let _ = try_push(out, &format!("decisions_omitted: {omitted}\n"), max_bytes);
+        }
+    }
+}
+
+fn append_tier3_lineage(out: &mut String, record: &TaskRecord, id_cap: usize, max_bytes: usize) {
+    if record.lineage.is_empty() {
+        return;
+    }
+    let mut block = String::from("lineage:\n");
+    let mut written = 0usize;
+    let total = record.lineage.len();
+    for entry in record.lineage.iter().rev() {
+        let actor = yaml_quote_bounded(&entry.actor, id_cap);
+        let kind = yaml_quote(entry.kind.as_str());
+        let mut line = format!("  - {{ seq: {}, kind: {kind}, actor: {actor}", entry.seq);
+        if let Some(role) = entry.role {
+            let _ = write!(line, ", role: {}", yaml_quote(role.as_str()));
+        }
+        if let Some(m) = &entry.model_id {
+            let _ = write!(line, ", model: {}", yaml_quote_bounded(m, id_cap));
+        }
+        if let Some(round) = entry.round {
+            let _ = write!(line, ", round: {round}");
+        }
+        line.push_str(" }\n");
+        let remaining = total.saturating_sub(written.saturating_add(1));
+        let reserve = if remaining > 0 || record.lineage_omitted > 0 {
+            28
+        } else {
+            0
+        };
+        if out
+            .len()
+            .saturating_add(block.len())
+            .saturating_add(line.len())
+            .saturating_add(reserve)
+            <= max_bytes
+        {
+            block.push_str(&line);
+            written = written.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if written > 0 {
+        let _ = try_push(out, &block, max_bytes);
+        let omitted = total
+            .saturating_sub(written)
+            .saturating_add(record.lineage_omitted as usize);
+        if omitted > 0 {
+            let _ = try_push(out, &format!("lineage_omitted: {omitted}\n"), max_bytes);
         }
     }
 }

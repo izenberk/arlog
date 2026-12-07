@@ -88,6 +88,7 @@ fn append_direct_event(
                 branch: tx.branch().to_owned(),
                 actor: actor.to_owned(),
                 model_id: model_id.map(str::to_owned),
+                role: None,
                 prev_hash: state.last_hash.clone(),
                 hash: String::new(),
                 detail,
@@ -333,6 +334,11 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
+            task_class: None,
+            step_contract: None,
+            phase: None,
+            audit_verdict: None,
+            spec_approval_seq: None,
         },
     );
     // Write session.md at seq #1 so subsequent events make it stale
@@ -404,6 +410,11 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
+            task_class: None,
+            step_contract: None,
+            phase: None,
+            audit_verdict: None,
+            spec_approval_seq: None,
         },
     );
 
@@ -488,6 +499,7 @@ fn o4_mcp_read_only_isolation_and_in_memory_branch_switch() {
             default_actor: None,
             default_model_id: Some("model-x".to_owned()),
             read_only: true,
+            role: None,
         },
         Cursor::new(Vec::new()),
         &mut bad_stdout,
@@ -597,6 +609,11 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
+            task_class: None,
+            step_contract: None,
+            phase: None,
+            audit_verdict: None,
+            spec_approval_seq: None,
         },
     );
     // 2. Unverified proof + mutated + truncated + dirty git state
@@ -689,6 +706,7 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             session_id: store.active_session_and_branch().expect("head").0,
             supersedes_seq: None,
             is_proof_waiver: true,
+            autonomous_grant_tasks: None,
         },
     );
     append_direct_event(
@@ -708,6 +726,11 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
+            task_class: None,
+            step_contract: None,
+            phase: None,
+            audit_verdict: None,
+            spec_approval_seq: None,
         },
     );
     // Push tip >= 11 so stale-t has lag >= 10

@@ -5,17 +5,19 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::core::domain::bounds::{
-    GENESIS_HASH, LOCK_TIMEOUT_SECS, LOG_ROTATION_BYTES, MAX_ALLOWLIST_RULES,
-    MAX_ARG_PREFIXES_PER_RULE, MAX_ID_BYTES, MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES,
-    MAX_PROOF_SUITE_ARG_BYTES, MAX_PROOF_SUITE_STEP_ARGS, MAX_PROOF_SUITE_STEPS,
-    MAX_PROOF_SUITE_TOTAL_ARGV_BYTES, MAX_PROOF_SUITES, MAX_PROOF_TIMEOUT_SECS,
-    MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW, SAE_WINDOW_SECS, SCHEMA_VERSION_V1,
-    parse_tz_offset_secs, validate_branch_name, validate_green_output_max_bytes,
-    validate_identifier,
+    DEFAULT_AUTONOMOUS_MAX_TASKS, DEFAULT_MAX_AUDIT_ROUNDS, GENESIS_HASH, LOCK_TIMEOUT_SECS,
+    LOG_ROTATION_BYTES, MAX_ALLOWLIST_RULES, MAX_ARG_PREFIXES_PER_RULE, MAX_ID_BYTES,
+    MAX_LOG_ROTATION_BYTES, MAX_PATTERN_BYTES, MAX_PROOF_SUITE_ARG_BYTES,
+    MAX_PROOF_SUITE_STEP_ARGS, MAX_PROOF_SUITE_STEPS, MAX_PROOF_SUITE_TOTAL_ARGV_BYTES,
+    MAX_PROOF_SUITES, MAX_PROOF_TIMEOUT_SECS, MAX_REDACT_PATTERNS, SAE_MAX_EVENTS_PER_WINDOW,
+    SAE_WINDOW_SECS, SCHEMA_VERSION_V1, parse_tz_offset_secs, validate_autonomous_max_tasks,
+    validate_branch_name, validate_green_output_max_bytes, validate_identifier,
+    validate_max_audit_rounds,
 };
 use crate::core::domain::event::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, ProofStage,
-    SecurityViolation, TaskStatus, UntrackedPolicy,
+    A2HIntent, AgentRole, AuditVerdictOutcome, AuthorityTier, CompletionEvidence, Event,
+    GitStateBinding, GovernancePolicy, OrchestrationMode, ProofStage, SecurityViolation, TaskClass,
+    TaskPhase, TaskStatus, UntrackedPolicy,
 };
 use crate::error::ArlogError;
 
@@ -56,8 +58,18 @@ pub struct SessionState {
     pub pending_gates: BTreeMap<String, PendingHumanGate>,
     pub decisions: BTreeMap<u64, RecordedDecision>,
     pub sae_windows: BTreeMap<SecurityViolation, SaeRateWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_grant: Option<AutonomousRunGrant>,
     pub halted: bool,
     pub halt_reason: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl SessionState {
@@ -85,6 +97,7 @@ impl SessionState {
             pending_gates: BTreeMap::new(),
             decisions: BTreeMap::new(),
             sae_windows: BTreeMap::new(),
+            autonomous_grant: None,
             halted: false,
             halt_reason: None,
         }
@@ -132,10 +145,70 @@ impl SessionState {
             pending_gates: base_state.pending_gates.clone(),
             decisions: base_state.decisions.clone(),
             sae_windows: BTreeMap::new(),
+            autonomous_grant: None,
             halted: false,
             halt_reason: None,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousRunGrant {
+    pub decision_seq: u64,
+    pub actor: String,
+    pub max_tasks: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_tasks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedAuditVerdict {
+    pub seq: u64,
+    pub round: u32,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub outcome: AuditVerdictOutcome,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LineageEventKind {
+    SpecLocked,
+    Implemented,
+    AuditPass,
+    AuditNeedsRemediation,
+    CircuitBreakerEscalated,
+    CircuitBreakerReset,
+    Completed,
+}
+
+impl LineageEventKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpecLocked => "SPEC_LOCKED",
+            Self::Implemented => "IMPLEMENTED",
+            Self::AuditPass => "AUDIT_PASS",
+            Self::AuditNeedsRemediation => "AUDIT_NEEDS_REMEDIATION",
+            Self::CircuitBreakerEscalated => "CIRCUIT_BREAKER_ESCALATED",
+            Self::CircuitBreakerReset => "CIRCUIT_BREAKER_RESET",
+            Self::Completed => "COMPLETED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseLineageEntry {
+    pub seq: u64,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+    pub kind: LineageEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +246,11 @@ pub struct TaskContextPacket {
     pub halt_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_goal: Option<String>,
+    #[serde(default)]
+    pub orchestration_mode: OrchestrationMode,
+    pub max_audit_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_grant: Option<AutonomousRunGrant>,
     pub task: String,
     pub record: TaskRecord,
     pub dependencies: Vec<TaskDependencyStatus>,
@@ -212,6 +290,42 @@ pub struct TaskRecord {
     pub last_updated_seq: u64,
     pub last_error: Option<String>,
     pub completion_evidence: Option<CompletionEvidence>,
+    #[serde(default, skip_serializing_if = "TaskClass::is_default")]
+    pub task_class: TaskClass,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub step_contract_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TaskPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implemented_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implemented_proof_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implemented_actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implemented_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remediation_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implementer_actors: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub implementer_actors_overflow: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implementer_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub implementer_models_overflow: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub audit_round_in_window: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub total_audit_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_audit_verdict: Option<RecordedAuditVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_gate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<PhaseLineageEntry>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub lineage_omitted: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +350,8 @@ pub struct RecordedDecision {
     pub superseded_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_grant_tasks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -328,6 +444,12 @@ pub struct Config {
     pub display_tz: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_untracked_policy: Option<UntrackedPolicy>,
+    #[serde(default, skip_serializing_if = "OrchestrationMode::is_default")]
+    pub orchestration_mode: OrchestrationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_audit_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_max_tasks: Option<u32>,
 }
 
 impl Default for Config {
@@ -342,6 +464,9 @@ impl Default for Config {
             log_rotation_bytes: LOG_ROTATION_BYTES,
             display_tz: None,
             git_untracked_policy: None,
+            orchestration_mode: OrchestrationMode::HumanManual,
+            max_audit_rounds: None,
+            autonomous_max_tasks: None,
         }
     }
 }
@@ -349,6 +474,23 @@ impl Default for Config {
 impl Config {
     pub fn effective_git_untracked_policy(&self) -> UntrackedPolicy {
         self.git_untracked_policy.unwrap_or_default()
+    }
+
+    pub fn effective_max_audit_rounds(&self) -> u32 {
+        self.max_audit_rounds.unwrap_or(DEFAULT_MAX_AUDIT_ROUNDS)
+    }
+
+    pub fn effective_autonomous_max_tasks(&self) -> u32 {
+        self.autonomous_max_tasks
+            .unwrap_or(DEFAULT_AUTONOMOUS_MAX_TASKS)
+    }
+
+    pub fn governance_policy(&self) -> GovernancePolicy {
+        GovernancePolicy {
+            mode: self.orchestration_mode,
+            max_audit_rounds: self.effective_max_audit_rounds(),
+            autonomous_max_tasks: self.effective_autonomous_max_tasks(),
+        }
     }
 
     pub fn validate(&self) -> Result<(), ArlogError> {
@@ -407,6 +549,12 @@ impl Config {
         }
         if let Some(tz) = &self.display_tz {
             parse_tz_offset_secs(tz)?;
+        }
+        if let Some(rounds) = self.max_audit_rounds {
+            validate_max_audit_rounds(rounds)?;
+        }
+        if let Some(max_tasks) = self.autonomous_max_tasks {
+            validate_autonomous_max_tasks(max_tasks)?;
         }
         Ok(())
     }
@@ -578,6 +726,7 @@ pub struct HumanDecisionInput {
     pub authority_tier: AuthorityTier,
     pub supersedes_seq: Option<u64>,
     pub is_proof_waiver: bool,
+    pub autonomous_grant_tasks: Option<u32>,
 }
 
 impl fmt::Debug for HumanDecisionInput {

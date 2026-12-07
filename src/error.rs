@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::core::domain::{AuthorityTier, SecurityViolation};
+use crate::core::domain::{AgentRole, AuthorityTier, SecurityViolation};
 
 #[derive(Debug, Error)]
 pub enum ArlogError {
@@ -61,6 +61,25 @@ pub enum ArlogError {
         holder: String,
         attempted_actor: String,
     },
+
+    #[error("step contract violation for task `{task}`: {reason}")]
+    StepContractViolation { task: String, reason: String },
+
+    #[error("actor `{actor}` cannot audit task `{task}` after implementing it")]
+    SelfAuditForbidden { task: String, actor: String },
+
+    #[error("MCP role `{role:?}` is not authorized to perform `{action}`")]
+    RoleUnauthorized { role: AgentRole, action: String },
+
+    #[error(
+        "autonomous run task budget exhausted ({consumed}/{max_tasks} tasks consumed); issue a fresh Tier-2 grant"
+    )]
+    AutonomousBudgetExhausted { max_tasks: u32, consumed: usize },
+
+    #[error(
+        "master_autonomous mode requires an active Tier-2 run grant before locking task `{task}`"
+    )]
+    AutonomousGrantRequired { task: String },
 
     #[error("task `{task}` cannot be marked COMPLETED without valid verification proof or waiver")]
     MissingVerificationProof { task: String },

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
-use crate::core::domain::InitPreset;
+use crate::core::domain::{AgentRole, InitPreset, OrchestrationMode};
 
 use super::{
     DEFAULT_CLI_ACTOR, DEFAULT_HANDOFF_TAIL_LIMIT, DEFAULT_TAIL_LIMIT, DEFAULT_TAIL_POLL_MS,
@@ -70,6 +70,8 @@ pub enum Command {
     Session(SessionArgs),
     /// Claim, release, or forcibly reclaim a task on the active branch (Tier 2 HumanCli)
     Claim(ClaimArgs),
+    /// Manage workspace orchestration mode, governance bounds, and autonomous run grants (Tier 2 HumanCli)
+    Mode(ModeArgs),
     /// Print or install the bundled arlog-ops agent skill
     Skill(SkillArgs),
     /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
@@ -361,11 +363,54 @@ pub struct UpdateArgs {
     pub install_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OrchestrationModeArg {
+    #[value(name = "human_manual")]
+    HumanManual,
+    #[value(name = "master_supervised")]
+    MasterSupervised,
+    #[value(name = "master_autonomous")]
+    MasterAutonomous,
+}
+
+impl From<OrchestrationModeArg> for OrchestrationMode {
+    fn from(value: OrchestrationModeArg) -> Self {
+        match value {
+            OrchestrationModeArg::HumanManual => Self::HumanManual,
+            OrchestrationModeArg::MasterSupervised => Self::MasterSupervised,
+            OrchestrationModeArg::MasterAutonomous => Self::MasterAutonomous,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentRoleArg {
+    Orchestrator,
+    Architect,
+    Implementer,
+    Auditor,
+}
+
+impl From<AgentRoleArg> for AgentRole {
+    fn from(value: AgentRoleArg) -> Self {
+        match value {
+            AgentRoleArg::Orchestrator => Self::Orchestrator,
+            AgentRoleArg::Architect => Self::Architect,
+            AgentRoleArg::Implementer => Self::Implementer,
+            AgentRoleArg::Auditor => Self::Auditor,
+        }
+    }
+}
+
 #[derive(Debug, Args, Default)]
 pub struct McpArgs {
     /// Start MCP server in strict read-only audit mode (exposes only read/audit tools; rejects all writes/proofs)
-    #[arg(long, conflicts_with_all = ["default_actor", "model_id"])]
+    #[arg(long, conflicts_with_all = ["default_actor", "model_id", "role"])]
     pub read_only: bool,
+
+    /// Optional process-level MCP role enforcement (overrides ARLOG_ROLE; conflicts with --read-only)
+    #[arg(long, value_enum, conflicts_with = "read_only")]
+    pub role: Option<AgentRoleArg>,
 
     /// Default actor recorded on MCP tool events when omitted (overrides ARLOG_ACTOR and clientInfo.name)
     #[arg(long)]
@@ -469,6 +514,69 @@ pub struct ClaimArgs {
     pub reason: Option<String>,
 
     /// Actor recorded as the claim holder or operator
+    #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ModeArgs {
+    #[command(subcommand)]
+    pub command: ModeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModeCommand {
+    /// Show active workspace orchestration mode, governance bounds, and branch autonomous run grant
+    Show {
+        /// Emit governance mode and active grant status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set workspace orchestration mode and optional governance bounds in .arlog/config.json
+    Set(ModeSetArgs),
+    /// Issue a Tier-2 HumanCli pre-approved task run grant for master_autonomous mode on the active branch
+    Grant(ModeGrantArgs),
+    /// Revoke the active autonomous run grant on the target branch
+    RevokeGrant(ModeRevokeGrantArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ModeSetArgs {
+    /// Target orchestration mode
+    #[arg(value_enum)]
+    pub mode: OrchestrationModeArg,
+
+    /// Maximum remediation audit rounds per window before circuit-breaker escalation (1..=10)
+    #[arg(long)]
+    pub max_audit_rounds: Option<u32>,
+
+    /// Maximum pre-approved tasks per master_autonomous run grant (1..=20)
+    #[arg(long)]
+    pub autonomous_max_tasks: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct ModeGrantArgs {
+    /// Number of tasks pre-approved for this autonomous run (1..=20)
+    #[arg(long)]
+    pub tasks: u32,
+
+    /// Rationale documenting the pre-approved autonomous run scope
+    #[arg(long, default_value = "Autonomous run granted via arlog CLI")]
+    pub rationale: String,
+
+    /// Actor recorded on the Tier-2 HumanCli grant event
+    #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ModeRevokeGrantArgs {
+    /// Reason for revoking the active autonomous run grant
+    #[arg(long, default_value = "Autonomous run grant revoked via arlog CLI")]
+    pub reason: String,
+
+    /// Actor recorded on the revocation event
     #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
     pub actor: String,
 }

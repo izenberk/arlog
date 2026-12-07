@@ -13,6 +13,7 @@ use crate::error::ArlogError;
 pub use audit::{
     AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
     AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
+    build_audit_digest_with_policy,
 };
 pub use stats::{
     EventTypeStat, HandoffBudgetStat, LedgerStats, ProofStats, SessionMdStat, TaskStats,

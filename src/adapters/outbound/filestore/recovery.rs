@@ -231,6 +231,7 @@ pub fn recover_and_reconcile_write<H: Hasher, C: Clock>(
             branch: meta.branch.clone(),
             actor: VERIFIER_ACTOR.to_owned(),
             model_id: None,
+            role: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::SecurityAudit {

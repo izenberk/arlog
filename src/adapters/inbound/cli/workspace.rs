@@ -12,7 +12,9 @@ use crate::adapters::outbound::{
     Blake3Hasher, FileStore, GitWorkspaceStateProvider, OsProofVerifier, RegexRedactor,
     SystemClock, TextProjector,
 };
-use crate::core::domain::{Config, ProofSuiteStep, parse_tz_offset_secs, validate_identifier};
+use crate::core::domain::{
+    Config, GovernancePolicy, ProofSuiteStep, parse_tz_offset_secs, validate_identifier,
+};
 use crate::core::ports::LedgerStore;
 use crate::core::services::{CommandService, QueryService};
 use crate::error::ArlogError;
@@ -73,9 +75,11 @@ impl WorkspaceRuntime {
         let (config, config_digest) = load_config_and_digest(&config_path)?;
         let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
+        let governance = config.governance_policy();
         let command = build_command_service(&root, &store, &clock, &hasher, config)?;
         let projector = TextProjector::with_tz_offset_secs(effective_tz);
-        let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector);
+        let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector)
+            .with_governance(governance);
 
         Ok(Self {
             root,
@@ -116,6 +120,7 @@ impl WorkspaceRuntime {
         let effective_tz =
             resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
+        let governance = config.governance_policy();
         self.command =
             build_command_service(&self.root, &self.store, &self.clock, &self.hasher, config)?;
         self.proof_suites = proof_suites;
@@ -124,9 +129,14 @@ impl WorkspaceRuntime {
             Arc::clone(&self.store),
             Arc::clone(&self.hasher),
             self.projector,
-        );
+        )
+        .with_governance(governance);
         self.config_digest = digest;
         Ok(true)
+    }
+
+    pub fn governance_policy(&self) -> GovernancePolicy {
+        self.command.governance_policy()
     }
 
     pub fn proof_suite(&self, name: &str) -> Result<&[ProofSuiteStep], ArlogError> {
@@ -189,6 +199,7 @@ fn build_command_service(
     config: Config,
 ) -> Result<ConcreteCommandService, ArlogError> {
     let untracked_policy = config.effective_git_untracked_policy();
+    let governance = config.governance_policy();
     let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
     let verifier = Arc::new(
         OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
@@ -202,7 +213,8 @@ fn build_command_service(
         Arc::clone(hasher),
         verifier,
         workspace_state,
-    ))
+    )
+    .with_governance(governance))
 }
 
 fn read_regular_file_bounded(

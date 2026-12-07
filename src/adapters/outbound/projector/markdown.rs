@@ -1,6 +1,9 @@
 use std::fmt::Write as _;
 
-use crate::core::domain::{CompletionEvidence, Event, EventDetail, ProofStage, SessionState};
+use crate::core::domain::{
+    CompletionEvidence, Event, EventDetail, GovernancePolicy, OrchestrationMode, ProofStage,
+    SessionState,
+};
 
 use super::sanitize::{
     markdown_fence, markdown_inline_code, sanitize_multiline, sanitize_single_line,
@@ -20,6 +23,7 @@ pub(crate) fn render_markdown_session(
     events: &[Event],
     display_tz_offset_secs: i32,
     proof_mode: MarkdownProofMode,
+    policy: GovernancePolicy,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
@@ -53,6 +57,26 @@ pub(crate) fn render_markdown_session(
         }
     }
     let _ = writeln!(out, "- **Branch:** {}", markdown_inline_code(&branch));
+    if policy.mode != OrchestrationMode::HumanManual || state.autonomous_grant.is_some() {
+        let _ = writeln!(
+            out,
+            "- **Orchestration Mode:** `{}` (max_audit_rounds: `{}`)",
+            policy.mode.as_str(),
+            policy.max_audit_rounds
+        );
+    }
+    if let Some(grant) = &state.autonomous_grant {
+        let cap = grant.max_tasks.min(policy.autonomous_max_tasks);
+        let safe_actor = sanitize_single_line(&grant.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+        let _ = writeln!(
+            out,
+            "- **Autonomous Grant:** `#{} ({}/{} tasks used, by {})`",
+            grant.decision_seq,
+            grant.consumed_tasks.len(),
+            cap,
+            safe_actor
+        );
+    }
     let _ = writeln!(out, "- **Last Seq:** `{}`", state.last_seq);
     let _ = writeln!(out, "- **Last Hash:** {}", markdown_inline_code(&last_hash));
 
@@ -132,6 +156,57 @@ pub(crate) fn render_markdown_session(
                 }
             }
             let _ = writeln!(out, ")");
+            if record.phase.is_some()
+                || !record.task_class.is_default()
+                || record.total_audit_rounds > 0
+                || record.latest_audit_verdict.is_some()
+            {
+                let phase_str = record.phase.map_or("NONE", |p| p.as_str());
+                let _ = writeln!(
+                    out,
+                    "  - Governance: class=`{}`, phase=`{}`, audit_rounds=`{}/{}` (total `{}`)",
+                    record.task_class.as_str(),
+                    phase_str,
+                    record.audit_round_in_window,
+                    policy.max_audit_rounds,
+                    record.total_audit_rounds
+                );
+                if let Some(verdict) = &record.latest_audit_verdict {
+                    let safe_actor =
+                        sanitize_single_line(&verdict.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                    let safe_summary =
+                        sanitize_single_line(&verdict.summary, MAX_MARKDOWN_FIELD_BYTES);
+                    let _ = writeln!(
+                        out,
+                        "  - Latest audit (#{} `{}` by `{}`): {}",
+                        verdict.seq,
+                        verdict.outcome.as_str(),
+                        safe_actor,
+                        safe_summary
+                    );
+                }
+            }
+            if !record.lineage.is_empty() {
+                let trail: Vec<String> = record
+                    .lineage
+                    .iter()
+                    .map(|e| {
+                        let a = sanitize_single_line(&e.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                        let m = e
+                            .model_id
+                            .as_deref()
+                            .map(|mv| {
+                                format!(
+                                    "/{}",
+                                    sanitize_single_line(mv, MAX_IDENTIFIER_DISPLAY_BYTES)
+                                )
+                            })
+                            .unwrap_or_default();
+                        format!("`#{}` {} ({a}{m})", e.seq, e.kind.as_str())
+                    })
+                    .collect();
+                let _ = writeln!(out, "  - Lineage: {}", trail.join(" -> "));
+            }
             if let Some(err) = &record.last_error {
                 let safe_err = sanitize_single_line(err, MAX_MARKDOWN_FIELD_BYTES);
                 if !safe_err.is_empty() {
@@ -542,6 +617,7 @@ fn render_event(
             session_id,
             supersedes_seq,
             is_proof_waiver,
+            autonomous_grant_tasks,
         } => {
             let safe_session = sanitize_single_line(session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
             let _ = write!(
@@ -552,6 +628,9 @@ fn render_event(
             );
             if *is_proof_waiver {
                 let _ = write!(out, " | **Proof Waiver:** `true`");
+            }
+            if let Some(grant_tasks) = autonomous_grant_tasks {
+                let _ = write!(out, " | **Autonomous Grant:** `{grant_tasks} tasks`");
             }
             if let Some(sup) = supersedes_seq {
                 let _ = write!(out, " | **Supersedes:** `#{sup}`");

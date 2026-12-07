@@ -24,6 +24,7 @@ fn make_event(seq: u64, branch: &str, actor: &str, detail: EventDetail) -> Event
         branch: branch.to_owned(),
         actor: actor.to_owned(),
         model_id: None,
+        role: None,
         prev_hash: if seq <= 1 {
             "GENESIS".to_owned()
         } else {
@@ -55,6 +56,24 @@ fn task_record(status: TaskStatus) -> TaskRecord {
         last_updated_seq: 0,
         last_error: None,
         completion_evidence: None,
+        task_class: arlog::core::domain::TaskClass::Feature,
+        step_contract_enabled: false,
+        phase: None,
+        implemented_seq: None,
+        implemented_proof_seq: None,
+        implemented_actor: None,
+        implemented_model: None,
+        last_remediation_seq: None,
+        implementer_actors: Vec::new(),
+        implementer_actors_overflow: false,
+        implementer_models: Vec::new(),
+        implementer_models_overflow: false,
+        audit_round_in_window: 0,
+        total_audit_rounds: 0,
+        latest_audit_verdict: None,
+        circuit_breaker_gate_id: None,
+        lineage: Vec::new(),
+        lineage_omitted: 0,
     }
 }
 
@@ -129,6 +148,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             is_proof_waiver: true,
             superseded_by: None,
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     let mut waived = task_record(TaskStatus::Completed);
@@ -147,6 +167,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             is_proof_waiver: true,
             superseded_by: Some(17),
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     state.decisions.insert(
@@ -160,6 +181,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             is_proof_waiver: false,
             superseded_by: None,
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     let mut revoked = task_record(TaskStatus::Completed);
@@ -427,6 +449,11 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
+                task_class: None,
+                step_contract: None,
+                phase: None,
+                audit_verdict: None,
+                spec_approval_seq: None,
             },
         ),
         make_event(
@@ -455,6 +482,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 session_id: "2026-12-02-001".to_owned(),
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                autonomous_grant_tasks: None,
             },
         ),
         make_event(
@@ -535,6 +563,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 is_proof_waiver: false,
                 superseded_by: Some(seq + 100),
                 summary: None,
+                autonomous_grant_tasks: None,
             },
         );
     }
@@ -550,6 +579,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 is_proof_waiver: false,
                 superseded_by: None,
                 summary: None,
+                autonomous_grant_tasks: None,
             },
         );
     }
@@ -746,6 +776,7 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
                 is_proof_waiver: false,
                 superseded_by: None,
                 summary: None,
+                autonomous_grant_tasks: None,
             },
         );
     }
@@ -916,6 +947,7 @@ fn rt_med1_tampered_unverified_proof_and_tier1_waiver_render_unverified() {
             is_proof_waiver: true,
             superseded_by: None,
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     let mut tampered_waiver = task_record(TaskStatus::Completed);
@@ -961,6 +993,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             is_proof_waiver: true,
             superseded_by: None,
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     state.decisions.insert(
@@ -974,6 +1007,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             is_proof_waiver: false,
             superseded_by: Some(3),
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
     state.decisions.insert(
@@ -987,6 +1021,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             is_proof_waiver: false,
             superseded_by: None,
             summary: None,
+            autonomous_grant_tasks: None,
         },
     );
 
@@ -1232,6 +1267,7 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
             is_proof_waiver: false,
             superseded_by: None,
             summary: Some("Lock hexagonal\x1b[31m\nboundary".to_owned()),
+            autonomous_grant_tasks: None,
         },
     );
 
@@ -1263,6 +1299,11 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
+                task_class: None,
+                step_contract: None,
+                phase: None,
+                audit_verdict: None,
+                spec_approval_seq: None,
             },
         ),
         make_event(
@@ -1369,6 +1410,11 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
+                task_class: None,
+                step_contract: None,
+                phase: None,
+                audit_verdict: None,
+                spec_approval_seq: None,
             },
         ),
     ];
@@ -1489,6 +1535,11 @@ fn s14_o3_cancelled_windowing_handoff_ceiling_and_new_fields_rendering() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
+                task_class: None,
+                step_contract: None,
+                phase: None,
+                audit_verdict: None,
+                spec_approval_seq: None,
             },
         ),
     ];
