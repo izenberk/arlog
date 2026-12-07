@@ -1,19 +1,19 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Slice / Goal:** `v1.2.0` release prepared & verified (packing Slices 13–17: multi-proof suites, task lifecycle `CANCELLED`/`artifacts`, `GitStateBinding` & stale-proof guard, allowlist admin & presets, event-seeded session rollover, `model_id` provenance, bundled `arlog-ops` skill + MCP onboarding, filtered `tail` & CSV formula-injection hygiene, `stats`, `mcp --read-only`, `arlog_get_audit_digest`, and `arlog_get_proof_detail`).
-- **Git State:** `main` with Slice 17 committed (`231e276`), followed by `v1.2.0` release version (`Cargo.toml`, `Cargo.lock`, `README.md`, `skills/arlog-ops/SKILL.md`), tagged `v1.2.0` and pushed to `origin` to trigger `.github/workflows/release.yml`.
-- **Stage in Loop:** Release `v1.2.0` complete.
+- **Slice / Goal:** `v1.2.0` released (`da3f7d3`, tag `v1.2.0`), zero backlog left after Slice 17, and completed v1.0–v1.2 slice docs pruned (`docs/` now holds only `BLUEPRINT.md`, `adr/`, and `HANDOFF.md`).
+- **Git State:** `main` with `v1.2.0` tagged on `origin` plus post-release docs cleanup commit.
+- **Stage in Loop:** Between releases — ready for `v1.3` / `v2.0` planning.
 
 ### 2. Completed & Verified
-- **Slices 13–17:** All dogfood-anchored roadmap slices shipped, red-team hardened, and OS-verified (`182 passed; 0 failed`).
-- **Release `v1.2.0`:** Set `Cargo.toml` & `Cargo.lock` to `1.2.0`, refreshed `README.md` and bundled `skills/arlog-ops/SKILL.md` (`arlog skill print/install`), and verified with `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all-targets --locked`.
+- **Slices 1–17 (`v1.0.0` -> `v1.2.0`):** All core, WAL/recovery, verifier sandbox, CQRS/gates, projector, CLI, MCP, self-update, display timezone, multi-proof suites, task lifecycle `CANCELLED`/`artifacts`, `GitStateBinding` & stale-proof guard, allowlist admin & presets, session rollover, `model_id` provenance, bundled `arlog-ops` skill, filtered `tail` + CSV formula hygiene, `stats`, `mcp --read-only`, `arlog_get_audit_digest`, and `arlog_get_proof_detail` shipped and OS-verified (`182 passed; 0 failed`).
+- **Docs Cleanup:** Removed completed `docs/briefs/01..17-*.md`, `docs/specs/01..17-*.md`, and `docs/DOGFOOD_GUIDELINE.md` (all preserved in git history at tag `v1.2.0`) and marked Slices 14–17 shipped in `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`.
 
 ### 3. Settled Invariants & Rejected Approaches (Do Not Retry)
-- **Invariants:** Hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, zero new crates in `Cargo.toml`, 100% v1 BLAKE3 hash-chain backward compatibility, bundled `SKILL.md <= 32 KiB`, MCP `initialize` `instructions <= 2 KiB`, `--locked` release builds.
+- **Invariants:** Hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, zero unapproved crates in `Cargo.toml`, 100% v1 BLAKE3 hash-chain backward compatibility, bundled `skills/arlog-ops/SKILL.md <= 32 KiB`, MCP `initialize` `instructions <= 2 KiB`, `--locked` release builds.
 
 ### 4. Open Blockers & Unverified Gaps
-- Monitor GitHub Actions `Release` workflow on tag `v1.2.0` to confirm cross-platform musl/macOS tarballs + `SHA256SUMS.txt` publish cleanly; once published (or via local `cargo build --release`), run `arlog update` + `arlog skill install --gemini --force` to sync local binary and installed skill.
+- None.
 
 ### 5. Next Exact Step
-Confirm the `v1.2.0` GitHub Release finishes cleanly, or begin the next roadmap slice (`v1.3` Proof-Gated Step Contract / `v2.0` planning) via `req-analyzer`.
+Start the next roadmap slice (`v1.3` Opt-in Proof-Gated Step Contract or `v2.0` Zero-Knowledge Multi-Machine Sync) via `req-analyzer` whenever ready.
