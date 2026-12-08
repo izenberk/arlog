@@ -50,7 +50,6 @@ fn append_intent(
             branch: tx.branch().to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
-            role: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -563,7 +562,6 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
-            role: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -591,7 +589,6 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
-            role: None,
             prev_hash: "wrong-prev-hash".to_owned(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -619,7 +616,6 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
-            role: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {

@@ -316,9 +316,7 @@ fn render_markdown_report(
     } else {
         rt.store.read_all(branch)?
     };
-    Ok(rt
-        .projector
-        .to_markdown_with_mode_and_policy(&state, &events, mode, rt.governance_policy()))
+    Ok(rt.projector.to_markdown_with_mode(&state, &events, mode))
 }
 
 pub(crate) fn handle_report<WOut: Write>(
@@ -453,9 +451,7 @@ pub(crate) fn handle_status<WOut: Write>(
         return Ok(EXIT_OK);
     }
 
-    let mut dashboard =
-        rt.projector
-            .to_dashboard_with_options_and_policy(&state, args.all, rt.governance_policy());
+    let mut dashboard = rt.projector.to_dashboard_with_options(&state, args.all);
     if !state.halted
         && let Ok(Some(md_seq)) = rt.store.session_markdown_last_seq(&branch)
         && md_seq < state.last_seq
@@ -638,11 +634,7 @@ pub(crate) fn handle_replay<WOut: Write>(
             })?;
         let _ = writeln_out(stdout, &json_str)?;
     } else {
-        let dash = rt.projector.to_dashboard_with_options_and_policy(
-            &state,
-            false,
-            rt.governance_policy(),
-        );
+        let dash = rt.projector.to_dashboard_with_options(&state, false);
         let _ = write_out(stdout, &dash)?;
     }
     Ok(EXIT_OK)
@@ -684,8 +676,6 @@ pub(crate) fn handle_decide<WOut: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: args.waive_proof,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     let event = rt
         .command
@@ -761,8 +751,6 @@ pub(crate) fn handle_approve<WOut: Write, WErr: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: false,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     let event = rt
         .command
@@ -790,8 +778,6 @@ pub(crate) fn handle_revoke<WOut: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: Some(args.seq),
         is_proof_waiver: false,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     let event = rt
         .command
@@ -837,18 +823,16 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> u8 {
     // MCP stdout purity: NEVER write diagnostics to stdout in `arlog mcp`.
-    if args.read_only
-        && (args.default_actor.is_some() || args.model_id.is_some() || args.role.is_some())
-    {
+    if args.read_only && (args.default_actor.is_some() || args.model_id.is_some()) {
         let _ = writeln!(
             stderr,
-            "error: `--read-only` cannot be combined with `--default-actor`, `--model-id`, or `--role`"
+            "error: `--read-only` cannot be combined with `--default-actor` or `--model-id`"
         );
         return EXIT_USAGE;
     }
 
-    let (default_actor, default_model_id, role) = if args.read_only {
-        (None, None, None)
+    let (default_actor, default_model_id) = if args.read_only {
+        (None, None)
     } else {
         let actor = match args.default_actor {
             Some(flag_val) => Some(flag_val),
@@ -872,24 +856,7 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
                 }
             },
         };
-        let resolved_role = match args.role {
-            Some(flag_role) => Some(crate::core::domain::AgentRole::from(flag_role)),
-            None => match std::env::var("ARLOG_ROLE") {
-                Ok(val) => match crate::core::domain::AgentRole::parse_str(&val) {
-                    Ok(parsed) => Some(parsed),
-                    Err(err) => {
-                        let _ = writeln!(stderr, "error: invalid ARLOG_ROLE: {err}");
-                        return EXIT_USAGE;
-                    }
-                },
-                Err(std::env::VarError::NotPresent) => None,
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    let _ = writeln!(stderr, "error: invalid ARLOG_ROLE: must be valid UTF-8");
-                    return EXIT_USAGE;
-                }
-            },
-        };
-        (actor, model, resolved_role)
+        (actor, model)
     };
 
     let root = match discover_workspace_root(ctx.cwd, ctx.workspace_override) {
@@ -907,7 +874,6 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
             default_actor,
             default_model_id,
             read_only: args.read_only,
-            role,
         },
         stdin,
         stdout,

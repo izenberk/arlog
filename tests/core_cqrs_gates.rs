@@ -541,11 +541,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::MissingVerificationProof { .. })
@@ -567,11 +562,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -607,11 +597,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -647,11 +632,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -687,11 +667,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -743,11 +718,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. }) if request_id == "REQ-01"
@@ -766,8 +736,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("human approval");
@@ -790,11 +758,6 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("completion succeeds after proof & gate clearance");
@@ -818,8 +781,6 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: true,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority {
@@ -850,8 +811,6 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("tier 2 waiver");
@@ -874,11 +833,6 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("completion with waiver");
@@ -896,8 +850,6 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: Some(waiver.seq),
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("revoke waiver");
@@ -919,11 +871,6 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -983,8 +930,6 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority { .. })
@@ -1019,8 +964,6 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("tier 1 resolves non-blocking gate");
@@ -1045,8 +988,6 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: Some(soft_dec.seq),
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority { .. })
@@ -1117,8 +1058,6 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             session_id: "s".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
-            autonomous_grant_tasks: None,
-            orchestration_mode: None,
         },
     ] {
         assert!(matches!(
@@ -1393,11 +1332,6 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1419,11 +1353,6 @@ fn o7_deterministic_replay_verify_chain_and_fork_ancestry_completion() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("ancestor proof accepted on fork");
@@ -1539,11 +1468,6 @@ fn o8_end_to_end_integration_with_real_outbound_adapters() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     )
     .expect("complete task");
@@ -1697,8 +1621,6 @@ fn rt_high1_oversized_raw_input_rejected_before_redaction() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         ),
         Err(ArlogError::PayloadLimitExceeded { .. })
@@ -1745,11 +1667,6 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                     context_files: Vec::new(),
                     depends_on: Vec::new(),
                     claim: None,
-                    task_class: None,
-                    step_contract: None,
-                    phase: None,
-                    audit_verdict: None,
-                    spec_approval_seq: None,
                 },
             ),
             Err(ArlogError::TaskBlockedByHumanGate { ref request_id, .. })
@@ -1773,11 +1690,6 @@ fn rt_high2_blocked_task_rejects_in_progress_and_pending_updates() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("blocked annotation permitted");
@@ -1813,8 +1725,6 @@ fn rt_med1_decision_task_mismatch_against_pending_gate_rejected() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         ),
         Err(ArlogError::InvalidInput { field: "task", .. })
@@ -1959,11 +1869,6 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -1987,11 +1892,6 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -2034,11 +1934,6 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -2060,11 +1955,6 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::InvalidCompletionEvidence { .. })
@@ -2087,11 +1977,6 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("proof_set completion");
@@ -2192,11 +2077,6 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     );
     assert!(matches!(
@@ -2217,8 +2097,6 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("tier2 approve");
@@ -2242,11 +2120,6 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("cancel succeeds after gate resolved");
@@ -2310,11 +2183,6 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     );
     assert!(matches!(

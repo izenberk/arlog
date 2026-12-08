@@ -3,8 +3,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::core::domain::{
-    BranchMeta, Event, EventDetail, GitStateBinding, GovernancePolicy, ProofExecutionResult,
-    SessionState,
+    BranchMeta, Event, EventDetail, GitStateBinding, ProofExecutionResult, SessionState,
 };
 use crate::error::ArlogError;
 
@@ -93,25 +92,7 @@ pub trait Hasher {
 pub trait Projector {
     fn to_markdown_session(&self, state: &SessionState, events: &[Event]) -> String;
 
-    fn to_markdown_session_with_policy(
-        &self,
-        state: &SessionState,
-        events: &[Event],
-        _policy: GovernancePolicy,
-    ) -> String {
-        self.to_markdown_session(state, events)
-    }
-
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String;
-
-    fn to_compact_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        delta: &[Event],
-        _policy: GovernancePolicy,
-    ) -> String {
-        self.to_compact_handoff(state, delta)
-    }
 
     fn to_task_handoff(
         &self,
@@ -120,21 +101,7 @@ pub trait Projector {
         max_bytes: usize,
     ) -> Result<String, ArlogError>;
 
-    fn to_task_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        task: &str,
-        max_bytes: usize,
-        _policy: GovernancePolicy,
-    ) -> Result<String, ArlogError> {
-        self.to_task_handoff(state, task, max_bytes)
-    }
-
     fn to_dashboard(&self, state: &SessionState) -> String;
-
-    fn to_dashboard_with_policy(&self, state: &SessionState, _policy: GovernancePolicy) -> String {
-        self.to_dashboard(state)
-    }
 }
 
 pub trait ProofRunner {
@@ -363,26 +330,8 @@ impl<T: Projector + ?Sized> Projector for &T {
         (**self).to_markdown_session(state, events)
     }
 
-    fn to_markdown_session_with_policy(
-        &self,
-        state: &SessionState,
-        events: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        (**self).to_markdown_session_with_policy(state, events, policy)
-    }
-
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
         (**self).to_compact_handoff(state, delta)
-    }
-
-    fn to_compact_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        delta: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        (**self).to_compact_handoff_with_policy(state, delta, policy)
     }
 
     fn to_task_handoff(
@@ -394,22 +343,8 @@ impl<T: Projector + ?Sized> Projector for &T {
         (**self).to_task_handoff(state, task, max_bytes)
     }
 
-    fn to_task_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        task: &str,
-        max_bytes: usize,
-        policy: GovernancePolicy,
-    ) -> Result<String, ArlogError> {
-        (**self).to_task_handoff_with_policy(state, task, max_bytes, policy)
-    }
-
     fn to_dashboard(&self, state: &SessionState) -> String {
         (**self).to_dashboard(state)
-    }
-
-    fn to_dashboard_with_policy(&self, state: &SessionState, policy: GovernancePolicy) -> String {
-        (**self).to_dashboard_with_policy(state, policy)
     }
 }
 
@@ -418,26 +353,8 @@ impl<T: Projector + ?Sized> Projector for Arc<T> {
         (**self).to_markdown_session(state, events)
     }
 
-    fn to_markdown_session_with_policy(
-        &self,
-        state: &SessionState,
-        events: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        (**self).to_markdown_session_with_policy(state, events, policy)
-    }
-
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
         (**self).to_compact_handoff(state, delta)
-    }
-
-    fn to_compact_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        delta: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        (**self).to_compact_handoff_with_policy(state, delta, policy)
     }
 
     fn to_task_handoff(
@@ -449,22 +366,8 @@ impl<T: Projector + ?Sized> Projector for Arc<T> {
         (**self).to_task_handoff(state, task, max_bytes)
     }
 
-    fn to_task_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        task: &str,
-        max_bytes: usize,
-        policy: GovernancePolicy,
-    ) -> Result<String, ArlogError> {
-        (**self).to_task_handoff_with_policy(state, task, max_bytes, policy)
-    }
-
     fn to_dashboard(&self, state: &SessionState) -> String {
         (**self).to_dashboard(state)
-    }
-
-    fn to_dashboard_with_policy(&self, state: &SessionState, policy: GovernancePolicy) -> String {
-        (**self).to_dashboard_with_policy(state, policy)
     }
 }
 

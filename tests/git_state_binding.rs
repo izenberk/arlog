@@ -182,11 +182,6 @@ fn s15_o1_clean_git_proof_and_completion() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("complete task on clean tree");
@@ -225,11 +220,6 @@ fn s15_o2_dirty_tracked_edit_invalidates_proof_and_mcp_remediation() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect_err("stale proof must be rejected");
@@ -294,11 +284,6 @@ fn s15_o2_dirty_tracked_edit_invalidates_proof_and_mcp_remediation() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("fresh proof completes");
@@ -334,11 +319,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("gitignored file should not invalidate proof");
@@ -364,11 +344,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -395,11 +370,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -436,11 +406,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("names_only ignores content edits on existing untracked file");
@@ -465,11 +430,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -505,11 +465,6 @@ fn s15_o3_untracked_policies_and_gitignore() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("ignore policy ignores untracked files");
@@ -553,11 +508,6 @@ fn s15_o4_staged_mm_index_change_caught() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect_err("staged index blob change under identical MM worktree must fail");
@@ -610,11 +560,6 @@ fn s15_o5_mid_proof_mutation_recorded_and_blocked() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect_err("mutated proof cannot satisfy COMPLETED");
@@ -663,11 +608,6 @@ fn s15_o6_proof_set_partial_staleness() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect_err("proof_set with stale earlier proof must fail");
@@ -706,11 +646,6 @@ fn s15_o7_tier2_waiver_escape_hatch() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -730,8 +665,6 @@ fn s15_o7_tier2_waiver_escape_hatch() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             },
         )
         .expect("record waiver");
@@ -753,11 +686,6 @@ fn s15_o7_tier2_waiver_escape_hatch() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("human waiver succeeds");
@@ -809,11 +737,6 @@ fn s15_o8_unborn_head_renames_and_special_filenames() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -843,11 +766,6 @@ fn s15_o8_unborn_head_renames_and_special_filenames() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("rename + special filenames complete cleanly");
@@ -892,11 +810,6 @@ fn s15_o9_digest_truncation_fails_closed() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect_err("truncated digest must fail closed on COMPLETED");
@@ -985,11 +898,6 @@ fn s15_o10_symlink_safety_non_git_fallback_and_git_transition() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         )
         .expect("non-git -> non-git completes cleanly");
@@ -1015,11 +923,6 @@ fn s15_o10_symlink_safety_non_git_fallback_and_git_transition() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -1050,11 +953,6 @@ fn s15_o10_symlink_safety_non_git_fallback_and_git_transition() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })
@@ -1144,7 +1042,6 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
                 branch: "main".to_owned(),
                 actor: "arlog-verifier".to_owned(),
                 model_id: None,
-                role: None,
                 prev_hash: state.last_hash.clone(),
                 hash: String::new(),
                 detail: EventDetail::Proof {
@@ -1202,11 +1099,6 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     )
     .expect("legacy proof completes even on dirty repo");
@@ -1368,7 +1260,6 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: "GENESIS".to_owned(),
         hash: "c".repeat(64),
         detail: EventDetail::Proof {
@@ -1546,11 +1437,6 @@ fn s15_subdir_workspace_inside_git_repo_resolves_toplevel() {
                 context_files: Vec::new(),
                 depends_on: Vec::new(),
                 claim: None,
-                task_class: None,
-                step_contract: None,
-                phase: None,
-                audit_verdict: None,
-                spec_approval_seq: None,
             },
         ),
         Err(ArlogError::StaleProof { .. })

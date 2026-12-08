@@ -10,8 +10,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
 use crate::core::domain::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, GovernancePolicy,
-    PendingHumanGate, ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, PendingHumanGate,
+    ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
 };
 use crate::core::ports::Projector;
 use crate::error::ArlogError;
@@ -70,16 +70,7 @@ impl TextProjector {
         state: &SessionState,
         show_all_completed: bool,
     ) -> String {
-        dashboard::render_dashboard(state, show_all_completed, GovernancePolicy::default())
-    }
-
-    pub fn to_dashboard_with_options_and_policy(
-        &self,
-        state: &SessionState,
-        show_all_completed: bool,
-        policy: GovernancePolicy,
-    ) -> String {
-        dashboard::render_dashboard(state, show_all_completed, policy)
+        dashboard::render_dashboard(state, show_all_completed)
     }
 
     pub fn to_markdown_with_mode(
@@ -88,23 +79,7 @@ impl TextProjector {
         events: &[Event],
         mode: MarkdownProofMode,
     ) -> String {
-        markdown::render_markdown_session(
-            state,
-            events,
-            self.display_tz_offset_secs,
-            mode,
-            GovernancePolicy::default(),
-        )
-    }
-
-    pub fn to_markdown_with_mode_and_policy(
-        &self,
-        state: &SessionState,
-        events: &[Event],
-        mode: MarkdownProofMode,
-        policy: GovernancePolicy,
-    ) -> String {
-        markdown::render_markdown_session(state, events, self.display_tz_offset_secs, mode, policy)
+        markdown::render_markdown_session(state, events, self.display_tz_offset_secs, mode)
     }
 
     /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
@@ -227,14 +202,8 @@ impl TextProjector {
                 task,
                 status,
                 claim,
-                task_class,
-                phase,
-                audit_verdict,
                 ..
             } => {
-                let class_part = task_class
-                    .map(|c| format!(" class={}", c.as_str()))
-                    .unwrap_or_default();
                 let claim_part = claim
                     .as_ref()
                     .map(|c| match c {
@@ -243,17 +212,10 @@ impl TextProjector {
                         crate::core::domain::TaskClaimAction::Reclaim { .. } => " claim=reclaim",
                     })
                     .unwrap_or_default();
-                let phase_part = phase
-                    .map(|p| format!(" phase={}", p.as_str()))
-                    .unwrap_or_default();
-                let verdict_part = audit_verdict
-                    .as_ref()
-                    .map(|v| format!(" verdict={}", v.outcome.as_str()))
-                    .unwrap_or_default();
                 (
                     "STATE_UPDATE",
                     format!(
-                        "task={} status={}{class_part}{claim_part}{phase_part}{verdict_part}",
+                        "task={} status={}{claim_part}",
                         sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
                         task_status_str(*status)
                     ),
@@ -341,13 +303,8 @@ impl TextProjector {
                 )
             })
             .unwrap_or_default();
-        let role_part = event
-            .role
-            .map(|r| format!(" role={}", r.as_str()))
-            .unwrap_or_default();
-
         format!(
-            "#{} [{ts}] [{branch}] ({actor}{model_part}{role_part}) {kind}: {detail_summary}",
+            "#{} [{ts}] [{branch}] ({actor}{model_part}) {kind}: {detail_summary}",
             event.seq
         )
     }
@@ -358,31 +315,8 @@ impl Projector for TextProjector {
         self.to_markdown_with_mode(state, events, MarkdownProofMode::FoldGreen)
     }
 
-    fn to_markdown_session_with_policy(
-        &self,
-        state: &SessionState,
-        events: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        self.to_markdown_with_mode_and_policy(state, events, MarkdownProofMode::FoldGreen, policy)
-    }
-
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
-        handoff::render_compact_handoff(
-            state,
-            delta,
-            self.display_tz_offset_secs,
-            GovernancePolicy::default(),
-        )
-    }
-
-    fn to_compact_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        delta: &[Event],
-        policy: GovernancePolicy,
-    ) -> String {
-        handoff::render_compact_handoff(state, delta, self.display_tz_offset_secs, policy)
+        handoff::render_compact_handoff(state, delta, self.display_tz_offset_secs)
     }
 
     fn to_task_handoff(
@@ -391,25 +325,11 @@ impl Projector for TextProjector {
         task: &str,
         max_bytes: usize,
     ) -> Result<String, ArlogError> {
-        task_handoff::render_task_handoff(state, task, max_bytes, GovernancePolicy::default())
-    }
-
-    fn to_task_handoff_with_policy(
-        &self,
-        state: &SessionState,
-        task: &str,
-        max_bytes: usize,
-        policy: GovernancePolicy,
-    ) -> Result<String, ArlogError> {
-        task_handoff::render_task_handoff(state, task, max_bytes, policy)
+        task_handoff::render_task_handoff(state, task, max_bytes)
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {
         self.to_dashboard_with_options(state, false)
-    }
-
-    fn to_dashboard_with_policy(&self, state: &SessionState, policy: GovernancePolicy) -> String {
-        self.to_dashboard_with_options_and_policy(state, false, policy)
     }
 }
 
@@ -735,8 +655,6 @@ pub(crate) const fn security_violation_str(violation: SecurityViolation) -> &'st
         SecurityViolation::PayloadLimitExceeded => "PAYLOAD_LIMIT_EXCEEDED",
         SecurityViolation::TornTailRecovered => "TORN_TAIL_RECOVERED",
         SecurityViolation::TaskClaimViolation => "TASK_CLAIM_VIOLATION",
-        SecurityViolation::StepContractViolation => "STEP_CONTRACT_VIOLATION",
-        SecurityViolation::RoleViolation => "ROLE_VIOLATION",
     }
 }
 

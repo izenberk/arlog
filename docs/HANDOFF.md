@@ -1,28 +1,27 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Slice / Goal:** **`v1.3.1` Patch Ready** — Slice 20 (`20-v1-3-1-orchestration-dogfood-patch`) implemented, independently red-team audited & hardened, and OS-verified after dogfooding `v1.3.0` orchestration in `../web-rust/`.
-- **Git State:** `Cargo.toml`/`Cargo.lock` bumped to `1.3.1`, updated `README.md`, Slice 20 brief/spec/implementation/tests (`tests/v1_3_1_dogfood_patch.rs`), and refreshed `skills/arlog-ops/{SKILL.md,references/cli.md}`. Ready to commit, tag `v1.3.1`, push, and reinstall locally.
-- **Stage in Loop:** Slice 20 verified — ready to commit/tag `v1.3.1` and kick off **`v2.0` (Cross-Machine MCP Server/Client & Multi-Machine Sync)** via `req-analyzer`.
+- **Slice / Goal:** **`v1.4.0` Back to Core Ready** — Slice 21 (`21-v1-4-back-to-core`) implemented, independently red-team audited & hardened, and OS-verified after archiving the `v1.3.x` 3-seat orchestration experiment under git tag `archive/v1.3-orchestration`.
+- **Git State:** Local archive tag `archive/v1.3-orchestration` created at `v1.3.1` + `AGENTS.md` baseline; `Cargo.toml`/`Cargo.lock` bumped to `1.4.0`; `ADR-0007` accepted (superseding `ADR-0006`); Slice 21 brief/spec/implementation/tests (`tests/v1_4_back_to_core.rs`); pruned Slice 18–20 archived docs & Slice 19/20 orchestration modules (`-9,400+` LOC); refreshed slim `skills/arlog-ops/{SKILL.md,references/cli.md}` and `README.md`. Ready to commit, tag `v1.4.0`, push (including `archive/v1.3-orchestration`), and reinstall locally.
+- **Stage in Loop:** Slice 21 verified — ready to commit/tag `v1.4.0` and kick off **`v2.0` (Cross-Machine MCP Server/Client & Multi-Machine Sync)** via `req-analyzer`.
 
 ### 2. Completed & Verified
-- **Slices 1–19 (`v1.0.0` -> `v1.3.0`):** Shipped and tagged `v1.3.0`.
-- **Slice 20 (`Orchestration Dogfood Patch` — `v1.3.1`):**
-  - Dedicated verdict-only MCP tool `arlog_submit_audit_verdict` (sole mutating tool advertised on `--role auditor` for narrow host auto-approval; also exposed on unroled MCP; rejected with `ROLE_UNAUTHORIZED` + `RoleViolation` SAE on `--role orchestrator|architect|implementer` even on non-object arguments; legacy verdict-only `arlog_append_event` preserved on `--role auditor` for v1.3.0 compatibility).
-  - Read-only `arlog mode mcp-config` stdout generator emitting multi-role `.mcp.json` (`arlog-orchestrator`, `arlog-architect`, `arlog-implementer`, `arlog-auditor`) with BiDi/length/`--branch`/`--tz` guards.
-  - `master_autonomous` grant accounting extended to lightweight `chore` tasks (fail-closed `AUTONOMOUS_GRANT_REQUIRED` / `AUTONOMOUS_BUDGET_EXHAUSTED` + SAE on first non-`CANCELLED` Tier-1 `StateUpdate`, without double-consuming).
-  - Hash-chained Tier-2 `HumanDecision` mode-change anchor on `arlog mode set` (ledger-first under `LOCK_EX` failing closed on halted branches; excluded from `spec_approval_seq` and rollover carry-over) + multi-window `UNROLED_ORCHESTRATED_MUTATION` tracking with legacy pre-`v1.3.1` fallback.
-  - `AuditDigest` `LOW: SUPERSEDED_PROOF_RISK` downgrade for non-cited dirty/truncated proofs strictly superseded by a newer same-task clean OS-verified `GREEN` proof (`ProofMutatedWorkspace` and `UnverifiedProof` always stay `HIGH`/`CRITICAL`), plus `MISSING_TASK_RATIONALE` `seq: 0` fix.
-  - Multi-path `file_diff` (`paths: Vec<String>`, `<= 32` × `512` B, unconditional `path`/`paths`/`summary` secret redaction + post-redaction clamp, conflicting `path`/`paths[0]` rejection, legacy comma-split deduplication in reducer).
-  - Fixed `status --task` `yaml_quote_bounded` off-by-2 `... [truncate` chop; surfaced `phase`, `audit_verdict`, `task_class`, and `claim` across `report`, `handoff`, `audit_digest`, `tail`, and `tail --csv`; renamed `audit_rounds` display to `remediations X/Y` and omitted audit rounds on `chore` tasks in `report`.
-  - Independent fresh-context read-only red-team review (`NEEDS HARDENING` -> all 4 High + 4 Medium findings remediated + 4 regression test suites added; **221 passed; 0 failed**).
+- **Archive (`archive/v1.3-orchestration`):** Preserved `v1.3.0`/`v1.3.1` 3-seat orchestration experiment permanently under git tag `archive/v1.3-orchestration`.
+- **Slice 21 (`v1.4.0` Back to Core — `ADR-0007`):**
+  - Removed all 3-seat orchestration governance (`src/core/services/governance.rs`, `src/adapters/inbound/cli/mode.rs`, `OrchestrationMode`, `AutonomousRunGrant`, `--role` / `ARLOG_ROLE` / `AgentRole`, `arlog_submit_audit_verdict`, Step Contract `TaskPhase`/`TaskClass`/`AuditVerdict`/`max_audit_rounds`/circuit breaker/lineage).
+  - Retained 100% of `v1.2.0` core + Slice 18 Cross-Session Context Bus (`status --task`, `arlog_get_state(task, max_bytes)`, `spec_path`, `context_files`, `depends_on`, `latest_rationale_summary`, single-writer `TaskClaimAction` + Tier-2 `arlog claim`) + Slice 20 core improvements (multi-path `file_diff.paths` with redaction/clamping/legacy comma-split dedup, `SUPERSEDED_PROOF_RISK` downgrade, `MISSING_TASK_RATIONALE` non-zero `seq`, `yaml_quote_bounded` suffix fix, `claim` visibility across views).
+  - Hardened `scan_segment` (`src/adapters/outbound/filestore/segments.rs`) so complete valid JSON failing schema/enum decoding on the final line fails closed as `CorruptLedger` instead of being misclassified as `TornTail`.
+  - Preserved tolerant `.arlog/config.json` read (silently ignores legacy `v1.3` orchestration keys and drops them on write) and 100% BLAKE3 compatibility for `v1.0–v1.2` + retained Context Bus / Claim / multi-path `file_diff` ledgers.
+  - Slimmed bundled `skills/arlog-ops/SKILL.md` down to `5,466` B (`<= 8,192` B cap) and `skills/arlog-ops/references/cli.md` to `4,693` B (`<= 16,384` B cap); MCP returns cleanly to **11 tools** (default) and **6 tools** (`--read-only`).
+  - Independent fresh-context read-only red-team review (`NEEDS HARDENING` -> 1 High + 2 Medium findings + all 5 test blind spots remediated and verified).
 
 ### 3. Settled Invariants & Rejected Approaches (Do Not Retry)
-- **Invariants:** Hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, zero unapproved crates in `Cargo.toml`, 100% `v1.0–v1.3.0` BLAKE3 hash-chain backward compatibility (`FileDiff.paths: []` and `HumanDecision.orchestration_mode: None` feed 0 bytes), bundled `SKILL.md <= 8 KiB` (`7,940` B) + `references/cli.md <= 16 KiB` (`6,545` B), MCP instructions `<= 2 KiB`, default `1` active mutating claim per branch, strict `512` B task handoff & `512`-char `AuditDigest` budgets.
-- **Sequencing (ADR-0006):** `v1.3.1` dogfood hardening complete; next major roadmap phase is `v2.0` Cross-Machine MCP Server/Client & Multi-Machine Sync (`docs/BLUEPRINT.md` §14.3).
+- **2-Seat Core Identity (`ADR-0007`):** `arlog` is strictly a 2-seat local execution ledger & Human-Control Gatekeeper (Human in passenger seat as Tier-2 Gatekeeper, Agent as Driver). Do **not** re-introduce 3-seat orchestration modes, 4-role MCP RBAC, autonomous run grants, or enforced Step Contracts.
+- **Invariants:** Hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, zero unapproved crates in `Cargo.toml`, 100% `v1.0–v1.2` + Context Bus + Claim + multi-path `file_diff` BLAKE3 compatibility, default `1` active mutating claim per branch, `SKILL.md <= 8 KiB` (`5,466` B), `references/cli.md <= 16 KiB` (`4,693` B), MCP instructions `<= 2 KiB`.
+- **Upgrading `v1.3.x` Ledgers:** Legacy `.arlog/config.json` upgrades transparently; old `v1.3.x` sessions containing removed orchestration events (`role`, `phase`, `orchestration_mode`, `autonomous_grant_tasks`, `STEP_CONTRACT_VIOLATION`, `ROLE_VIOLATION`) fail verification cleanly (`HashChainMismatch` / `CorruptLedger`) and should roll over via `arlog session new` or be inspected with `archive/v1.3-orchestration`.
 
 ### 4. Open Blockers & Unverified Gaps
-- None (commit & tag `v1.3.1`, reinstall local binary `cargo install --path . --force`, and refresh installed `arlog-ops` skill via `arlog skill install --gemini --force`).
+- None (commit & tag `v1.4.0`, push `main` + tags `v1.4.0` and `archive/v1.3-orchestration`, reinstall local binary `cargo install --path . --force`, and refresh installed `arlog-ops` skill via `arlog skill install --gemini --force`).
 
 ### 5. Next Exact Step
-Commit Slice 20 (`v1.3.1`), tag & push `v1.3.1`, reinstall local `arlog` (`v1.3.1`) + `arlog-ops` skill, and optionally roll over session (`arlog session new`) before kicking off `v2.0` via `req-analyzer`.
+Commit Slice 21 (`v1.4.0`), tag `v1.4.0`, push `main` + tags (`archive/v1.3-orchestration`, `v1.4.0`), reinstall local `arlog` (`v1.4.0`) + slim `arlog-ops` skill, and optionally roll over session (`arlog session new`) before kicking off **`v2.0` (Cross-Machine MCP Server/Client & Multi-Machine Sync)** via `req-analyzer`.

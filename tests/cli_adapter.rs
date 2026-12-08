@@ -1081,8 +1081,6 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                     authority_tier: AuthorityTier::HumanCli,
                     supersedes_seq: None,
                     is_proof_waiver: true,
-                    autonomous_grant_tasks: None,
-                    orchestration_mode: None,
                 },
             )
             .unwrap();
@@ -1103,11 +1101,6 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                     context_files: Vec::new(),
                     depends_on: Vec::new(),
                     claim: None,
-                    task_class: None,
-                    step_contract: None,
-                    phase: None,
-                    audit_verdict: None,
-                    spec_approval_seq: None,
                 },
             )
             .unwrap();

@@ -1,7 +1,6 @@
 mod allowlist;
 pub mod args;
 mod handlers;
-mod mode;
 pub mod skill;
 mod stats;
 pub mod update;
@@ -118,9 +117,6 @@ where
             tz_flag,
             stdout,
         ),
-        Command::Mode(args::ModeArgs {
-            command: args::ModeCommand::McpConfig(cfg_args),
-        }) => mode::handle_mcp_config(cfg_args, branch_override, tz_flag, stdout),
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,
@@ -160,7 +156,6 @@ where
                 }
                 Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
                 Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
-                Command::Mode(a) => mode::handle_mode(a, &rt, branch_override, stdout),
                 Command::Init(_) | Command::Mcp(_) | Command::Skill(_) | Command::Update(_) => {
                     unreachable!()
                 }

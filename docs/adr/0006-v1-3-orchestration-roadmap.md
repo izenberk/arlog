@@ -1,6 +1,6 @@
 # ADR-0006: v1.3 Local AI Orchestration & Cross-Session Context Bus Roadmap
 
-- **Status:** ACCEPTED
+- **Status:** SUPERSEDED BY ADR-0007 (`docs/adr/0007-v1-4-back-to-core.md`)
 - **Date:** 2026-12-07
 - **Related Docs:** `docs/BLUEPRINT.md` (§2, §6, §14), `docs/adr/0005-dogfood-anchored-v1-2-roadmap.md`
 

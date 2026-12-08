@@ -147,7 +147,13 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
                 offset = after_read;
             }
             Err(reason) => {
-                if is_last_segment && after_read == file_len {
+                // Only classify a newline-terminated final line as a recoverable crash TornTail
+                // when the bytes are syntactically invalid/truncated JSON. Complete, valid JSON
+                // that fails Event schema/enum decoding (e.g., removed v1.3 variants) must fail
+                // closed as MidLogCorruption -> CorruptLedger.
+                let is_complete_valid_json = trimmed.len() <= MAX_EVENT_BYTES
+                    && serde_json::from_slice::<serde_json::Value>(trimmed).is_ok();
+                if is_last_segment && after_read == file_len && !is_complete_valid_json {
                     return Ok(SegmentScan {
                         events,
                         anomaly: Some(SegmentAnomaly::TornTail(TornTailInfo {

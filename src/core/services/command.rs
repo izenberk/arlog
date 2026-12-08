@@ -1,16 +1,13 @@
 use zeroize::Zeroizing;
 
 use crate::core::domain::{
-    A2HIntent, AgentRole, AuditVerdict, AuditVerdictOutcome, AuthorityTier, BranchMeta,
-    CIRCUIT_BREAKER_GATE_PREFIX, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
-    EventDetail, GitStateBinding, GovernancePolicy, HumanDecisionInput, HumanRequestInput,
-    MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES, MAX_AUDIT_VERDICT_SUMMARY_BYTES,
-    MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS,
-    MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, OrchestrationMode, ProofStage,
-    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
-    SessionState, TaskClaimAction, TaskPhase, TaskStatus, VERIFIER_ACTOR, validate_actor_input,
-    validate_autonomous_max_tasks, validate_branch_name, validate_identifier,
-    validate_max_audit_rounds, validate_model_id,
+    A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
+    EventDetail, GitStateBinding, HumanDecisionInput, HumanRequestInput,
+    MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
+    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
+    MAX_RECLAIM_REASON_BYTES, ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1,
+    SaeDecision, SecurityViolation, SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR,
+    validate_actor_input, validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
     Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
@@ -18,7 +15,6 @@ use crate::core::ports::{
 };
 use crate::error::ArlogError;
 
-use super::governance::{GovernanceFailure, circuit_breaker_request_id, enforce_step_contract};
 use super::replay::replay_state_until;
 use super::{
     DEFAULT_GOAL_ACTOR, MAX_AUDIT_ACTION_BYTES, MAX_AUDIT_REASON_BYTES,
@@ -34,7 +30,6 @@ pub struct CommandService<S, C, R, H, V, W = NoopWorkspaceStateProvider> {
     hasher: H,
     verifier: V,
     workspace_state: W,
-    governance: GovernancePolicy,
 }
 
 impl<S, C, R, H, V> CommandService<S, C, R, H, V, NoopWorkspaceStateProvider>
@@ -81,17 +76,7 @@ where
             hasher,
             verifier,
             workspace_state,
-            governance: GovernancePolicy::default(),
         }
-    }
-
-    pub fn with_governance(mut self, policy: GovernancePolicy) -> Self {
-        self.governance = policy;
-        self
-    }
-
-    pub fn governance_policy(&self) -> GovernancePolicy {
-        self.governance
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -101,7 +86,6 @@ where
         state: &mut SessionState,
         actor: &str,
         model_id: Option<&str>,
-        role: Option<AgentRole>,
         detail: EventDetail,
         action_label: &str,
     ) -> Result<Event, ArlogError> {
@@ -123,7 +107,6 @@ where
             branch: tx.branch().to_owned(),
             actor: actor.to_owned(),
             model_id: model_id.map(str::to_owned),
-            role,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail,
@@ -198,7 +181,6 @@ where
                     branch: tx.branch().to_owned(),
                     actor: VERIFIER_ACTOR.to_owned(),
                     model_id: None,
-                    role: None,
                     prev_hash: state.last_hash.clone(),
                     hash: String::new(),
                     detail: EventDetail::SecurityAudit {
@@ -354,15 +336,7 @@ where
                         output_blake3,
                         git_state: bound_git_state,
                     };
-                    self.sign_and_persist(
-                        tx,
-                        &mut state,
-                        VERIFIER_ACTOR,
-                        None,
-                        None,
-                        detail,
-                        "run_proof",
-                    )
+                    self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, None, detail, "run_proof")
                 }
                 Ok(res) => {
                     let reason = if res.output_snippet.is_empty() {
@@ -488,7 +462,6 @@ where
                 &mut state,
                 DEFAULT_GOAL_ACTOR,
                 None,
-                None,
                 EventDetail::Intent {
                     goal: String::new(),
                     cleared: true,
@@ -503,18 +476,6 @@ where
         branch: &str,
         actor: &str,
         model_id: Option<&str>,
-        caller_tier: AuthorityTier,
-        payload: EventDetail,
-    ) -> Result<Event, ArlogError> {
-        self.append_event_with_context(branch, actor, model_id, None, caller_tier, payload)
-    }
-
-    pub fn append_event_with_context(
-        &self,
-        branch: &str,
-        actor: &str,
-        model_id: Option<&str>,
-        role: Option<AgentRole>,
         caller_tier: AuthorityTier,
         payload: EventDetail,
     ) -> Result<Event, ArlogError> {
@@ -536,9 +497,6 @@ where
                     evidence: Some(
                         CompletionEvidence::Proof { .. } | CompletionEvidence::ProofSet { .. }
                     ),
-                    ..
-                }) | Some(EventDetail::StateUpdate {
-                    phase: Some(TaskPhase::Implemented),
                     ..
                 })
             );
@@ -631,17 +589,6 @@ where
                 );
             }
 
-            if let EventDetail::StateUpdate {
-                audit_verdict: Some(verdict),
-                ..
-            } = detail
-            {
-                let trimmed = verdict.summary.trim();
-                if trimmed.len() != verdict.summary.len() {
-                    verdict.summary = trimmed.to_owned();
-                }
-            }
-
             validate_appendable_payload(detail)?;
 
             if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
@@ -662,79 +609,17 @@ where
                 };
             }
 
-            if let EventDetail::StateUpdate {
-                task,
-                status,
-                phase,
-                audit_verdict,
-                ..
-            } = detail
-                && (phase.is_some()
-                    || audit_verdict.is_some()
-                    || matches!(
-                        status,
-                        TaskStatus::Completed
-                            | TaskStatus::InProgress
-                            | TaskStatus::Pending
-                            | TaskStatus::Cancelled
-                            | TaskStatus::Failed
-                    ))
+            if let EventDetail::StateUpdate { task, status, .. } = detail
+                && matches!(
+                    status,
+                    TaskStatus::Completed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Pending
+                        | TaskStatus::Cancelled
+                        | TaskStatus::Failed
+                )
             {
                 ensure_no_blocking_gate(&state, task)?;
-            }
-
-            if let Err(violation) = enforce_step_contract(
-                &state,
-                self.governance,
-                actor,
-                caller_tier,
-                detail,
-                current_workspace_state.as_ref(),
-            ) {
-                return match violation {
-                    GovernanceFailure::Direct(err) => Err(err),
-                    GovernanceFailure::SecurityAudit {
-                        action,
-                        reason,
-                        err,
-                    } => self.record_sae_violation(
-                        tx,
-                        &mut state,
-                        SecurityViolation::StepContractViolation,
-                        action,
-                        &reason,
-                        err,
-                    ),
-                };
-            }
-
-            // CRITICAL-2 overflow backstop: if >32 distinct actors ever touched implementation,
-            // scan persisted branch events under LOCK_EX so the 33rd+ actor can never self-audit.
-            if let EventDetail::StateUpdate {
-                task,
-                audit_verdict: Some(_),
-                ..
-            } = detail
-                && state
-                    .tasks
-                    .get(task)
-                    .is_some_and(|r| r.implementer_actors_overflow)
-                && actor_ever_implemented_task(tx, state.last_seq, task, actor)?
-            {
-                let reason = format!(
-                    "actor `{actor}` previously implemented task `{task}` (verified via ledger scan) and cannot self-audit"
-                );
-                return self.record_sae_violation(
-                    tx,
-                    &mut state,
-                    SecurityViolation::StepContractViolation,
-                    "step_contract:self_audit",
-                    &reason,
-                    ArlogError::SelfAuditForbidden {
-                        task: task.clone(),
-                        actor: actor.to_owned(),
-                    },
-                );
             }
 
             if let EventDetail::StateUpdate {
@@ -753,19 +638,6 @@ where
                 )?;
             }
 
-            let remediation_task = match detail {
-                EventDetail::StateUpdate {
-                    task,
-                    audit_verdict:
-                        Some(AuditVerdict {
-                            outcome: AuditVerdictOutcome::NeedsRemediation,
-                            ..
-                        }),
-                    ..
-                } => Some(task.clone()),
-                _ => None,
-            };
-
             self.redactor.sanitize_payload(detail);
             clamp_post_redaction_bounds(detail);
             let sanitized_detail = guard.take().ok_or(ArlogError::InvalidInput {
@@ -773,207 +645,13 @@ where
                 reason: "missing event payload",
             })?;
 
-            let event = self.sign_and_persist(
-                tx,
-                &mut state,
-                actor,
-                model_id,
-                role,
-                sanitized_detail,
-                "append_event",
-            )?;
-
-            if let Some(target_task) = remediation_task
-                && let Some(rec) = state.tasks.get(&target_task)
-                && rec.audit_round_in_window >= self.governance.max_audit_rounds
-                && rec.circuit_breaker_gate_id.is_none()
-            {
-                let req_id = circuit_breaker_request_id(&target_task, event.seq);
-                let rounds = rec.audit_round_in_window;
-                let max_rounds = self.governance.max_audit_rounds;
-                let total = rec.total_audit_rounds;
-                let cb_detail = EventDetail::HumanRequest {
-                    request_id: req_id,
-                    task: target_task.clone(),
-                    intent: A2HIntent::Escalate,
-                    question: format!(
-                        "Audit circuit breaker tripped for task `{target_task}` after {rounds}/{max_rounds} remediation rounds (cumulative total: {total}). Approve via CLI to grant a fresh remediation window or cancel/fork."
-                    ),
-                    options: vec![
-                        "Grant fresh remediation window".to_owned(),
-                        "Cancel or fork task".to_owned(),
-                    ],
-                    blocking: true,
-                };
-                let _ = self.sign_and_persist(
-                    tx,
-                    &mut state,
-                    VERIFIER_ACTOR,
-                    None,
-                    None,
-                    cb_detail,
-                    "audit_circuit_breaker",
-                )?;
-            }
-
-            Ok(event)
-        })
-    }
-
-    pub fn record_role_violation(
-        &self,
-        branch: &str,
-        role: AgentRole,
-        action: &str,
-        reason: &str,
-    ) -> Result<(), ArlogError> {
-        validate_branch_name(branch)?;
-        let domain_err = ArlogError::RoleUnauthorized {
-            role,
-            action: action.to_owned(),
-        };
-        self.store.with_write_tx(branch, |tx| {
-            let mut state = load_unhalted_state(tx)?;
-            self.record_sae_violation(
-                tx,
-                &mut state,
-                SecurityViolation::RoleViolation,
-                action,
-                reason,
-                domain_err,
-            )
-        })
-    }
-
-    pub fn grant_autonomous_run(
-        &self,
-        branch: &str,
-        actor: &str,
-        max_tasks: u32,
-        rationale: Zeroizing<String>,
-    ) -> Result<Event, ArlogError> {
-        validate_autonomous_max_tasks(max_tasks)?;
-        self.record_human_decision_with_context(
-            branch,
-            actor,
-            None,
-            None,
-            HumanDecisionInput {
-                request_id: None,
-                task: None,
-                decision: Zeroizing::new(format!("GRANT_AUTONOMOUS_RUN (max_tasks: {max_tasks})")),
-                rationale,
-                authority_tier: AuthorityTier::HumanCli,
-                supersedes_seq: None,
-                is_proof_waiver: false,
-                autonomous_grant_tasks: Some(max_tasks),
-                orchestration_mode: None,
-            },
-        )
-    }
-
-    pub fn record_mode_change(
-        &self,
-        branch: &str,
-        actor: &str,
-        mode: OrchestrationMode,
-        max_audit_rounds: u32,
-        autonomous_max_tasks: u32,
-        rationale: Zeroizing<String>,
-    ) -> Result<Event, ArlogError> {
-        validate_max_audit_rounds(max_audit_rounds)?;
-        validate_autonomous_max_tasks(autonomous_max_tasks)?;
-        self.record_human_decision_with_context(
-            branch,
-            actor,
-            None,
-            None,
-            HumanDecisionInput {
-                request_id: None,
-                task: None,
-                decision: Zeroizing::new(format!(
-                    "SET_ORCHESTRATION_MODE ({}, max_audit_rounds: {max_audit_rounds}, autonomous_max_tasks: {autonomous_max_tasks})",
-                    mode.as_str()
-                )),
-                rationale,
-                authority_tier: AuthorityTier::HumanCli,
-                supersedes_seq: None,
-                is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: Some(mode),
-            },
-        )
-    }
-
-    pub fn revoke_autonomous_run(
-        &self,
-        branch: &str,
-        actor: &str,
-        reason: Zeroizing<String>,
-    ) -> Result<Event, ArlogError> {
-        validate_branch_name(branch)?;
-        validate_actor_input(actor)?;
-        if reason.len() > MAX_RAW_INPUT_BYTES {
-            let raw_bytes = reason.len();
-            drop(reason);
-            return self.reject_oversized_raw_input(branch, raw_bytes, "revoke_autonomous_run");
-        }
-        if reason.trim().is_empty() {
-            return Err(ArlogError::InvalidInput {
-                field: "reason",
-                reason: "must not be empty",
-            });
-        }
-        let clean_reason = self.redactor.sanitize_text(reason);
-        if clean_reason.trim().is_empty() {
-            return Err(ArlogError::InvalidInput {
-                field: "reason",
-                reason: "must not be empty",
-            });
-        }
-
-        // Resolve and revoke atomically inside LOCK_EX to eliminate grant/revoke TOCTOU.
-        self.store.with_write_tx(branch, |tx| {
-            let mut state = load_unhalted_state(tx)?;
-            if actor == VERIFIER_ACTOR {
-                return self.record_sae_violation(
-                    tx,
-                    &mut state,
-                    SecurityViolation::UnauthorizedHardGate,
-                    "revoke_autonomous_run",
-                    "external caller attempted to impersonate arlog-verifier",
-                    ArlogError::VerifierImpersonation {
-                        actor: actor.to_owned(),
-                    },
-                );
-            }
-            let grant = state
-                .autonomous_grant
-                .clone()
-                .ok_or(ArlogError::InvalidInput {
-                    field: "autonomous_grant",
-                    reason: "no active autonomous run grant exists on this branch",
-                })?;
-            let detail = EventDetail::HumanDecision {
-                request_id: None,
-                task: None,
-                decision: format!("REVOKE_AUTONOMOUS_RUN (grant #{})", grant.decision_seq),
-                rationale: clean_reason.clone(),
-                authority_tier: AuthorityTier::HumanCli,
-                session_id: tx.session_id().to_owned(),
-                supersedes_seq: Some(grant.decision_seq),
-                is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
-            };
             self.sign_and_persist(
                 tx,
                 &mut state,
                 actor,
-                None,
-                None,
-                detail,
-                "revoke_autonomous_run",
+                model_id,
+                sanitized_detail,
+                "append_event",
             )
         })
     }
@@ -996,11 +674,6 @@ where
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: Some(action),
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         });
 
         validate_branch_name(branch)?;
@@ -1079,17 +752,6 @@ where
                 }
             }
 
-            if let EventDetail::StateUpdate {
-                audit_verdict: Some(verdict),
-                ..
-            } = detail
-            {
-                let trimmed = verdict.summary.trim();
-                if trimmed.len() != verdict.summary.len() {
-                    verdict.summary = trimmed.to_owned();
-                }
-            }
-
             validate_appendable_payload(detail)?;
 
             if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
@@ -1122,7 +784,6 @@ where
                 &mut state,
                 actor,
                 None,
-                None,
                 sanitized_detail,
                 "manage_task_claim",
             )
@@ -1136,29 +797,12 @@ where
         model_id: Option<&str>,
         req: HumanRequestInput,
     ) -> Result<Event, ArlogError> {
-        self.request_human_with_context(branch, actor, model_id, None, req)
-    }
-
-    pub fn request_human_with_context(
-        &self,
-        branch: &str,
-        actor: &str,
-        model_id: Option<&str>,
-        role: Option<AgentRole>,
-        req: HumanRequestInput,
-    ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
         validate_actor_input(actor)?;
         if let Some(m) = model_id {
             validate_model_id(m)?;
         }
         validate_identifier("request_id", &req.request_id)?;
-        if req.request_id.starts_with(CIRCUIT_BREAKER_GATE_PREFIX) {
-            return Err(ArlogError::InvalidInput {
-                field: "request_id",
-                reason: "prefix `cb-audit-` is reserved for ledger circuit-breaker escalations",
-            });
-        }
         validate_identifier("task", &req.task)?;
         if req.options.len() > MAX_HUMAN_OPTIONS {
             return Err(ArlogError::InvalidInput {
@@ -1262,7 +906,6 @@ where
                 &mut state,
                 actor,
                 model_id,
-                role,
                 detail,
                 "request_human",
             )
@@ -1274,17 +917,6 @@ where
         branch: &str,
         actor: &str,
         model_id: Option<&str>,
-        dec: HumanDecisionInput,
-    ) -> Result<Event, ArlogError> {
-        self.record_human_decision_with_context(branch, actor, model_id, None, dec)
-    }
-
-    pub fn record_human_decision_with_context(
-        &self,
-        branch: &str,
-        actor: &str,
-        model_id: Option<&str>,
-        role: Option<AgentRole>,
         dec: HumanDecisionInput,
     ) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
@@ -1392,23 +1024,6 @@ where
                 );
             }
 
-            if let Some(grant_tasks) = dec.autonomous_grant_tasks {
-                if dec.authority_tier != AuthorityTier::HumanCli {
-                    return self.record_sae_violation(
-                        tx,
-                        &mut state,
-                        SecurityViolation::UnauthorizedHardGate,
-                        "record_human_decision:autonomous_grant",
-                        "Tier 1 agent attempted to issue an autonomous run grant",
-                        ArlogError::UnauthorizedAuthority {
-                            required: AuthorityTier::HumanCli,
-                            actual: dec.authority_tier,
-                        },
-                    );
-                }
-                validate_autonomous_max_tasks(grant_tasks)?;
-            }
-
             if let Some(sup_seq) = dec.supersedes_seq {
                 if dec.authority_tier != AuthorityTier::HumanCli {
                     return self.record_sae_violation(
@@ -1476,20 +1091,6 @@ where
                 }
             }
 
-            if dec.orchestration_mode.is_some() && dec.authority_tier != AuthorityTier::HumanCli {
-                return self.record_sae_violation(
-                    tx,
-                    &mut state,
-                    SecurityViolation::UnauthorizedHardGate,
-                    "record_human_decision:orchestration_mode",
-                    "Tier 1 agent attempted to record an orchestration mode change",
-                    ArlogError::UnauthorizedAuthority {
-                        required: AuthorityTier::HumanCli,
-                        actual: dec.authority_tier,
-                    },
-                );
-            }
-
             let detail = EventDetail::HumanDecision {
                 request_id: dec.request_id,
                 task: dec.task,
@@ -1499,15 +1100,12 @@ where
                 session_id: tx.session_id().to_owned(),
                 supersedes_seq: dec.supersedes_seq,
                 is_proof_waiver: dec.is_proof_waiver,
-                autonomous_grant_tasks: dec.autonomous_grant_tasks,
-                orchestration_mode: dec.orchestration_mode,
             };
             self.sign_and_persist(
                 tx,
                 &mut state,
                 actor,
                 model_id,
-                role,
                 detail,
                 "record_human_decision",
             )
@@ -1555,7 +1153,6 @@ where
                 tx,
                 &mut state,
                 DEFAULT_GOAL_ACTOR,
-                None,
                 None,
                 EventDetail::Intent {
                     goal: clean_goal,
@@ -1714,18 +1311,8 @@ where
                 session_id: tx.session_id().to_owned(),
                 supersedes_seq: None,
                 is_proof_waiver: false,
-                autonomous_grant_tasks: None,
-                orchestration_mode: None,
             };
-            self.sign_and_persist(
-                tx,
-                &mut rebuilt_state,
-                actor,
-                None,
-                None,
-                detail,
-                "unhalt_branch",
-            )
+            self.sign_and_persist(tx, &mut rebuilt_state, actor, None, detail, "unhalt_branch")
         })
     }
 }
@@ -1831,7 +1418,6 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
             context_files,
             depends_on,
             claim,
-            audit_verdict,
             ..
         } => {
             let base = task
@@ -1841,8 +1427,7 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
                 .saturating_add(match claim {
                     Some(TaskClaimAction::Reclaim { reason }) => reason.len(),
                     _ => 0,
-                })
-                .saturating_add(audit_verdict.as_ref().map_or(0, |v| v.summary.len()));
+                });
             let with_artifacts = artifacts
                 .iter()
                 .fold(base, |acc, a| acc.saturating_add(a.len()));
@@ -1920,7 +1505,6 @@ fn clamp_post_redaction_bounds(detail: &mut EventDetail) {
             spec_path,
             context_files,
             claim,
-            audit_verdict,
             ..
         } => {
             if let Some(sp) = spec_path {
@@ -1939,57 +1523,9 @@ fn clamp_post_redaction_bounds(detail: &mut EventDetail) {
                     trimmed.to_owned()
                 };
             }
-            if let Some(verdict) = audit_verdict
-                && verdict.summary.len() > MAX_AUDIT_VERDICT_SUMMARY_BYTES
-            {
-                let trimmed = trim_utf8_safe(&verdict.summary, MAX_AUDIT_VERDICT_SUMMARY_BYTES);
-                verdict.summary = if trimmed.trim().is_empty() {
-                    "[REDACTED]".to_owned()
-                } else {
-                    trimmed.to_owned()
-                };
-            }
         }
         _ => {}
     }
-}
-
-fn actor_ever_implemented_task<Tx: LedgerWriteTx>(
-    tx: &mut Tx,
-    last_seq: u64,
-    task: &str,
-    actor: &str,
-) -> Result<bool, ArlogError> {
-    for seq in 1..=last_seq {
-        let Some(ev) = tx.read_event(seq)? else {
-            continue;
-        };
-        if ev.actor != actor {
-            continue;
-        }
-        let touched = match &ev.detail {
-            EventDetail::FileDiff { task: Some(t), .. } => t == task,
-            EventDetail::StateUpdate {
-                task: t,
-                artifacts,
-                claim,
-                phase,
-                ..
-            } if t == task => {
-                *phase == Some(TaskPhase::Implemented)
-                    || !artifacts.is_empty()
-                    || matches!(
-                        claim,
-                        Some(TaskClaimAction::Claim | TaskClaimAction::Reclaim { .. })
-                    )
-            }
-            _ => false,
-        };
-        if touched {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 enum ClaimPolicyFailure {
@@ -2033,12 +1569,8 @@ fn enforce_task_claim_policy(
             task,
             status,
             claim,
-            audit_verdict,
             ..
         } => {
-            if audit_verdict.is_some() {
-                return Ok(());
-            }
             let existing = state.tasks.get(task);
             let existing_claim = existing.and_then(|r| r.claim.as_ref());
 

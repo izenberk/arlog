@@ -13,7 +13,6 @@ use crate::error::ArlogError;
 pub use audit::{
     AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
     AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
-    build_audit_digest_with_policy,
 };
 pub use stats::{
     EventTypeStat, HandoffBudgetStat, LedgerStats, ProofStats, SessionMdStat, TaskStats,
@@ -574,21 +573,9 @@ pub(crate) fn summarize_event_detail(detail: &EventDetail) -> String {
             status,
             note,
             claim,
-            task_class,
-            phase,
-            audit_verdict,
             ..
         } => {
             let mut prefix = task_status_label(*status).to_owned();
-            if let Some(cls) = task_class {
-                prefix.push_str(&format!(" [{}]", cls.as_str()));
-            }
-            if let Some(p) = phase {
-                prefix.push_str(&format!(" [{}]", p.as_str()));
-            }
-            if let Some(v) = audit_verdict {
-                prefix.push_str(&format!(" [{}]", v.outcome.as_str()));
-            }
             if let Some(c) = claim {
                 let claim_label = match c {
                     crate::core::domain::TaskClaimAction::Claim => "claim",
@@ -599,11 +586,6 @@ pub(crate) fn summarize_event_detail(detail: &EventDetail) -> String {
             }
             if let Some(n) = note.as_deref().filter(|s| !s.trim().is_empty()) {
                 format!("{prefix}: {n}")
-            } else if let Some(v) = audit_verdict
-                .as_ref()
-                .filter(|v| !v.summary.trim().is_empty())
-            {
-                format!("{prefix}: {}", v.summary)
             } else {
                 prefix
             }

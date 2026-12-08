@@ -1,8 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::core::domain::{
-    CompletionEvidence, GovernancePolicy, OrchestrationMode, ProofStage, SessionState,
-};
+use crate::core::domain::{CompletionEvidence, ProofStage, SessionState};
 
 use super::sanitize::sanitize_single_line;
 use super::{
@@ -12,11 +10,7 @@ use super::{
     verification_badge, windowed_tasks,
 };
 
-pub(crate) fn render_dashboard(
-    state: &SessionState,
-    show_all_completed: bool,
-    policy: GovernancePolicy,
-) -> String {
+pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -> String {
     let mut out = String::with_capacity(1024);
 
     let session = sanitize_single_line(&state.session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -45,25 +39,6 @@ pub(crate) fn render_dashboard(
         "Branch  : {branch} (seq: {}, hash: {last_hash})",
         state.last_seq
     );
-    if policy.mode != OrchestrationMode::HumanManual || state.autonomous_grant.is_some() {
-        let _ = writeln!(
-            out,
-            "Mode    : {} (max_audit_rounds: {})",
-            policy.mode.as_str(),
-            policy.max_audit_rounds
-        );
-    }
-    if let Some(grant) = &state.autonomous_grant {
-        let effective_cap = grant.max_tasks.min(policy.autonomous_max_tasks);
-        let safe_actor = sanitize_single_line(&grant.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
-        let _ = writeln!(
-            out,
-            "Grant   : #{}, {}/{} tasks used (by {safe_actor})",
-            grant.decision_seq,
-            grant.consumed_tasks.len(),
-            effective_cap
-        );
-    }
 
     if state.parent_branch.is_some() || state.fork_seq.is_some() {
         let parent = state
@@ -107,73 +82,7 @@ pub(crate) fn render_dashboard(
             let safe_name = sanitize_single_line(name, MAX_IDENTIFIER_DISPLAY_BYTES);
             let status = task_status_str(record.status);
             let badge = verification_badge(record, state);
-            let phase_tag = record
-                .phase
-                .map(|p| format!(" [{}]", p.as_str()))
-                .unwrap_or_default();
-            let class_tag = if !record.task_class.is_default() || record.phase.is_some() {
-                format!(" [{}]", record.task_class.as_str().to_ascii_uppercase())
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "- {safe_name} [{status}]{class_tag}{phase_tag} [{}]",
-                badge.as_str()
-            );
-
-            if record.audit_round_in_window > 0
-                || record.total_audit_rounds > 0
-                || record.latest_audit_verdict.is_some()
-            {
-                let _ = writeln!(
-                    out,
-                    "    Audit    : remediations {}/{} (total {})",
-                    record.audit_round_in_window,
-                    policy.max_audit_rounds,
-                    record.total_audit_rounds
-                );
-                if let Some(verdict) = &record.latest_audit_verdict {
-                    let v_actor =
-                        sanitize_single_line(&verdict.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
-                    let v_model = verdict
-                        .model_id
-                        .as_deref()
-                        .map(|m| {
-                            format!(
-                                " ({})",
-                                sanitize_single_line(m, MAX_IDENTIFIER_DISPLAY_BYTES)
-                            )
-                        })
-                        .unwrap_or_default();
-                    let v_sum = sanitize_single_line(&verdict.summary, MAX_SINGLE_LINE_BYTES);
-                    let _ = writeln!(
-                        out,
-                        "    Verdict  : #{} {} by {v_actor}{v_model}: {v_sum}",
-                        verdict.seq,
-                        verdict.outcome.as_str()
-                    );
-                }
-            }
-            if !record.lineage.is_empty() {
-                let trail: Vec<String> = record
-                    .lineage
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .rev()
-                    .map(|e| {
-                        let a = sanitize_single_line(&e.actor, 32);
-                        let m = e
-                            .model_id
-                            .as_deref()
-                            .map(|mv| format!("/{}", sanitize_single_line(mv, 32)))
-                            .unwrap_or_default();
-                        format!("#{} {}({a}{m})", e.seq, e.kind.as_str())
-                    })
-                    .collect();
-                let _ = writeln!(out, "    Lineage  : {}", trail.join(" -> "));
-            }
+            let _ = writeln!(out, "- {safe_name} [{status}] [{}]", badge.as_str());
 
             if let Some(claim) = &record.claim {
                 let holder = sanitize_single_line(&claim.actor, MAX_IDENTIFIER_DISPLAY_BYTES);

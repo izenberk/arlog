@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use crate::core::domain::{
-    CompletionEvidence, Event, EventDetail, GovernancePolicy, OrchestrationMode, PendingHumanGate,
-    RecordedDecision, SaeRateWindow, SecurityViolation, SessionState, TaskRecord,
+    CompletionEvidence, Event, EventDetail, PendingHumanGate, RecordedDecision, SaeRateWindow,
+    SecurityViolation, SessionState, TaskRecord,
 };
 
 use super::sanitize::{sanitize_single_line, yaml_quote};
@@ -25,12 +25,11 @@ pub(crate) fn render_compact_handoff(
     state: &SessionState,
     delta: &[Event],
     display_tz_offset_secs: i32,
-    policy: GovernancePolicy,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
     // Tier 0: Mandatory Header (never evicted, strictly bounded < 2.5 KB)
-    append_header(&mut out, state, policy);
+    append_header(&mut out, state);
 
     // Tier 1: Pending Human Gates (blocking first, formatted lazily)
     let gates = sorted_pending_gates(state);
@@ -93,7 +92,7 @@ pub(crate) fn render_compact_handoff(
         "tasks",
         "tasks_omitted",
         windowed.visible.into_iter(),
-        |(name, rec)| format_task_entry(name, rec, state, policy),
+        |(name, rec)| format_task_entry(name, rec, state),
         reserve_after_tasks,
     );
     if !archived_line.is_empty()
@@ -159,7 +158,7 @@ pub(crate) fn render_compact_handoff(
     out
 }
 
-fn append_header(out: &mut String, state: &SessionState, policy: GovernancePolicy) {
+fn append_header(out: &mut String, state: &SessionState) {
     let session = yaml_quote(&sanitize_single_line(
         &state.session_id,
         MAX_IDENTIFIER_DISPLAY_BYTES,
@@ -180,23 +179,6 @@ fn append_header(out: &mut String, state: &SessionState, policy: GovernancePolic
         let _ = writeln!(out, "parent_session: {safe_parent}");
     }
     let _ = writeln!(out, "branch: {branch}");
-    if policy.mode != OrchestrationMode::HumanManual {
-        let _ = writeln!(
-            out,
-            "orchestration_mode: {}",
-            yaml_quote(policy.mode.as_str())
-        );
-    }
-    if let Some(grant) = &state.autonomous_grant {
-        let cap = grant.max_tasks.min(policy.autonomous_max_tasks);
-        let _ = writeln!(
-            out,
-            "autonomous_grant: \"#{} {}/{} tasks\"",
-            grant.decision_seq,
-            grant.consumed_tasks.len(),
-            cap
-        );
-    }
     let _ = writeln!(out, "last_seq: {}", state.last_seq);
     let _ = writeln!(out, "last_hash: {last_hash}");
     let _ = writeln!(out, "halted: {}", state.halted);
@@ -423,12 +405,7 @@ fn format_alert_entry(violation: SecurityViolation, window: SaeRateWindow) -> St
     out
 }
 
-fn format_task_entry(
-    name: &str,
-    record: &TaskRecord,
-    state: &SessionState,
-    policy: GovernancePolicy,
-) -> String {
+fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> String {
     let mut out = String::new();
     let safe_name = yaml_quote(&sanitize_single_line(name, MAX_IDENTIFIER_DISPLAY_BYTES));
     let badge = verification_badge(record, state);
@@ -439,32 +416,6 @@ fn format_task_entry(
         "    status: {}",
         yaml_quote(task_status_str(record.status))
     );
-    if !record.task_class.is_default() || record.phase.is_some() {
-        let _ = writeln!(out, "    class: {}", yaml_quote(record.task_class.as_str()));
-    }
-    if let Some(phase) = record.phase {
-        let _ = writeln!(out, "    phase: {}", yaml_quote(phase.as_str()));
-    }
-    if record.audit_round_in_window > 0 || record.total_audit_rounds > 0 {
-        let _ = writeln!(
-            out,
-            "    audit_rounds: \"{}/{} (total {})\"",
-            record.audit_round_in_window, policy.max_audit_rounds, record.total_audit_rounds
-        );
-    }
-    if let Some(verdict) = &record.latest_audit_verdict {
-        let v_summary = format!(
-            "#{} {} by {}",
-            verdict.seq,
-            verdict.outcome.as_str(),
-            verdict.actor
-        );
-        let _ = writeln!(
-            out,
-            "    latest_audit: {}",
-            yaml_quote(&sanitize_single_line(&v_summary, MAX_SINGLE_LINE_BYTES))
-        );
-    }
     let _ = writeln!(out, "    verification: {}", yaml_quote(badge.as_str()));
     if let Some(claim) = &record.claim {
         let holder = yaml_quote(&sanitize_single_line(
@@ -769,9 +720,6 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             note,
             artifacts,
             claim,
-            task_class,
-            phase,
-            audit_verdict,
             ..
         } => {
             let _ = writeln!(
@@ -780,23 +728,6 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                 yaml_quote(&sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES))
             );
             let _ = writeln!(out, "    status: {}", yaml_quote(task_status_str(*status)));
-            if let Some(cls) = task_class {
-                let _ = writeln!(out, "    task_class: {}", yaml_quote(cls.as_str()));
-            }
-            if let Some(p) = phase {
-                let _ = writeln!(out, "    phase: {}", yaml_quote(p.as_str()));
-            }
-            if let Some(verdict) = audit_verdict {
-                let verdict_str = format!("{}: {}", verdict.outcome.as_str(), verdict.summary);
-                let _ = writeln!(
-                    out,
-                    "    audit_verdict: {}",
-                    yaml_quote(&sanitize_single_line(
-                        &verdict_str,
-                        MAX_HANDOFF_DELTA_FIELD_BYTES
-                    ))
-                );
-            }
             if let Some(claim_action) = claim {
                 let claim_label = match claim_action {
                     crate::core::domain::TaskClaimAction::Claim => "claim".to_owned(),
@@ -883,15 +814,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             session_id: _,
             supersedes_seq,
             is_proof_waiver,
-            autonomous_grant_tasks,
-            orchestration_mode,
         } => {
-            if let Some(grant_tasks) = autonomous_grant_tasks {
-                let _ = writeln!(out, "    autonomous_grant_tasks: {grant_tasks}");
-            }
-            if let Some(mode) = orchestration_mode {
-                let _ = writeln!(out, "    orchestration_mode: {}", yaml_quote(mode.as_str()));
-            }
             if let Some(req_id) = request_id {
                 let _ = writeln!(
                     out,

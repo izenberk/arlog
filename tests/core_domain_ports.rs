@@ -28,7 +28,6 @@ fn make_event(seq: u64, detail: EventDetail) -> Event {
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "deadbeef".to_owned(),
         detail,
@@ -85,11 +84,6 @@ fn o1_event_jsonl_round_trip_all_variants() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
         EventDetail::StateUpdate {
             task: "Write Architecture Doc".to_owned(),
@@ -101,11 +95,6 @@ fn o1_event_jsonl_round_trip_all_variants() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
         EventDetail::HumanRequest {
             request_id: "REQ-01".to_owned(),
@@ -124,8 +113,6 @@ fn o1_event_jsonl_round_trip_all_variants() {
             session_id: "2026-10-21-001".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: true,
-            autonomous_grant_tasks: None,
-            orchestration_mode: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::AllowlistDenied,
@@ -215,11 +202,6 @@ fn o3_state_update_completion_evidence_invariant() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(valid_proof.validate().is_ok());
 
@@ -233,11 +215,6 @@ fn o3_state_update_completion_evidence_invariant() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(valid_waiver.validate().is_ok());
 
@@ -251,11 +228,6 @@ fn o3_state_update_completion_evidence_invariant() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         missing_proof.validate(),
@@ -278,11 +250,6 @@ fn o3_state_update_completion_evidence_invariant() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         };
         assert!(valid_non_completed.validate().is_ok());
 
@@ -296,11 +263,6 @@ fn o3_state_update_completion_evidence_invariant() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         };
         assert!(matches!(
             illegal_evidence.validate(),
@@ -577,24 +539,6 @@ fn o7_root_and_fork_state_initialization() {
             last_updated_seq: 10,
             last_error: Some("timeout".to_owned()),
             completion_evidence: None,
-            task_class: arlog::core::domain::TaskClass::Feature,
-            step_contract_enabled: false,
-            phase: None,
-            implemented_seq: None,
-            implemented_proof_seq: None,
-            implemented_actor: None,
-            implemented_model: None,
-            last_remediation_seq: None,
-            implementer_actors: Vec::new(),
-            implementer_actors_overflow: false,
-            implementer_models: Vec::new(),
-            implementer_models_overflow: false,
-            audit_round_in_window: 0,
-            total_audit_rounds: 0,
-            latest_audit_verdict: None,
-            circuit_breaker_gate_id: None,
-            lineage: Vec::new(),
-            lineage_omitted: 0,
         },
     );
     root.pending_gates.insert(
@@ -620,8 +564,6 @@ fn o7_root_and_fork_state_initialization() {
             is_proof_waiver: true,
             superseded_by: None,
             summary: Some("Waived docs proof".to_owned()),
-            autonomous_grant_tasks: None,
-            orchestration_mode: None,
         },
     );
     root.sae_windows.insert(
@@ -920,7 +862,6 @@ where
             branch: tx.branch().to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
-            role: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -1117,8 +1058,6 @@ fn rt_high2_secret_debug_redaction_and_event_zeroize() {
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: false,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     let dec_dbg = format!("{dec:?}");
     assert!(!dec_dbg.contains("approve-with-key-999"));
@@ -1199,11 +1138,6 @@ fn rt_med1_illegal_domain_states_rejected() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         zero_ev.validate(),
@@ -1223,11 +1157,6 @@ fn rt_med1_illegal_domain_states_rejected() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     );
     assert!(matches!(
@@ -1245,8 +1174,6 @@ fn rt_med1_illegal_domain_states_rejected() {
         session_id: "s1".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: true,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     assert!(matches!(
         agent_waiver.validate(),
@@ -1266,8 +1193,6 @@ fn rt_med1_illegal_domain_states_rejected() {
         session_id: "s1".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: true,
-        autonomous_grant_tasks: None,
-        orchestration_mode: None,
     };
     assert!(matches!(
         taskless_waiver.validate(),
@@ -1376,7 +1301,6 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "1".repeat(64),
         detail: EventDetail::Proof {
@@ -1403,7 +1327,6 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: "1".repeat(64),
         hash: "2".repeat(64),
         detail: EventDetail::Proof {
@@ -1437,7 +1360,6 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: "2".repeat(64),
         hash: "3".repeat(64),
         detail: EventDetail::HumanDecision {
@@ -1449,8 +1371,6 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             session_id: "2026-12-04-001".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
-            autonomous_grant_tasks: None,
-            orchestration_mode: None,
         },
     };
     state.apply_event(&dec_ev);
@@ -1536,7 +1456,6 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         branch: "main".to_owned(),
         actor: VERIFIER_ACTOR.to_owned(),
         model_id: None,
-        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail,
@@ -1663,11 +1582,6 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         };
         assert!(matches!(
             su.validate(),
@@ -1687,11 +1601,6 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(valid_set.validate().is_ok());
 
@@ -1705,7 +1614,6 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         branch: "main".to_owned(),
         actor: "agent-1".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "a".repeat(64),
         detail: valid_set,
@@ -1752,11 +1660,6 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         missing_note.validate(),
@@ -1774,11 +1677,6 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         blank_note.validate(),
@@ -1796,11 +1694,6 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         with_ev.validate(),
@@ -1818,11 +1711,6 @@ fn s14_o1_cancelled_validation_and_intent_clear_bounds() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(valid_cancelled.validate().is_ok());
 
@@ -1899,11 +1787,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         context_files: Vec::new(),
         depends_on: Vec::new(),
         claim: None,
-        task_class: None,
-        step_contract: None,
-        phase: None,
-        audit_verdict: None,
-        spec_approval_seq: None,
     };
     assert!(matches!(
         too_many_artifacts.validate(),
@@ -1928,11 +1811,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         };
         assert!(matches!(
             su.validate(),
@@ -1954,7 +1832,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         branch: "main".to_owned(),
         actor: "agent-1".to_owned(),
         model_id: None,
-        role: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "a".repeat(64),
         detail,
@@ -1972,11 +1849,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     ));
     state.apply_event(&mk(
@@ -2052,11 +1924,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     ));
     assert!(
@@ -2079,11 +1946,6 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             context_files: Vec::new(),
             depends_on: Vec::new(),
             claim: None,
-            task_class: None,
-            step_contract: None,
-            phase: None,
-            audit_verdict: None,
-            spec_approval_seq: None,
         },
     ));
     assert_eq!(

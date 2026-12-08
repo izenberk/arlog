@@ -39,10 +39,6 @@ impl Blake3Hasher {
             hasher.update(b"model_id\0");
             feed_len_prefixed(&mut hasher, model_id.as_bytes());
         }
-        if let Some(role) = event.role {
-            hasher.update(b"role\0");
-            feed_len_prefixed(&mut hasher, role.as_str().as_bytes());
-        }
 
         Ok(hasher.finalize())
     }

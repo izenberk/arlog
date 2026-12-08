@@ -8,14 +8,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
 use crate::adapters::inbound::cli::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
-use crate::core::domain::{AgentRole, validate_branch_name};
+use crate::core::domain::validate_branch_name;
 
 use super::McpServerConfig;
 use super::protocol::{
-    InboundMessage, JsonRpcId, MCP_AUDITOR_INSTRUCTIONS, MCP_INITIALIZE_INSTRUCTIONS,
-    MCP_READ_ONLY_INSTRUCTIONS, ZeroizingValue, derive_default_actor, error_response,
-    negotiate_protocol_version, ok_response, parse_json_rpc_message, tool_err_response,
-    tool_ok_response, validate_configured_actor, validate_configured_model_id,
+    InboundMessage, JsonRpcId, MCP_INITIALIZE_INSTRUCTIONS, MCP_READ_ONLY_INSTRUCTIONS,
+    ZeroizingValue, derive_default_actor, error_response, negotiate_protocol_version, ok_response,
+    parse_json_rpc_message, tool_err_response, tool_ok_response, validate_configured_actor,
+    validate_configured_model_id,
 };
 use super::tools::{ToolDispatchOutcome, dispatch_tool_call, tool_definitions};
 use super::{
@@ -27,7 +27,6 @@ struct ConfiguredDefaults<'a> {
     actor: Option<&'a str>,
     model_id: Option<&'a str>,
     read_only: bool,
-    role: Option<AgentRole>,
 }
 
 enum LifecycleState {
@@ -86,14 +85,10 @@ where
     WOut: Write,
     WErr: Write,
 {
-    if config.read_only
-        && (config.default_actor.is_some()
-            || config.default_model_id.is_some()
-            || config.role.is_some())
-    {
+    if config.read_only && (config.default_actor.is_some() || config.default_model_id.is_some()) {
         let _ = writeln!(
             stderr,
-            "error: `--read-only` cannot be combined with `--default-actor`, `--model-id`, or `--role`"
+            "error: `--read-only` cannot be combined with `--default-actor` or `--model-id`"
         );
         return EXIT_USAGE;
     }
@@ -185,7 +180,6 @@ where
                         actor: configured_actor.as_deref(),
                         model_id: configured_model_id.as_deref(),
                         read_only: config.read_only,
-                        role: config.role,
                     },
                     &mut active_branch,
                     &mut rt,
@@ -290,14 +284,9 @@ fn handle_request(
     rt: &mut WorkspaceRuntime,
 ) -> Value {
     match method {
-        "initialize" => handle_initialize(
-            id,
-            params,
-            defaults.actor,
-            defaults.read_only,
-            defaults.role,
-            lifecycle,
-        ),
+        "initialize" => {
+            handle_initialize(id, params, defaults.actor, defaults.read_only, lifecycle)
+        }
         "ping" => {
             drop(params);
             ok_response(id, json!({}))
@@ -311,7 +300,7 @@ fn handle_request(
                     "server not initialized; call `initialize` first",
                 ),
                 LifecycleState::Initialized { .. } => {
-                    ok_response(id, tool_definitions(defaults.read_only, defaults.role))
+                    ok_response(id, tool_definitions(defaults.read_only))
                 }
             }
         }
@@ -331,10 +320,8 @@ fn handle_request(
                 id,
                 params,
                 &default_actor,
-                defaults.actor,
                 defaults.model_id,
                 defaults.read_only,
-                defaults.role,
                 active_branch,
                 rt,
             )
@@ -355,7 +342,6 @@ fn handle_initialize(
     params: Option<ZeroizingValue>,
     configured_actor: Option<&str>,
     read_only: bool,
-    role: Option<AgentRole>,
     lifecycle: &mut LifecycleState,
 ) -> Value {
     let parsed_params: Option<InitializeParams> = match params {
@@ -412,8 +398,6 @@ fn handle_initialize(
             },
             "instructions": if read_only {
                 MCP_READ_ONLY_INSTRUCTIONS
-            } else if role == Some(AgentRole::Auditor) {
-                MCP_AUDITOR_INSTRUCTIONS
             } else {
                 MCP_INITIALIZE_INSTRUCTIONS
             }
@@ -421,15 +405,12 @@ fn handle_initialize(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_tools_call(
     id: JsonRpcId,
     params: Option<ZeroizingValue>,
     default_actor: &str,
-    pinned_actor: Option<&str>,
     default_model_id: Option<&str>,
     read_only: bool,
-    role: Option<AgentRole>,
     active_branch: &mut String,
     rt: &mut WorkspaceRuntime,
 ) -> Value {
@@ -473,10 +454,8 @@ fn handle_tools_call(
         &call_params.name,
         raw_arguments,
         default_actor,
-        pinned_actor,
         default_model_id,
         read_only,
-        role,
         active_branch,
         rt,
     ) {
