@@ -46,11 +46,11 @@ read `references/cli.md` (or run `arlog skill print --cli-ref`).
 | Milestone | MCP Action |
 | :--- | :--- |
 | **Session Start** | `arlog_get_state` (`task` or `tail_limit: 5`) + `arlog_verify_chain` |
-| **Brief / Spec Lock** | `rationale` (`task`) + `state_update` (`IN_PROGRESS`, `spec_path`, `context_files`, `depends_on`, optional `claim`) |
-| **Milestone Dev Diff** | `file_diff` (`task`, `paths: [...]` or `path`, `added`, `removed`, `summary`) — 1–3 logical checkpoints |
+| **Brief / Spec Lock** | `rationale` (`task`) + `state_update` (`IN_PROGRESS`, `spec_path`, `context_files`, `depends_on`, opt. `claim`) |
+| **Milestone Dev Diff** | `file_diff` (`task`, `path`/`paths`, `added`, `removed`, `summary`) — 1–3 checkpoints |
 | **Verification** | Iterate locally; run `arlog_run_proof_suite` / `arlog_run_proof` once green |
-| **Read-Only Audit** | `arlog mcp --read-only`: `arlog_get_audit_digest` + `arlog_get_proof_detail` |
-| **Completion / Cancel** | `state_update` (`COMPLETED` + `evidence` [`proof_set`/`proof`/`human_waiver`] + `artifacts`) or (`CANCELLED` + mandatory `note`, no `evidence`) |
+| **Read-Only Audit** | `arlog mcp --read-only`: `arlog_get_audit_digest` + `arlog_get_proof_detail`; driver logs verdict/findings via `rationale` before fixes |
+| **Completion / Cancel** | `state_update` (`COMPLETED` + `evidence` [`proof_set`/`proof`/`human_waiver`] + `artifacts`) or `CANCELLED` (`note`, no `evidence`) |
 | **Blocking Human Gate** | `arlog_request_human` (`AUTHORIZE`/`ESCALATE`, `blocking: true`) and pause |
 
 ## 4. Verification Gate & Stale-Proof Guard (Non-Negotiable)
