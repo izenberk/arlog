@@ -3,11 +3,11 @@ use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
     DEFAULT_AUTONOMOUS_MAX_TASKS, DEFAULT_MAX_AUDIT_ROUNDS, MAX_ARTIFACT_PATH_BYTES,
-    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS,
-    MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_CONTEXT_FILES,
-    MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char, is_lowercase_hex,
-    validate_audit_verdict_summary, validate_autonomous_max_tasks, validate_branch_name,
-    validate_context_path, validate_identifier, validate_model_id,
+    MAX_FILE_DIFF_PATHS, MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES,
+    MAX_PROOF_SET_SEQS, MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS,
+    MAX_TASK_CONTEXT_FILES, MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char,
+    is_lowercase_hex, validate_audit_verdict_summary, validate_autonomous_max_tasks,
+    validate_branch_name, validate_context_path, validate_identifier, validate_model_id,
 };
 use crate::error::ArlogError;
 
@@ -60,6 +60,8 @@ pub enum EventDetail {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<String>,
         path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
         added: u32,
         removed: u32,
         summary: String,
@@ -126,6 +128,8 @@ pub enum EventDetail {
         is_proof_waiver: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         autonomous_grant_tasks: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orchestration_mode: Option<OrchestrationMode>,
     },
     SecurityAudit {
         violation_type: SecurityViolation,
@@ -535,18 +539,39 @@ impl EventDetail {
             }
             Self::SecurityAudit { .. } => Ok(()),
             Self::ToolCall { tool, .. } => validate_identifier("tool", tool),
-            Self::FileDiff { task, path, .. } => {
+            Self::FileDiff {
+                task, path, paths, ..
+            } => {
                 if let Some(task_name) = task {
                     validate_identifier("task", task_name)?;
                 }
-                if path.is_empty()
+                if path.trim().is_empty()
                     || path.len() > MAX_ARTIFACT_PATH_BYTES
                     || path.chars().any(char::is_control)
+                    || contains_bidi_char(path)
                 {
                     return Err(ArlogError::InvalidInput {
                         field: "path",
-                        reason: "must be 1..=512 bytes without control characters",
+                        reason: "must be 1..=512 non-whitespace bytes without control or BiDi characters",
                     });
+                }
+                if paths.len() > MAX_FILE_DIFF_PATHS {
+                    return Err(ArlogError::InvalidInput {
+                        field: "paths",
+                        reason: "exceeds maximum of 32 paths",
+                    });
+                }
+                for entry in paths {
+                    if entry.trim().is_empty()
+                        || entry.len() > MAX_ARTIFACT_PATH_BYTES
+                        || entry.chars().any(char::is_control)
+                        || contains_bidi_char(entry)
+                    {
+                        return Err(ArlogError::InvalidInput {
+                            field: "paths",
+                            reason: "each path must be 1..=512 non-whitespace bytes without control or BiDi characters",
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -802,6 +827,7 @@ impl EventDetail {
                 session_id,
                 is_proof_waiver,
                 autonomous_grant_tasks,
+                orchestration_mode,
                 ..
             } => {
                 if let Some(req_id) = request_id {
@@ -811,6 +837,12 @@ impl EventDetail {
                     validate_identifier("task", task_name)?;
                 }
                 validate_identifier("session_id", session_id)?;
+                if orchestration_mode.is_some() && *authority_tier != AuthorityTier::HumanCli {
+                    return Err(ArlogError::UnauthorizedAuthority {
+                        required: AuthorityTier::HumanCli,
+                        actual: *authority_tier,
+                    });
+                }
                 if let Some(grant_tasks) = autonomous_grant_tasks {
                     if *authority_tier != AuthorityTier::HumanCli {
                         return Err(ArlogError::UnauthorizedAuthority {
@@ -876,6 +908,7 @@ impl EventDetail {
             Self::FileDiff {
                 task,
                 path,
+                paths,
                 summary,
                 ..
             } => {
@@ -883,6 +916,9 @@ impl EventDetail {
                     t.zeroize();
                 }
                 path.zeroize();
+                for entry in paths {
+                    entry.zeroize();
+                }
                 summary.zeroize();
             }
             Self::Proof {

@@ -192,7 +192,16 @@ impl Redactor for RegexRedactor {
                 self.redact_field_in_place(summary);
                 self.redact_opt_field_in_place(err);
             }
-            EventDetail::FileDiff { summary, .. } => {
+            EventDetail::FileDiff {
+                path,
+                paths,
+                summary,
+                ..
+            } => {
+                self.redact_field_in_place(path);
+                for entry in paths {
+                    self.redact_field_in_place(entry);
+                }
                 self.redact_field_in_place(summary);
             }
             EventDetail::Proof {

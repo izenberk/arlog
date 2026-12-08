@@ -162,15 +162,28 @@ pub(crate) fn render_markdown_session(
                 || record.latest_audit_verdict.is_some()
             {
                 let phase_str = record.phase.map_or("NONE", |p| p.as_str());
-                let _ = writeln!(
-                    out,
-                    "  - Governance: class=`{}`, phase=`{}`, audit_rounds=`{}/{}` (total `{}`)",
-                    record.task_class.as_str(),
-                    phase_str,
-                    record.audit_round_in_window,
-                    policy.max_audit_rounds,
-                    record.total_audit_rounds
-                );
+                let show_audit_rounds = record.task_class
+                    == crate::core::domain::TaskClass::Feature
+                    || record.total_audit_rounds > 0
+                    || record.latest_audit_verdict.is_some();
+                if show_audit_rounds {
+                    let _ = writeln!(
+                        out,
+                        "  - Governance: class=`{}`, phase=`{}`, remediations=`{}/{}` (total `{}`)",
+                        record.task_class.as_str(),
+                        phase_str,
+                        record.audit_round_in_window,
+                        policy.max_audit_rounds,
+                        record.total_audit_rounds
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  - Governance: class=`{}`, phase=`{}`",
+                        record.task_class.as_str(),
+                        phase_str,
+                    );
+                }
                 if let Some(verdict) = &record.latest_audit_verdict {
                     let safe_actor =
                         sanitize_single_line(&verdict.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -415,6 +428,7 @@ fn render_event(
         EventDetail::FileDiff {
             task,
             path,
+            paths,
             added,
             removed,
             summary,
@@ -423,7 +437,12 @@ fn render_event(
                 let safe_task = sanitize_single_line(task_name, MAX_IDENTIFIER_DISPLAY_BYTES);
                 let _ = writeln!(out, "- **Task:** {}", markdown_inline_code(&safe_task));
             }
-            let safe_path = sanitize_single_line(path, MAX_MARKDOWN_FIELD_BYTES);
+            let display_path = if paths.is_empty() {
+                path.clone()
+            } else {
+                paths.join(", ")
+            };
+            let safe_path = sanitize_single_line(&display_path, MAX_MARKDOWN_FIELD_BYTES);
             let safe_summary = sanitize_single_line(summary, MAX_MARKDOWN_FIELD_BYTES);
             let _ = writeln!(
                 out,
@@ -518,16 +537,27 @@ fn render_event(
             note,
             artifacts,
             spec_path,
+            depends_on,
             claim,
+            task_class,
+            phase,
+            audit_verdict,
             ..
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "- **Task:** {} | **Status:** `{}`",
                 markdown_inline_code(&safe_task),
                 task_status_str(*status)
             );
+            if let Some(cls) = task_class {
+                let _ = write!(out, " | **Class:** `{}`", cls.as_str());
+            }
+            if let Some(p) = phase {
+                let _ = write!(out, " | **Phase:** `{}`", p.as_str());
+            }
+            let _ = writeln!(out);
             if let Some(claim_action) = claim {
                 match claim_action {
                     crate::core::domain::TaskClaimAction::Claim => {
@@ -542,9 +572,26 @@ fn render_event(
                     }
                 }
             }
+            if let Some(verdict) = audit_verdict {
+                let safe_summary = sanitize_single_line(&verdict.summary, MAX_MARKDOWN_FIELD_BYTES);
+                let _ = writeln!(
+                    out,
+                    "- **Audit Verdict:** `{}` — {safe_summary}",
+                    verdict.outcome.as_str()
+                );
+            }
             if let Some(sp) = spec_path {
                 let safe_sp = sanitize_single_line(sp, MAX_MARKDOWN_FIELD_BYTES);
                 let _ = writeln!(out, "- **Spec:** {}", markdown_inline_code(&safe_sp));
+            }
+            if !depends_on.is_empty() {
+                let safe_deps: Vec<String> = depends_on
+                    .iter()
+                    .map(|d| {
+                        markdown_inline_code(&sanitize_single_line(d, MAX_IDENTIFIER_DISPLAY_BYTES))
+                    })
+                    .collect();
+                let _ = writeln!(out, "- **Depends On:** {}", safe_deps.join(", "));
             }
             if let Some(ev) = evidence {
                 match ev {
@@ -618,6 +665,7 @@ fn render_event(
             supersedes_seq,
             is_proof_waiver,
             autonomous_grant_tasks,
+            orchestration_mode,
         } => {
             let safe_session = sanitize_single_line(session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
             let _ = write!(
@@ -631,6 +679,9 @@ fn render_event(
             }
             if let Some(grant_tasks) = autonomous_grant_tasks {
                 let _ = write!(out, " | **Autonomous Grant:** `{grant_tasks} tasks`");
+            }
+            if let Some(mode) = orchestration_mode {
+                let _ = write!(out, " | **Orchestration Mode:** `{}`", mode.as_str());
             }
             if let Some(sup) = supersedes_seq {
                 let _ = write!(out, " | **Supersedes:** `#{sup}`");

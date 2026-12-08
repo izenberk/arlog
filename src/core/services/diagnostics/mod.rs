@@ -551,21 +551,63 @@ pub(crate) fn summarize_event_detail(detail: &EventDetail) -> String {
         EventDetail::ToolCall { tool, summary, .. } => format!("{tool}: {summary}"),
         EventDetail::FileDiff {
             path,
+            paths,
             added,
             removed,
             summary,
             ..
-        } => format!("{path} (+{added}/-{removed}): {summary}"),
+        } => {
+            let display_path = if paths.is_empty() {
+                path.clone()
+            } else {
+                paths.join(", ")
+            };
+            format!("{display_path} (+{added}/-{removed}): {summary}")
+        }
         EventDetail::Proof {
             cmd,
             exit_code,
             verified_by_os,
             ..
         } => format!("cmd={cmd} exit={exit_code} os_verified={verified_by_os}"),
-        EventDetail::StateUpdate { status, note, .. } => match note.as_deref() {
-            Some(n) if !n.trim().is_empty() => format!("{}: {n}", task_status_label(*status)),
-            _ => task_status_label(*status).to_owned(),
-        },
+        EventDetail::StateUpdate {
+            status,
+            note,
+            claim,
+            task_class,
+            phase,
+            audit_verdict,
+            ..
+        } => {
+            let mut prefix = task_status_label(*status).to_owned();
+            if let Some(cls) = task_class {
+                prefix.push_str(&format!(" [{}]", cls.as_str()));
+            }
+            if let Some(p) = phase {
+                prefix.push_str(&format!(" [{}]", p.as_str()));
+            }
+            if let Some(v) = audit_verdict {
+                prefix.push_str(&format!(" [{}]", v.outcome.as_str()));
+            }
+            if let Some(c) = claim {
+                let claim_label = match c {
+                    crate::core::domain::TaskClaimAction::Claim => "claim",
+                    crate::core::domain::TaskClaimAction::Release => "release",
+                    crate::core::domain::TaskClaimAction::Reclaim { .. } => "reclaim",
+                };
+                prefix.push_str(&format!(" [claim={claim_label}]"));
+            }
+            if let Some(n) = note.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("{prefix}: {n}")
+            } else if let Some(v) = audit_verdict
+                .as_ref()
+                .filter(|v| !v.summary.trim().is_empty())
+            {
+                format!("{prefix}: {}", v.summary)
+            } else {
+                prefix
+            }
+        }
         EventDetail::HumanRequest {
             request_id,
             question,

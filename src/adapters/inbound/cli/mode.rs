@@ -4,13 +4,16 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::core::domain::{
-    OrchestrationMode, validate_autonomous_max_tasks, validate_max_audit_rounds,
+    MAX_ARTIFACT_PATH_BYTES, OrchestrationMode, contains_bidi_char, validate_autonomous_max_tasks,
+    validate_max_audit_rounds, validate_model_id,
 };
 use crate::core::ports::QueryPort;
 use crate::error::ArlogError;
 
 use super::EXIT_OK;
-use super::args::{ModeArgs, ModeCommand, ModeGrantArgs, ModeRevokeGrantArgs, ModeSetArgs};
+use super::args::{
+    ModeArgs, ModeCommand, ModeGrantArgs, ModeMcpConfigArgs, ModeRevokeGrantArgs, ModeSetArgs,
+};
 use super::workspace::WorkspaceRuntime;
 
 pub(crate) fn handle_mode<WOut: Write>(
@@ -34,7 +37,83 @@ pub(crate) fn handle_mode<WOut: Write>(
         ModeCommand::RevokeGrant(revoke_args) => {
             handle_revoke_grant(revoke_args, rt, branch_override, stdout)
         }
+        ModeCommand::McpConfig(cfg_args) => {
+            handle_mcp_config(cfg_args, branch_override, None, stdout)
+        }
     }
+}
+
+pub(crate) fn handle_mcp_config<WOut: Write>(
+    args: ModeMcpConfigArgs,
+    branch_override: Option<&str>,
+    tz_flag: Option<&str>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    if branch_override.is_some() {
+        return Err(ArlogError::InvalidInput {
+            field: "branch",
+            reason: "`--branch` cannot be specified with `mode mcp-config`",
+        });
+    }
+    if tz_flag.is_some() {
+        return Err(ArlogError::InvalidInput {
+            field: "tz",
+            reason: "`--tz` cannot be specified with `mode mcp-config`",
+        });
+    }
+    let binary = args.binary.trim();
+    if binary.is_empty()
+        || binary.len() > MAX_ARTIFACT_PATH_BYTES
+        || binary.chars().any(char::is_control)
+        || contains_bidi_char(binary)
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "binary",
+            reason: "must be 1..=512 non-whitespace bytes without control or BiDi characters",
+        });
+    }
+    let build_entry =
+        |role: &str, default_actor: &str, model: Option<&str>| -> Result<_, ArlogError> {
+            let mut argv: Vec<String> = vec![
+                "mcp".to_owned(),
+                "--role".to_owned(),
+                role.to_owned(),
+                "--default-actor".to_owned(),
+                default_actor.to_owned(),
+            ];
+            if let Some(m) = model {
+                let trimmed = m.trim();
+                if contains_bidi_char(trimmed) {
+                    return Err(ArlogError::InvalidInput {
+                        field: "model_id",
+                        reason: "must not contain BiDi control characters",
+                    });
+                }
+                validate_model_id(trimmed)?;
+                argv.push("--model-id".to_owned());
+                argv.push(trimmed.to_owned());
+            }
+            Ok(json!({
+                "command": binary,
+                "args": argv,
+            }))
+        };
+
+    let payload = json!({
+        "mcpServers": {
+            "arlog-orchestrator": build_entry("orchestrator", "master-orchestrator", args.orchestrator_model.as_deref())?,
+            "arlog-architect": build_entry("architect", "spec-architect", args.architect_model.as_deref())?,
+            "arlog-implementer": build_entry("implementer", "spec-implementer", args.implementer_model.as_deref())?,
+            "arlog-auditor": build_entry("auditor", "redteam-auditor", args.auditor_model.as_deref())?,
+        }
+    });
+    let rendered =
+        serde_json::to_string_pretty(&payload).map_err(|source| ArlogError::Serialization {
+            context: "serialize mode mcp-config JSON",
+            source,
+        })?;
+    writeln_checked(stdout, &rendered)?;
+    Ok(EXIT_OK)
 }
 
 fn handle_show<WOut: Write>(
@@ -108,6 +187,32 @@ fn handle_set<WOut: Write>(
         validate_autonomous_max_tasks(max_tasks)?;
     }
 
+    let current_cfg = rt.store.load_config()?;
+    let next_max_audit_rounds = args
+        .max_audit_rounds
+        .unwrap_or_else(|| current_cfg.effective_max_audit_rounds());
+    let next_autonomous_max_tasks = args
+        .autonomous_max_tasks
+        .unwrap_or_else(|| current_cfg.effective_autonomous_max_tasks());
+
+    // Record the Tier-2 mode-change anchor on the active branch FIRST (fails closed if halted)
+    // before mutating `.arlog/config.json`, ensuring config and ledger stay consistent.
+    let branch = rt.resolve_branch(None)?;
+    let rationale = args.rationale.unwrap_or_else(|| {
+        format!(
+            "Orchestration mode set to {} via arlog CLI",
+            target_mode.as_str()
+        )
+    });
+    let event = rt.command.record_mode_change(
+        &branch,
+        &args.actor,
+        target_mode,
+        next_max_audit_rounds,
+        next_autonomous_max_tasks,
+        Zeroizing::new(rationale),
+    )?;
+
     let policy = rt.store.update_config(|cfg| {
         cfg.orchestration_mode = target_mode;
         if let Some(rounds) = args.max_audit_rounds {
@@ -122,10 +227,11 @@ fn handle_set<WOut: Write>(
     writeln_checked(
         stdout,
         &format!(
-            "Set orchestration_mode={} (max_audit_rounds={}, autonomous_max_tasks={})",
+            "Set orchestration_mode={} (max_audit_rounds={}, autonomous_max_tasks={}, decision seq #{})",
             policy.mode.as_str(),
             policy.max_audit_rounds,
-            policy.autonomous_max_tasks
+            policy.autonomous_max_tasks,
+            event.seq
         ),
     )?;
     Ok(EXIT_OK)

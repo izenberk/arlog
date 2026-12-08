@@ -538,6 +538,8 @@ pub enum ModeCommand {
     Grant(ModeGrantArgs),
     /// Revoke the active autonomous run grant on the target branch
     RevokeGrant(ModeRevokeGrantArgs),
+    /// Print a ready-to-paste multi-role .mcp.json snippet to stdout (read-only; no files modified)
+    McpConfig(ModeMcpConfigArgs),
 }
 
 #[derive(Debug, Args)]
@@ -553,6 +555,37 @@ pub struct ModeSetArgs {
     /// Maximum pre-approved tasks per master_autonomous run grant (1..=20)
     #[arg(long)]
     pub autonomous_max_tasks: Option<u32>,
+
+    /// Optional rationale recorded on the Tier-2 HumanCli mode-change decision event
+    #[arg(long)]
+    pub rationale: Option<String>,
+
+    /// Actor recorded on the Tier-2 HumanCli mode-change decision event
+    #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ModeMcpConfigArgs {
+    /// Binary path or command name for `arlog` in generated MCP server entries
+    #[arg(long, default_value = "arlog")]
+    pub binary: String,
+
+    /// Optional `--model-id` to pin on the `arlog-orchestrator` MCP server entry
+    #[arg(long)]
+    pub orchestrator_model: Option<String>,
+
+    /// Optional `--model-id` to pin on the `arlog-architect` MCP server entry
+    #[arg(long)]
+    pub architect_model: Option<String>,
+
+    /// Optional `--model-id` to pin on the `arlog-implementer` MCP server entry
+    #[arg(long)]
+    pub implementer_model: Option<String>,
+
+    /// Optional `--model-id` to pin on the `arlog-auditor` MCP server entry
+    #[arg(long)]
+    pub auditor_model: Option<String>,
 }
 
 #[derive(Debug, Args)]

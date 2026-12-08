@@ -149,6 +149,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             superseded_by: None,
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     let mut waived = task_record(TaskStatus::Completed);
@@ -168,6 +169,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             superseded_by: Some(17),
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     state.decisions.insert(
@@ -182,6 +184,7 @@ fn o2_dashboard_badges_gates_alerts_and_ascii_purity() {
             superseded_by: None,
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     let mut revoked = task_record(TaskStatus::Completed);
@@ -413,6 +416,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
             EventDetail::FileDiff {
                 task: None,
                 path: "src/adapters/outbound/projector/mod.rs".to_owned(),
+                paths: Vec::new(),
                 added: 120,
                 removed: 0,
                 summary: "Implemented TextProjector".to_owned(),
@@ -483,6 +487,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 supersedes_seq: None,
                 is_proof_waiver: false,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             },
         ),
         make_event(
@@ -564,6 +569,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 superseded_by: Some(seq + 100),
                 summary: None,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             },
         );
     }
@@ -580,6 +586,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                 superseded_by: None,
                 summary: None,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             },
         );
     }
@@ -777,6 +784,7 @@ fn rt_high1_lazy_handoff_extreme_state_and_exact_omission_math() {
                 superseded_by: None,
                 summary: None,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             },
         );
     }
@@ -948,6 +956,7 @@ fn rt_med1_tampered_unverified_proof_and_tier1_waiver_render_unverified() {
             superseded_by: None,
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     let mut tampered_waiver = task_record(TaskStatus::Completed);
@@ -994,6 +1003,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             superseded_by: None,
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     state.decisions.insert(
@@ -1008,6 +1018,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             superseded_by: Some(3),
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     state.decisions.insert(
@@ -1022,6 +1033,7 @@ fn rt_med2_markdown_state_summary_includes_decision_counts() {
             superseded_by: None,
             summary: None,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
 
@@ -1268,6 +1280,7 @@ fn o3_decision_summary_and_512b_delta_prose_in_handoff() {
             superseded_by: None,
             summary: Some("Lock hexagonal\x1b[31m\nboundary".to_owned()),
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
 
@@ -1516,6 +1529,7 @@ fn s14_o3_cancelled_windowing_handoff_ceiling_and_new_fields_rendering() {
             EventDetail::FileDiff {
                 task: Some("active-slice".to_owned()),
                 path: "src/core/domain/event.rs".to_owned(),
+                paths: Vec::new(),
                 added: 40,
                 removed: 5,
                 summary: "Add Cancelled & task links".to_owned(),

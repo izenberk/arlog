@@ -10,7 +10,7 @@ Supported on workspace commands:
 - `--branch <NAME>`: Target branch (`<= 64` B, `[A-Za-z0-9._-]`, no leading `.`/`-`, no trailing `.`, no `..`).
 - `--tz <OFFSET>`: Display timezone (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides `ARLOG_TZ` and `.arlog/config.json` `display_tz`).
 
-Restrictions: `--branch` and `--tz` are rejected on `init`, `update`, and `skill`; `--branch` is rejected on `allowlist` and `mode set`.
+Restrictions: `--branch` and `--tz` are rejected on `init`, `update`, and `skill`; `--branch` is rejected on `allowlist`, `mode set`, and `mode mcp-config`.
 
 ## Read, Audit & Proof Commands (Safe for CLI Fallback)
 
@@ -41,12 +41,14 @@ tools for those.
 - `arlog init [--no-mcp-json] [--mcp-bin <BIN>] [--preset <rust|node|go|python>]`
 - `arlog mode show [--json]`
   - Shows workspace orchestration mode, `max_audit_rounds`, `autonomous_max_tasks`, and active branch autonomous run grant.
-- `arlog mode set <human_manual|master_supervised|master_autonomous> [--max-audit-rounds <1..=10>] [--autonomous-max-tasks <1..=20>]`
-  - Atomically updates orchestration mode and bounds in `.arlog/config.json` (workspace-wide; rejects `--branch`).
+- `arlog mode set <human_manual|master_supervised|master_autonomous> [--max-audit-rounds <1..=10>] [--autonomous-max-tasks <1..=20>] [--actor <ACTOR>] [--rationale "<TEXT>"]`
+  - Records a hash-chained Tier-2 `HumanDecision` mode-change anchor on the active branch (fails closed if halted) and atomically updates `.arlog/config.json` (workspace-wide; rejects `--branch`).
 - `arlog mode grant --tasks <1..=20> [--rationale "<TEXT>"] [--actor <ACTOR>]`
-  - Records a hash-chained Tier-2 `HumanDecision` pre-approving up to `<N>` tasks in `master_autonomous` mode on the active branch.
+  - Records a hash-chained Tier-2 `HumanDecision` pre-approving up to `<N>` tasks (`feature` + `chore`) in `master_autonomous` mode on the active branch.
 - `arlog mode revoke-grant [--reason "<TEXT>"] [--actor <ACTOR>]`
   - Supersedes/revokes the active autonomous run grant on the target branch.
+- `arlog mode mcp-config [--binary <PATH>] [--orchestrator-model <ID>] [--architect-model <ID>] [--implementer-model <ID>] [--auditor-model <ID>]`
+  - Prints a ready-to-paste multi-role `.mcp.json` snippet (`arlog-orchestrator`, `arlog-architect`, `arlog-implementer`, `arlog-auditor`) to `stdout` without modifying files on disk.
 - `arlog allowlist list [--json]`
 - `arlog allowlist add <PROGRAM> (--prefix <P>... | --allow-any-args) [--timeout <SECS>] [--replace]`
 - `arlog allowlist remove <PROGRAM>`
@@ -63,7 +65,7 @@ tools for those.
 - `arlog mcp [--read-only | --role <orchestrator|architect|implementer|auditor>] [--default-actor <NAME>] [--model-id <NAME>]`
   - Stdio JSON-RPC 2.0 server (`stdout` strictly frames; diagnostics to `stderr` only).
   - `--read-only` exposes only the 6 read/audit tools and rejects all mutations (conflicts with `--role`, `--default-actor`, `--model-id`).
-  - `--role` (overrides `ARLOG_ROLE`) enforces process-level least privilege; `--role auditor` exposes the 6 read tools + verdict-only `arlog_append_event`.
+  - `--role` (overrides `ARLOG_ROLE`) enforces process-level least privilege; `--role auditor` advertises the 6 read tools + dedicated `arlog_submit_audit_verdict` (7 tools total; legacy verdict-only `arlog_append_event` remains accepted).
   - Default actor precedence: per-call `actor` > `--default-actor` > `ARLOG_ACTOR` > `initialize.clientInfo.name` > `"agent-mcp"`.
   - Default model ID precedence: per-call `model_id` > `--model-id` > `ARLOG_MODEL_ID` > omitted.
 - `arlog skill install (--dir <PATH> | --project | --claude | --codex | --gemini) [--force]`

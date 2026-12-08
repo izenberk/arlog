@@ -32,6 +32,7 @@ pub const MAX_PATTERN_BYTES: usize = 256;
 pub const MAX_DECISION_SUMMARY_BYTES: usize = 256;
 pub const MAX_ARTIFACT_PATH_BYTES: usize = 512;
 pub const MAX_STATE_UPDATE_ARTIFACTS: usize = 32;
+pub const MAX_FILE_DIFF_PATHS: usize = 32;
 pub const MAX_TASK_MODIFIED_FILES: usize = 64;
 pub const MIN_TZ_OFFSET_SECS: i32 = -43_200; // -12:00
 pub const MAX_TZ_OFFSET_SECS: i32 = 50_400; // +14:00

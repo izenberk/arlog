@@ -6,10 +6,11 @@ use crate::core::domain::{
     EventDetail, GitStateBinding, GovernancePolicy, HumanDecisionInput, HumanRequestInput,
     MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES, MAX_AUDIT_VERDICT_SUMMARY_BYTES,
     MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS,
-    MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, ProofStage, ProofSuiteRunResult,
-    ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation, SessionState,
-    TaskClaimAction, TaskPhase, TaskStatus, VERIFIER_ACTOR, validate_actor_input,
-    validate_autonomous_max_tasks, validate_branch_name, validate_identifier, validate_model_id,
+    MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, OrchestrationMode, ProofStage,
+    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
+    SessionState, TaskClaimAction, TaskPhase, TaskStatus, VERIFIER_ACTOR, validate_actor_input,
+    validate_autonomous_max_tasks, validate_branch_name, validate_identifier,
+    validate_max_audit_rounds, validate_model_id,
 };
 use crate::core::ports::{
     Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
@@ -866,6 +867,40 @@ where
                 supersedes_seq: None,
                 is_proof_waiver: false,
                 autonomous_grant_tasks: Some(max_tasks),
+                orchestration_mode: None,
+            },
+        )
+    }
+
+    pub fn record_mode_change(
+        &self,
+        branch: &str,
+        actor: &str,
+        mode: OrchestrationMode,
+        max_audit_rounds: u32,
+        autonomous_max_tasks: u32,
+        rationale: Zeroizing<String>,
+    ) -> Result<Event, ArlogError> {
+        validate_max_audit_rounds(max_audit_rounds)?;
+        validate_autonomous_max_tasks(autonomous_max_tasks)?;
+        self.record_human_decision_with_context(
+            branch,
+            actor,
+            None,
+            None,
+            HumanDecisionInput {
+                request_id: None,
+                task: None,
+                decision: Zeroizing::new(format!(
+                    "SET_ORCHESTRATION_MODE ({}, max_audit_rounds: {max_audit_rounds}, autonomous_max_tasks: {autonomous_max_tasks})",
+                    mode.as_str()
+                )),
+                rationale,
+                authority_tier: AuthorityTier::HumanCli,
+                supersedes_seq: None,
+                is_proof_waiver: false,
+                autonomous_grant_tasks: None,
+                orchestration_mode: Some(mode),
             },
         )
     }
@@ -929,6 +964,7 @@ where
                 supersedes_seq: Some(grant.decision_seq),
                 is_proof_waiver: false,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             };
             self.sign_and_persist(
                 tx,
@@ -1440,6 +1476,20 @@ where
                 }
             }
 
+            if dec.orchestration_mode.is_some() && dec.authority_tier != AuthorityTier::HumanCli {
+                return self.record_sae_violation(
+                    tx,
+                    &mut state,
+                    SecurityViolation::UnauthorizedHardGate,
+                    "record_human_decision:orchestration_mode",
+                    "Tier 1 agent attempted to record an orchestration mode change",
+                    ArlogError::UnauthorizedAuthority {
+                        required: AuthorityTier::HumanCli,
+                        actual: dec.authority_tier,
+                    },
+                );
+            }
+
             let detail = EventDetail::HumanDecision {
                 request_id: dec.request_id,
                 task: dec.task,
@@ -1450,6 +1500,7 @@ where
                 supersedes_seq: dec.supersedes_seq,
                 is_proof_waiver: dec.is_proof_waiver,
                 autonomous_grant_tasks: dec.autonomous_grant_tasks,
+                orchestration_mode: dec.orchestration_mode,
             };
             self.sign_and_persist(
                 tx,
@@ -1664,6 +1715,7 @@ where
                 supersedes_seq: None,
                 is_proof_waiver: false,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             };
             self.sign_and_persist(
                 tx,
@@ -1761,13 +1813,16 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
         EventDetail::FileDiff {
             task,
             path,
+            paths,
             summary,
             ..
-        } => task
-            .as_ref()
-            .map_or(0, String::len)
-            .saturating_add(path.len())
-            .saturating_add(summary.len()),
+        } => paths.iter().fold(
+            task.as_ref()
+                .map_or(0, String::len)
+                .saturating_add(path.len())
+                .saturating_add(summary.len()),
+            |acc, p| acc.saturating_add(p.len()),
+        ),
         EventDetail::StateUpdate {
             task,
             note,
@@ -1842,40 +1897,60 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
     }
 }
 
+fn clamp_path_in_place(s: &mut String) {
+    if s.len() > MAX_ARTIFACT_PATH_BYTES {
+        let trimmed = trim_utf8_safe(s, MAX_ARTIFACT_PATH_BYTES);
+        *s = if trimmed.trim().is_empty() {
+            "[REDACTED]".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+}
+
 fn clamp_post_redaction_bounds(detail: &mut EventDetail) {
-    if let EventDetail::StateUpdate {
-        spec_path,
-        context_files,
-        claim,
-        audit_verdict,
-        ..
-    } = detail
-    {
-        if let Some(sp) = spec_path
-            && sp.len() > MAX_ARTIFACT_PATH_BYTES
-        {
-            *sp = trim_utf8_safe(sp, MAX_ARTIFACT_PATH_BYTES).to_owned();
-        }
-        for cf in context_files {
-            if cf.len() > MAX_ARTIFACT_PATH_BYTES {
-                *cf = trim_utf8_safe(cf, MAX_ARTIFACT_PATH_BYTES).to_owned();
+    match detail {
+        EventDetail::FileDiff { path, paths, .. } => {
+            clamp_path_in_place(path);
+            for entry in paths {
+                clamp_path_in_place(entry);
             }
         }
-        if let Some(TaskClaimAction::Reclaim { reason }) = claim
-            && reason.len() > MAX_RECLAIM_REASON_BYTES
-        {
-            *reason = trim_utf8_safe(reason, MAX_RECLAIM_REASON_BYTES).to_owned();
+        EventDetail::StateUpdate {
+            spec_path,
+            context_files,
+            claim,
+            audit_verdict,
+            ..
+        } => {
+            if let Some(sp) = spec_path {
+                clamp_path_in_place(sp);
+            }
+            for cf in context_files {
+                clamp_path_in_place(cf);
+            }
+            if let Some(TaskClaimAction::Reclaim { reason }) = claim
+                && reason.len() > MAX_RECLAIM_REASON_BYTES
+            {
+                let trimmed = trim_utf8_safe(reason, MAX_RECLAIM_REASON_BYTES);
+                *reason = if trimmed.trim().is_empty() {
+                    "[REDACTED]".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+            if let Some(verdict) = audit_verdict
+                && verdict.summary.len() > MAX_AUDIT_VERDICT_SUMMARY_BYTES
+            {
+                let trimmed = trim_utf8_safe(&verdict.summary, MAX_AUDIT_VERDICT_SUMMARY_BYTES);
+                verdict.summary = if trimmed.trim().is_empty() {
+                    "[REDACTED]".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+            }
         }
-        if let Some(verdict) = audit_verdict
-            && verdict.summary.len() > MAX_AUDIT_VERDICT_SUMMARY_BYTES
-        {
-            let trimmed = trim_utf8_safe(&verdict.summary, MAX_AUDIT_VERDICT_SUMMARY_BYTES);
-            verdict.summary = if trimmed.trim().is_empty() {
-                "[REDACTED]".to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-        }
+        _ => {}
     }
 }
 

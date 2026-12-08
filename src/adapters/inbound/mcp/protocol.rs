@@ -18,7 +18,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "\
 arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. Tier-2 HumanCli).
 1. Session Start: Call arlog_get_state (pass `task` for <=2 KiB task packet) and arlog_verify_chain before planning or editing.
 2. Halt Safety: If halted=true or chain verification fails, stop mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
-3. Authority, Claims & Governance: Agents are Tier-1 only (modes/grants/allowlist/waivers/approvals are Tier-2 CLI). Max 1 active mutating claim per branch; phase handoffs (SPEC_LOCKED/IMPLEMENTED) auto-release claims. In orchestrated modes, feature tasks follow SPEC_LOCKED -> IMPLEMENTED -> AUDITED(PASS) -> COMPLETED (distinct-actor audit; 3-round circuit breaker escalates to Human).
+3. Authority, Claims & Governance: Agents are Tier-1 only (modes/grants/allowlist/waivers/approvals are Tier-2 CLI). Max 1 active mutating claim per branch; phase handoffs (SPEC_LOCKED/IMPLEMENTED) auto-release claims. In orchestrated modes, feature tasks follow SPEC_LOCKED -> IMPLEMENTED -> AUDITED(PASS) -> COMPLETED (distinct-actor audit via arlog_submit_audit_verdict; 3-round circuit breaker escalates to Human).
 4. OS-Verified Proofs: Run arlog_run_proof_suite/arlog_run_proof after ALL edits and cite exact seqs via proof or proof_set; post-proof edits fail with STALE_PROOF unless waived.
 5. Audit & Docs: Use arlog_get_audit_digest and arlog_get_proof_detail for review. Run `arlog skill print` (or `--cli-ref`) for docs.";
 
@@ -28,8 +28,8 @@ Available read/audit tools: arlog_get_state, arlog_get_recent_events, arlog_veri
 Start reviews with arlog_get_audit_digest and inspect flagged proof seqs via arlog_get_proof_detail.";
 
 pub const MCP_AUDITOR_INSTRUCTIONS: &str = "\
-arlog MCP server is running with --role auditor (read/audit tools + verdict-only state_update).
-Allowed mutations: ONLY arlog_append_event(type: \"state_update\", status: \"IN_PROGRESS\", audit_verdict: { outcome: \"PASS\"|\"NEEDS_REMEDIATION\", summary }) with phase \"AUDITED\" for PASS (omit phase for NEEDS_REMEDIATION).
+arlog MCP server is running with --role auditor (read/audit tools + verdict-only arlog_submit_audit_verdict).
+Allowed mutations: ONLY arlog_submit_audit_verdict(task, outcome: \"PASS\"|\"NEEDS_REMEDIATION\", summary).
 Forbidden: file_diff, rationale, tool_call, run_proof, claims, pointers, and COMPLETED. Core enforces distinct-actor separation from task implementers.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

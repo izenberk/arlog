@@ -106,27 +106,41 @@ fn try_push(out: &mut String, chunk: &str, limit_bytes: usize) -> bool {
 /// Sanitizes to a single line and quotes as a YAML double-quoted string whose
 /// **post-escape** byte length never exceeds `max_quoted_bytes` (must be >= 2).
 fn yaml_quote_bounded(raw: &str, max_quoted_bytes: usize) -> String {
+    use super::sanitize::TRUNCATION_SUFFIX;
+
     let cap = max_quoted_bytes.max(2);
-    let clean = sanitize_single_line(raw, cap);
+    let inner_limit = cap.saturating_sub(2);
+    let clean = sanitize_single_line(raw, inner_limit);
     let quoted = yaml_quote(&clean);
     if quoted.len() <= cap {
         return quoted;
     }
 
-    // Shrink raw prefix on valid UTF-8 char boundaries until post-quote length fits `cap`.
-    let inner_limit = cap.saturating_sub(2);
-    let mut end = clean.len().min(inner_limit);
-    while end > 0 && !clean.is_char_boundary(end) {
+    // `yaml_quote` grew past `cap` due to `\"` / `\\` escapes; strip any existing truncation
+    // marker so we never slice mid-suffix, then shrink on UTF-8 char boundaries.
+    let base = clean.strip_suffix(TRUNCATION_SUFFIX).unwrap_or(&clean);
+    let suffix = if inner_limit >= TRUNCATION_SUFFIX.len() {
+        TRUNCATION_SUFFIX
+    } else {
+        ""
+    };
+    let mut end = base.len().min(inner_limit.saturating_sub(suffix.len()));
+    while end > 0 && !base.is_char_boundary(end) {
         end -= 1;
     }
     loop {
-        let prefix = clean.get(..end).unwrap_or("");
-        let candidate = yaml_quote(prefix);
-        if candidate.len() <= cap || end == 0 {
+        let mut combined = String::with_capacity(end.saturating_add(suffix.len()));
+        combined.push_str(base.get(..end).unwrap_or(""));
+        combined.push_str(suffix);
+        let candidate = yaml_quote(&combined);
+        if candidate.len() <= cap {
             return candidate;
         }
+        if end == 0 {
+            return "\"\"".to_owned();
+        }
         end -= 1;
-        while end > 0 && !clean.is_char_boundary(end) {
+        while end > 0 && !base.is_char_boundary(end) {
             end -= 1;
         }
     }

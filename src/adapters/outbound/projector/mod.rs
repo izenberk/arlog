@@ -167,6 +167,7 @@ impl TextProjector {
             EventDetail::FileDiff {
                 task,
                 path,
+                paths,
                 added,
                 removed,
                 ..
@@ -180,11 +181,16 @@ impl TextProjector {
                         )
                     })
                     .unwrap_or_default();
+                let display_path = if paths.is_empty() {
+                    path.clone()
+                } else {
+                    paths.join(", ")
+                };
                 (
                     "FILE_DIFF",
                     format!(
                         "{task_s}{} (+{added}/-{removed})",
-                        sanitize_single_line(path, MAX_SINGLE_LINE_BYTES)
+                        sanitize_single_line(&display_path, MAX_SINGLE_LINE_BYTES)
                     ),
                 )
             }
@@ -220,10 +226,23 @@ impl TextProjector {
             EventDetail::StateUpdate {
                 task,
                 status,
+                claim,
+                task_class,
                 phase,
                 audit_verdict,
                 ..
             } => {
+                let class_part = task_class
+                    .map(|c| format!(" class={}", c.as_str()))
+                    .unwrap_or_default();
+                let claim_part = claim
+                    .as_ref()
+                    .map(|c| match c {
+                        crate::core::domain::TaskClaimAction::Claim => " claim=claim",
+                        crate::core::domain::TaskClaimAction::Release => " claim=release",
+                        crate::core::domain::TaskClaimAction::Reclaim { .. } => " claim=reclaim",
+                    })
+                    .unwrap_or_default();
                 let phase_part = phase
                     .map(|p| format!(" phase={}", p.as_str()))
                     .unwrap_or_default();
@@ -234,7 +253,7 @@ impl TextProjector {
                 (
                     "STATE_UPDATE",
                     format!(
-                        "task={} status={}{phase_part}{verdict_part}",
+                        "task={} status={}{class_part}{claim_part}{phase_part}{verdict_part}",
                         sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
                         task_status_str(*status)
                     ),

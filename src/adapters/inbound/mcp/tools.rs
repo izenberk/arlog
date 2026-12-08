@@ -137,7 +137,10 @@ impl Drop for ToolCallPayload {
 struct FileDiffPayload {
     #[serde(default)]
     task: Option<String>,
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
     added: u32,
     removed: u32,
     summary: String,
@@ -148,7 +151,12 @@ impl Drop for FileDiffPayload {
         if let Some(t) = &mut self.task {
             t.zeroize();
         }
-        self.path.zeroize();
+        if let Some(p) = &mut self.path {
+            p.zeroize();
+        }
+        for entry in &mut self.paths {
+            entry.zeroize();
+        }
         self.summary.zeroize();
     }
 }
@@ -402,10 +410,35 @@ struct GetProofDetailArgs {
     max_bytes: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitAuditVerdictArgs {
+    branch: Option<String>,
+    actor: Option<String>,
+    model_id: Option<String>,
+    task: String,
+    outcome: AuditVerdictOutcome,
+    summary: String,
+}
+
+impl Drop for SubmitAuditVerdictArgs {
+    fn drop(&mut self) {
+        if let Some(a) = &mut self.actor {
+            a.zeroize();
+        }
+        if let Some(m) = &mut self.model_id {
+            m.zeroize();
+        }
+        self.task.zeroize();
+        self.summary.zeroize();
+    }
+}
+
 pub fn is_mutating_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "arlog_append_event"
+            | "arlog_submit_audit_verdict"
             | "arlog_run_proof"
             | "arlog_run_proof_suite"
             | "arlog_request_human"
@@ -431,16 +464,8 @@ pub fn dispatch_tool_call(
         });
     }
 
-    let empty_obj = Value::Object(Map::new());
-    let args_val = raw_arguments.unwrap_or(&empty_obj);
-    if !args_val.is_object() {
-        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
-            None,
-            ERR_INVALID_PARAMS,
-            "`arguments` must be a JSON object",
-        ));
-    }
-
+    // MEDIUM-4: Enforce unconditional tool-level role denials BEFORE checking whether
+    // `arguments` is a JSON object so malformed hostile calls still record RoleViolation SAE.
     if let Some(active_role) = role {
         let tool_denied_reason: Option<&'static str> = match (active_role, tool_name) {
             (AgentRole::Orchestrator | AgentRole::Architect, "arlog_run_proof")
@@ -453,6 +478,10 @@ pub fn dispatch_tool_call(
             | (AgentRole::Auditor, "arlog_record_decision") => {
                 Some("auditor role is restricted to read/audit tools and verdict-only state_update")
             }
+            (
+                AgentRole::Orchestrator | AgentRole::Architect | AgentRole::Implementer,
+                "arlog_submit_audit_verdict",
+            ) => Some("only auditor role may invoke arlog_submit_audit_verdict"),
             _ => None,
         };
         if let Some(reason) = tool_denied_reason {
@@ -462,10 +491,29 @@ pub fn dispatch_tool_call(
         }
     }
 
+    let empty_obj = Value::Object(Map::new());
+    let args_val = raw_arguments.unwrap_or(&empty_obj);
+    if !args_val.is_object() {
+        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            "`arguments` must be a JSON object",
+        ));
+    }
+
     match tool_name {
         "arlog_get_state" => handle_get_state(args_val, active_branch, rt),
         "arlog_get_recent_events" => handle_get_recent_events(args_val, active_branch, rt),
         "arlog_append_event" => handle_append_event(
+            args_val,
+            default_actor,
+            pinned_actor,
+            default_model_id,
+            role,
+            active_branch,
+            rt,
+        ),
+        "arlog_submit_audit_verdict" => handle_submit_audit_verdict(
             args_val,
             default_actor,
             pinned_actor,
@@ -896,9 +944,35 @@ fn handle_append_event(
                 Ok(v) => v,
                 Err(out) => return out,
             };
+            let paths = std::mem::take(&mut p.paths);
+            let path = if !paths.is_empty() {
+                let first = paths[0].trim();
+                if let Some(explicit) = p.path.take()
+                    && explicit.trim() != first
+                {
+                    return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+                        None,
+                        ERR_INVALID_PARAMS,
+                        "file_diff `path` conflicts with `paths[0]`; omit `path` when supplying `paths`",
+                    ));
+                }
+                paths[0].clone()
+            } else {
+                match p.path.take() {
+                    Some(single) if !single.trim().is_empty() => single,
+                    _ => {
+                        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+                            None,
+                            ERR_INVALID_PARAMS,
+                            "file_diff requires non-empty `path` or `paths`",
+                        ));
+                    }
+                }
+            };
             EventDetail::FileDiff {
                 task: p.task.take(),
-                path: std::mem::take(&mut p.path),
+                path,
+                paths,
                 added: p.added,
                 removed: p.removed,
                 summary: std::mem::take(&mut p.summary),
@@ -954,6 +1028,69 @@ fn handle_append_event(
         detail,
     ) {
         Ok(event) => encode_json_result(&event, "serialize appended event"),
+        Err(err) => ToolDispatchOutcome::ToolError(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submit_audit_verdict(
+    raw: &Value,
+    default_actor: &str,
+    pinned_actor: Option<&str>,
+    default_model_id: Option<&str>,
+    role: Option<AgentRole>,
+    active_branch: &str,
+    rt: &WorkspaceRuntime,
+) -> ToolDispatchOutcome {
+    let mut args: SubmitAuditVerdictArgs = match parse_args(raw) {
+        Ok(a) => a,
+        Err(out) => return out,
+    };
+    if let Some(err_out) = check_pinned_identity(
+        role,
+        pinned_actor,
+        default_model_id,
+        args.actor.as_deref(),
+        args.model_id.as_deref(),
+        active_branch,
+        rt,
+    ) {
+        return err_out;
+    }
+    let branch = args.branch.as_deref().unwrap_or(active_branch);
+    let actor = args.actor.as_deref().unwrap_or(default_actor);
+    let model_id = args.model_id.as_deref().or(default_model_id);
+    let phase = (args.outcome == AuditVerdictOutcome::Pass).then_some(TaskPhase::Audited);
+
+    let detail = EventDetail::StateUpdate {
+        task: std::mem::take(&mut args.task),
+        status: TaskStatus::InProgress,
+        evidence: None,
+        note: None,
+        artifacts: Vec::new(),
+        spec_path: None,
+        context_files: Vec::new(),
+        depends_on: Vec::new(),
+        claim: None,
+        task_class: None,
+        step_contract: None,
+        phase,
+        audit_verdict: Some(AuditVerdict {
+            outcome: args.outcome,
+            summary: std::mem::take(&mut args.summary),
+        }),
+        spec_approval_seq: None,
+    };
+
+    match rt.command.append_event_with_context(
+        branch,
+        actor,
+        model_id,
+        role,
+        AuthorityTier::AgentRecorded,
+        detail,
+    ) {
+        Ok(event) => encode_json_result(&event, "serialize audit verdict event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
 }
@@ -1119,6 +1256,7 @@ fn handle_record_decision(
         supersedes_seq: None,
         is_proof_waiver: false,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
 
     match rt
@@ -1331,28 +1469,31 @@ pub fn tool_definitions(read_only: bool, role: Option<AgentRole>) -> Value {
         }),
     ];
 
-    if !read_only && role == Some(AgentRole::Auditor) {
-        tools.push(json!({
-            "name": "arlog_append_event",
-            "description": "Auditor verdict-only event append: submit `type: \"state_update\"` with `status: \"IN_PROGRESS\"`, `audit_verdict: { outcome: \"PASS\" | \"NEEDS_REMEDIATION\", summary }`, and `phase: \"AUDITED\"` for PASS (omit phase for NEEDS_REMEDIATION). All other mutations are rejected with ROLE_UNAUTHORIZED.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "payload"],
-                "properties": {
-                    "branch": { "type": "string" },
-                    "actor": { "type": "string" },
-                    "model_id": { "type": "string" },
-                    "type": { "type": "string", "enum": ["state_update"] },
-                    "payload": { "type": "object" }
-                }
+    let submit_audit_verdict_tool = json!({
+        "name": "arlog_submit_audit_verdict",
+        "description": "Dedicated verdict-only audit submission for independent reviewers (`PASS` advances IMPLEMENTED -> AUDITED; `NEEDS_REMEDIATION` rolls back to SPEC_LOCKED and triggers the circuit breaker at max_audit_rounds). Enforces distinct-actor separation from task implementers.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task", "outcome", "summary"],
+            "properties": {
+                "branch": { "type": "string" },
+                "actor": { "type": "string" },
+                "model_id": { "type": "string" },
+                "task": { "type": "string" },
+                "outcome": { "type": "string", "enum": ["PASS", "NEEDS_REMEDIATION"] },
+                "summary": { "type": "string" }
             }
-        }));
+        }
+    });
+
+    if !read_only && role == Some(AgentRole::Auditor) {
+        tools.push(submit_audit_verdict_tool);
     } else if !read_only {
         tools.extend([
             json!({
                 "name": "arlog_append_event",
-                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff, or state_update). state_update accepts optional `artifacts`, pointers (`spec_path`, `context_files`, `depends_on`), single-writer `claim`, and governance fields (`task_class`, `step_contract`, `phase`: SPEC_LOCKED/IMPLEMENTED/AUDITED, `audit_verdict`, `spec_approval_seq`). Marking COMPLETED requires OS-verified proof (`proof`/`proof_set`) or Tier-2 waiver (plus AUDITED PASS under Step Contract).",
+                "description": "Append a Tier-1 non-privileged ledger event (rationale, tool_call, file_diff with `path` or `paths` array, or state_update). state_update accepts optional `artifacts`, pointers (`spec_path`, `context_files`, `depends_on`), single-writer `claim`, and governance fields (`task_class`, `step_contract`, `phase`: SPEC_LOCKED/IMPLEMENTED/AUDITED, `audit_verdict`, `spec_approval_seq`). Marking COMPLETED requires OS-verified proof (`proof`/`proof_set`) or Tier-2 waiver (plus AUDITED PASS under Step Contract).",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1442,6 +1583,9 @@ pub fn tool_definitions(read_only: bool, role: Option<AgentRole>) -> Value {
                 }
             }),
         ]);
+        if role.is_none() {
+            tools.push(submit_audit_verdict_tool);
+        }
     }
 
     json!({ "tools": tools })

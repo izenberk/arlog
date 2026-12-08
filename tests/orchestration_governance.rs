@@ -196,29 +196,33 @@ fn o1_tier2_mode_config_bounds_and_v12_backward_compat() {
     let (code, frames, err) = run_mcp_session(
         dir.path(),
         &["--default-actor", "legacy-agent"],
-        &[
-            mcp_call(
-                1,
-                "arlog_run_proof",
-                json!({ "task": "legacy-task", "program": "true" }),
-            ),
-            mcp_call(
-                2,
-                "arlog_append_event",
-                json!({
-                    "type": "state_update",
-                    "payload": {
-                        "task": "legacy-task",
-                        "status": "COMPLETED",
-                        "evidence": { "kind": "proof", "seq": 1 }
-                    }
-                }),
-            ),
-        ],
+        &[mcp_call(
+            1,
+            "arlog_run_proof",
+            json!({ "task": "legacy-task", "program": "true" }),
+        )],
     );
     assert_eq!(code, EXIT_OK, "mcp failed: {err}");
     assert!(!is_tool_error(&frames[1]));
-    assert!(!is_tool_error(&frames[2]));
+    let proof_seq = tool_json(&frames[1])["seq"].as_u64().expect("proof seq");
+    let (code, frames, err) = run_mcp_session(
+        dir.path(),
+        &["--default-actor", "legacy-agent"],
+        &[mcp_call(
+            1,
+            "arlog_append_event",
+            json!({
+                "type": "state_update",
+                "payload": {
+                    "task": "legacy-task",
+                    "status": "COMPLETED",
+                    "evidence": { "kind": "proof", "seq": proof_seq }
+                }
+            }),
+        )],
+    );
+    assert_eq!(code, EXIT_OK, "mcp failed: {err}");
+    assert!(!is_tool_error(&frames[1]));
 
     // Legacy v1.2 JSONL event (without role/phase/task_class/audit_verdict) hashes & verifies identically.
     let legacy_json = json!({

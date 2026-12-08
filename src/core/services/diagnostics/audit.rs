@@ -69,6 +69,7 @@ pub enum RiskFlagCode {
     ProofNonGit,
     StaleOpenTask,
     MissingTaskRationale,
+    SupersededProofRisk,
     UnroledOrchestratedMutation,
     SingleIdentityExecution,
 }
@@ -249,10 +250,10 @@ pub fn build_audit_digest_with_policy<H: Hasher>(
         });
     }
 
-    collect_proof_flags(&scoped, &mut flags);
+    collect_proof_flags(state, events, &scoped, &mut flags);
     collect_gate_and_security_flags(state, &scoped, req.task.as_deref(), &mut flags);
     collect_task_flags(state, events, req.task.as_deref(), &mut flags);
-    collect_identity_flags(&scoped, policy, &mut flags);
+    collect_identity_flags(state, events, &scoped, policy, &mut flags);
 
     flags.sort_by(|a, b| {
         a.severity
@@ -307,7 +308,36 @@ pub fn build_audit_digest_with_policy<H: Hasher>(
     })
 }
 
-fn collect_proof_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
+fn collect_proof_flags(
+    state: &SessionState,
+    all_events: &[Event],
+    scoped: &[&Event],
+    flags: &mut Vec<AuditRiskFlag>,
+) {
+    let mut latest_clean_green_by_task: BTreeMap<&str, u64> = BTreeMap::new();
+    for ev in all_events {
+        if let EventDetail::Proof {
+            task,
+            exit_code: 0,
+            stage: ProofStage::Green,
+            verified_by_os: true,
+            git_state:
+                Some(GitStateBinding::Git {
+                    is_dirty: false,
+                    digest_truncated: false,
+                    mutated_during_proof: false,
+                    ..
+                }),
+            ..
+        } = &ev.detail
+        {
+            let entry = latest_clean_green_by_task.entry(task.as_str()).or_insert(0);
+            if ev.seq > *entry {
+                *entry = ev.seq;
+            }
+        }
+    }
+
     let mut grouped: BTreeMap<(RiskSeverity, RiskFlagCode, String), (u64, usize)> = BTreeMap::new();
 
     for ev in scoped {
@@ -356,23 +386,50 @@ fn collect_proof_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
                             ev.seq,
                         );
                     }
-                    if *digest_truncated {
-                        record_grouped(
-                            &mut grouped,
-                            RiskSeverity::High,
-                            RiskFlagCode::ProofDigestTruncated,
-                            task,
-                            ev.seq,
-                        );
-                    }
-                    if *is_dirty {
-                        record_grouped(
-                            &mut grouped,
-                            RiskSeverity::Medium,
-                            RiskFlagCode::ProofDirtyTree,
-                            task,
-                            ev.seq,
-                        );
+                    if *digest_truncated || *is_dirty {
+                        let task_rec = state.tasks.get(task.as_str());
+                        let is_cited = task_rec
+                            .and_then(|r| r.completion_evidence.as_ref())
+                            .is_some_and(|ce| match ce {
+                                CompletionEvidence::Proof { seq } => *seq == ev.seq,
+                                CompletionEvidence::ProofSet { seqs } => seqs.contains(&ev.seq),
+                                CompletionEvidence::HumanWaiver { .. } => false,
+                            });
+                        // HIGH-2: Require strict temporal superseding by a strictly newer
+                        // same-task clean OS-verified GREEN proof (never downgrade a newer
+                        // post-completion dirty/truncated proof based on older completion evidence).
+                        let superseded_by_newer_clean = latest_clean_green_by_task
+                            .get(task.as_str())
+                            .is_some_and(|&clean_seq| clean_seq > ev.seq);
+
+                        if !is_cited && superseded_by_newer_clean {
+                            record_grouped(
+                                &mut grouped,
+                                RiskSeverity::Low,
+                                RiskFlagCode::SupersededProofRisk,
+                                task,
+                                ev.seq,
+                            );
+                        } else {
+                            if *digest_truncated {
+                                record_grouped(
+                                    &mut grouped,
+                                    RiskSeverity::High,
+                                    RiskFlagCode::ProofDigestTruncated,
+                                    task,
+                                    ev.seq,
+                                );
+                            }
+                            if *is_dirty {
+                                record_grouped(
+                                    &mut grouped,
+                                    RiskSeverity::Medium,
+                                    RiskFlagCode::ProofDirtyTree,
+                                    task,
+                                    ev.seq,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -386,6 +443,9 @@ fn collect_proof_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
             RiskFlagCode::ProofDigestTruncated => "git working-tree digest hit resource cap",
             RiskFlagCode::ProofDirtyTree => "proof ran on dirty git working tree",
             RiskFlagCode::ProofNonGit => "proof ran outside a git repository",
+            RiskFlagCode::SupersededProofRisk => {
+                "dirty/truncated proof superseded by clean OS-verified GREEN proof"
+            }
             _ => "proof risk condition",
         };
         let detail = if count > 1 {
@@ -611,7 +671,7 @@ fn collect_task_flags(
                 severity: RiskSeverity::Low,
                 code: RiskFlagCode::MissingTaskRationale,
                 task: Some(name.clone()),
-                seq: Some(rec.last_updated_seq),
+                seq: (last_act > 0).then_some(last_act),
                 detail: "completed task has no linked rationale event".to_owned(),
             });
         }
@@ -627,11 +687,93 @@ fn map_security_violation_flag(violation: SecurityViolation) -> RiskFlagCode {
     }
 }
 
+/// HIGH-4: Track all orchestrated windows across `all_events` so repeated `arlog mode set`
+/// adjustments (e.g., changing `max_audit_rounds`) never erase earlier unroled mutations.
+fn collect_orchestrated_seqs(
+    state: &SessionState,
+    all_events: &[Event],
+    policy: GovernancePolicy,
+) -> BTreeSet<u64> {
+    let mut orchestrated_seqs = BTreeSet::new();
+    let mut has_mode_decision = false;
+    let mut in_orchestrated = false;
+    let mut latest_mode: Option<(u64, OrchestrationMode)> = None;
+
+    for ev in all_events {
+        if let EventDetail::HumanDecision {
+            authority_tier: crate::core::domain::AuthorityTier::HumanCli,
+            orchestration_mode: Some(mode),
+            ..
+        } = &ev.detail
+        {
+            has_mode_decision = true;
+            in_orchestrated = *mode != OrchestrationMode::HumanManual;
+            latest_mode = Some((ev.seq, *mode));
+            continue;
+        }
+        if in_orchestrated {
+            orchestrated_seqs.insert(ev.seq);
+        }
+    }
+
+    if policy.mode == OrchestrationMode::HumanManual {
+        return orchestrated_seqs;
+    }
+
+    // Fallback when config is orchestrated but no active orchestrated typed mode decision covers the tail:
+    // (a) Rolled-over session (`parent_session.is_some()`) with no mode decision yet -> orchestrated from seq 1.
+    if !has_mode_decision && state.parent_session.is_some() {
+        for ev in all_events {
+            orchestrated_seqs.insert(ev.seq);
+        }
+        return orchestrated_seqs;
+    }
+
+    // (b) Pre-v1.3.1 session or manual config edit after a HumanManual mode decision:
+    //     count from the earliest orchestrated signal after the trailing HumanManual decision (if any).
+    let needs_fallback =
+        !has_mode_decision || latest_mode.is_some_and(|(_, m)| m == OrchestrationMode::HumanManual);
+    if needs_fallback {
+        let search_after = latest_mode.map_or(0, |(seq, _)| seq);
+        let mut fallback_active = false;
+        for ev in all_events {
+            if ev.seq <= search_after {
+                continue;
+            }
+            if !fallback_active {
+                let is_orchestrated_signal = ev.role.is_some()
+                    || matches!(
+                        &ev.detail,
+                        EventDetail::HumanDecision {
+                            autonomous_grant_tasks: Some(_),
+                            ..
+                        } | EventDetail::StateUpdate { phase: Some(_), .. }
+                            | EventDetail::StateUpdate {
+                                step_contract: Some(true),
+                                ..
+                            }
+                    );
+                if is_orchestrated_signal {
+                    fallback_active = true;
+                }
+            }
+            if fallback_active {
+                orchestrated_seqs.insert(ev.seq);
+            }
+        }
+    }
+
+    orchestrated_seqs
+}
+
 fn collect_identity_flags(
+    state: &SessionState,
+    all_events: &[Event],
     scoped: &[&Event],
     policy: GovernancePolicy,
     flags: &mut Vec<AuditRiskFlag>,
 ) {
+    let orchestrated_seqs = collect_orchestrated_seqs(state, all_events, policy);
     let mut non_verifier_count = 0usize;
     let mut identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
     let mut unroled_mutations = 0usize;
@@ -643,7 +785,7 @@ fn collect_identity_flags(
         non_verifier_count = non_verifier_count.saturating_add(1);
         identities.insert((ev.actor.as_str(), ev.model_id.as_deref()));
 
-        if policy.mode != OrchestrationMode::HumanManual && ev.role.is_none() {
+        if orchestrated_seqs.contains(&ev.seq) && ev.role.is_none() {
             let is_rollover_carryover = matches!(
                 &ev.detail,
                 EventDetail::StateUpdate {

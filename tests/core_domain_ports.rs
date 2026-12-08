@@ -58,6 +58,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
         EventDetail::FileDiff {
             task: None,
             path: "src/worker.rs".to_owned(),
+            paths: Vec::new(),
             added: 12,
             removed: 3,
             summary: "Added retry backoff".to_owned(),
@@ -124,6 +125,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
             supersedes_seq: None,
             is_proof_waiver: true,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::AllowlistDenied,
@@ -619,6 +621,7 @@ fn o7_root_and_fork_state_initialization() {
             superseded_by: None,
             summary: Some("Waived docs proof".to_owned()),
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     root.sae_windows.insert(
@@ -1115,6 +1118,7 @@ fn rt_high2_secret_debug_redaction_and_event_zeroize() {
         supersedes_seq: None,
         is_proof_waiver: false,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     let dec_dbg = format!("{dec:?}");
     assert!(!dec_dbg.contains("approve-with-key-999"));
@@ -1242,6 +1246,7 @@ fn rt_med1_illegal_domain_states_rejected() {
         supersedes_seq: None,
         is_proof_waiver: true,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     assert!(matches!(
         agent_waiver.validate(),
@@ -1262,6 +1267,7 @@ fn rt_med1_illegal_domain_states_rejected() {
         supersedes_seq: None,
         is_proof_waiver: true,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     assert!(matches!(
         taskless_waiver.validate(),
@@ -1304,6 +1310,7 @@ fn rt_med1_illegal_domain_states_rejected() {
     let empty_path = EventDetail::FileDiff {
         task: None,
         path: String::new(),
+        paths: Vec::new(),
         added: 1,
         removed: 0,
         summary: "edit".to_owned(),
@@ -1443,6 +1450,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             supersedes_seq: None,
             is_proof_waiver: false,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     };
     state.apply_event(&dec_ev);
@@ -1854,6 +1862,7 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
     let bad_diff = EventDetail::FileDiff {
         task: Some(String::new()),
         path: "src/lib.rs".to_owned(),
+        paths: Vec::new(),
         added: 1,
         removed: 0,
         summary: "edit".to_owned(),
@@ -1867,6 +1876,7 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
     let huge_diff_path = EventDetail::FileDiff {
         task: Some("t1".to_owned()),
         path: "a".repeat(MAX_ARTIFACT_PATH_BYTES + 1),
+        paths: Vec::new(),
         added: 1,
         removed: 0,
         summary: "edit".to_owned(),
@@ -1983,6 +1993,7 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         EventDetail::FileDiff {
             task: Some("t1".to_owned()),
             path: "src/a.rs".to_owned(),
+            paths: Vec::new(),
             added: 10,
             removed: 2,
             summary: "init".to_owned(),
@@ -1993,6 +2004,7 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         EventDetail::FileDiff {
             task: Some("t1".to_owned()),
             path: "src/a.rs".to_owned(),
+            paths: Vec::new(),
             added: 1,
             removed: 0,
             summary: "dup".to_owned(),
@@ -2015,6 +2027,7 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
             EventDetail::FileDiff {
                 task: Some("t-cap".to_owned()),
                 path: format!("src/mod_{i}.rs"),
+                paths: Vec::new(),
                 added: 1,
                 removed: 0,
                 summary: "touch".to_owned(),

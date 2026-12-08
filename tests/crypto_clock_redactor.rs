@@ -369,6 +369,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         supersedes_seq: None,
         is_proof_waiver: false,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     redactor.sanitize_payload(&mut dec);
     assert_eq!(
@@ -383,13 +384,15 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             supersedes_seq: None,
             is_proof_waiver: false,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         }
     );
 
-    // FileDiff: preserve path, redact summary
+    // FileDiff: redact path, paths, and summary (Slice 20 §4.6)
     let mut diff = EventDetail::FileDiff {
         task: None,
         path: "src/INTERNAL_TOKEN.rs".to_owned(),
+        paths: vec!["notes/INTERNAL_TOKEN.txt".to_owned()],
         added: 5,
         removed: 1,
         summary: "removed INTERNAL_TOKEN".to_owned(),
@@ -399,7 +402,8 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         diff,
         EventDetail::FileDiff {
             task: None,
-            path: "src/INTERNAL_TOKEN.rs".to_owned(),
+            path: "src/[REDACTED:CUSTOM].rs".to_owned(),
+            paths: vec!["notes/[REDACTED:CUSTOM].txt".to_owned()],
             added: 5,
             removed: 1,
             summary: "removed [REDACTED:CUSTOM]".to_owned(),

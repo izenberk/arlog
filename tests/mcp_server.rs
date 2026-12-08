@@ -172,6 +172,7 @@ fn o1_handshake_lifecycle_and_protocol_hygiene() {
         "arlog_get_state",
         "arlog_get_recent_events",
         "arlog_append_event",
+        "arlog_submit_audit_verdict",
         "arlog_run_proof",
         "arlog_run_proof_suite",
         "arlog_request_human",

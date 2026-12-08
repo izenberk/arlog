@@ -352,6 +352,8 @@ pub struct RecordedDecision {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomous_grant_tasks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration_mode: Option<OrchestrationMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -727,6 +729,7 @@ pub struct HumanDecisionInput {
     pub supersedes_seq: Option<u64>,
     pub is_proof_waiver: bool,
     pub autonomous_grant_tasks: Option<u32>,
+    pub orchestration_mode: Option<OrchestrationMode>,
 }
 
 impl fmt::Debug for HumanDecisionInput {

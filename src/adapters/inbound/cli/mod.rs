@@ -118,6 +118,9 @@ where
             tz_flag,
             stdout,
         ),
+        Command::Mode(args::ModeArgs {
+            command: args::ModeCommand::McpConfig(cfg_args),
+        }) => mode::handle_mcp_config(cfg_args, branch_override, tz_flag, stdout),
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,

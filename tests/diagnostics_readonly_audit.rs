@@ -182,6 +182,7 @@ fn o1_filtered_tail_post_filter_limit_and_validation() {
             EventDetail::FileDiff {
                 task: Some("t2".to_owned()),
                 path: format!("src/f{idx}.rs"),
+                paths: Vec::new(),
                 added: 10,
                 removed: 1,
                 summary: format!("change {idx}"),
@@ -707,6 +708,7 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             supersedes_seq: None,
             is_proof_waiver: true,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         },
     );
     append_direct_event(

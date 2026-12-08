@@ -4,11 +4,11 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident local `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs across tools, models, and sessions).
 
-## Highlights (v1.3.0)
+## Highlights (v1.3.1)
 
 - **Cross-Session Context Bus & Single-Writer Task Claims:** Fetch deterministic, UTF-8-safe task-scoped handoff packets (`arlog_get_state(task, max_bytes)` / `arlog status --task <TASK>`, default `2,048` B, configurable `512..=8,192` B) or structured JSON `TaskContextPacket` containing only active goal, mode, phase, claim holder, `spec_path`, `context_files` (`<= 16`), resolved `depends_on` (`<= 8`), gates/alerts, and latest proof/rationale. Branches enforce at most **1 active mutating claim** at a time (anti-swarm invariant) with audited forced reclaim (`arlog claim`).
-- **Orchestration Modes, Proof-Gated Step Contract & Circuit Breaker:** Configure workspace governance via Tier-2 `arlog mode` (`human_manual` default, `master_supervised`, `master_autonomous` with hash-chained pre-approved task run grants capped at `1..=20`, default `5`). Classify tasks as `feature` vs. `chore`; governed tasks enforce `SPEC_LOCKED` → `IMPLEMENTED` → `AUDITED (PASS)` → `COMPLETED` with distinct-actor separation of duties, post-audit bait-and-switch protection, post-rollback proof anti-replay, automatic claim release on phase handoffs, and an automatic `max_audit_rounds` (`1..=10`, default `3`) circuit-breaker `ESCALATE` gate.
-- **Layered MCP `--role` & Slim Bundled `arlog-ops` Skill:** Start scoped workers via `arlog mcp --role <orchestrator|architect|implementer|auditor>` (`ARLOG_ROLE` fallback, startup actor/model pinning; `--role auditor` exposes read/audit tools + verdict-only writes) or passive monitors via `arlog mcp --read-only`. Bundled `arlog-ops/SKILL.md` stays `<= 8 KiB` with full CLI docs split into `references/cli.md` (`arlog skill print [--cli-ref]` / `arlog skill install`).
+- **Orchestration Modes, Proof-Gated Step Contract & Circuit Breaker:** Configure workspace governance via Tier-2 `arlog mode` (`human_manual` default, `master_supervised`, `master_autonomous` with hash-chained mode-change anchors and pre-approved task run grants capped at `1..=20`, default `5`, governing both `feature` and `chore` tasks). Classify tasks as `feature` vs. `chore`; governed tasks enforce `SPEC_LOCKED` → `IMPLEMENTED` → `AUDITED (PASS)` → `COMPLETED` with distinct-actor separation of duties, post-audit bait-and-switch protection, post-rollback proof anti-replay, automatic claim release on phase handoffs, and an automatic `max_audit_rounds` (`1..=10`, default `3`) circuit-breaker `ESCALATE` gate.
+- **Layered MCP `--role`, Dedicated `arlog_submit_audit_verdict` & Slim Bundled `arlog-ops` Skill:** Start scoped workers via `arlog mcp --role <orchestrator|architect|implementer|auditor>` (`ARLOG_ROLE` fallback, startup actor/model pinning; print a ready-to-paste multi-role `.mcp.json` via `arlog mode mcp-config`). `--role auditor` advertises 6 read/audit tools + dedicated verdict-only `arlog_submit_audit_verdict` so AI hosts can safely pre-approve auditor verdicts without opening generic `arlog_append_event` writes. Bundled `arlog-ops/SKILL.md` stays `<= 8 KiB` with full CLI docs split into `references/cli.md` (`arlog skill print [--cli-ref]` / `arlog skill install`).
 - **Proof-Gated Completion, Multi-Proof Suites & Stale-Proof Guard:** Completion requires OS-verified `GREEN` proof(s) (`proof` or sequential `proof_set`, `verified_by_os: true`, zero shell wrappers) bound to pre-/post-execution Git workspace state (`HEAD` + `.gitignore`-aware BLAKE3 digest) or an explicit **Tier-2 `HumanCli` proof waiver**.
 - **Audit Digest, Diagnostics & Session Rollover:** Inspect inline BLAKE3 verification + severity-ranked governance/security risk flags via `arlog_get_audit_digest` and byte-ranged proof output via `arlog_get_proof_detail`; filter `arlog tail` (`--type`, `--task`, `--actor`, `--stage`, `-f`, formula-safe `--csv`); check telemetry via `arlog stats`; manage allowlists (`arlog allowlist`), presets (`arlog init --preset rust|node|go|python`), and genesis-anchored session rollovers (`arlog session new [--carry-open]`).
 - **Local-First Sync Rust Binary & Privacy:** Zero async runtime, `#![forbid(unsafe_code)]`, RAII POSIX `flock`, split crash recovery, pre-storage DFA regex secret redaction, and `zeroize` + `panic = "unwind"` RAM wiping.
@@ -22,13 +22,13 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
 - Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v1.3.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v1.3.1` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v1.3.0
+cargo install --git https://github.com/izenberk/arlog --tag v1.3.1
 
 # Or build from a local clone
 cargo build --release --locked
@@ -91,11 +91,12 @@ MCP clients (Claude Code, Cursor, Codex, Antigravity, etc.) read `.mcp.json` and
 }
 ```
 
-For cross-model auditing (`redteam-review`), run a strictly read-only MCP server (`--read-only`, 6 read/audit tools) or a role-scoped independent auditor (`--role auditor`, 6 read/audit tools + verdict-only `state_update`):
+For cross-model auditing (`redteam-review`), run a strictly read-only MCP server (`--read-only`, 6 read/audit tools) or a role-scoped independent auditor (`--role auditor`, 6 read/audit tools + dedicated `arlog_submit_audit_verdict`), or print a complete multi-role `.mcp.json` via `arlog mode mcp-config`:
 
 ```bash
 arlog mcp --read-only
 arlog mcp --role auditor --default-actor auditor-1 --model-id claude-opus
+arlog mode mcp-config --auditor-model claude-opus
 ```
 
 ## MCP Tools
@@ -108,7 +109,8 @@ arlog mcp --role auditor --default-actor auditor-1 --model-id claude-opus
 | `arlog_get_branch_state` | Yes | Inspect branch state, list branches, or switch the MCP process's in-memory active branch |
 | `arlog_get_audit_digest` | Yes | Inline BLAKE3 check + deterministic severity-ranked risk flags under `max_chars` (`512..=16384`) |
 | `arlog_get_proof_detail` | Yes | UTF-8-safe byte-ranged slice over persisted `Proof.output_snippet` + capture provenance |
-| `arlog_append_event` | Auditor verdicts only (`--role auditor`) | Append `rationale`, `tool_call`, `file_diff`, or `state_update` (pointers, `claim`, `task_class`, `phase`, `audit_verdict`, `COMPLETED` proof/Step-Contract gated) |
+| `arlog_submit_audit_verdict` | `--role auditor` / unroled only | Dedicated verdict-only audit submission (`PASS` / `NEEDS_REMEDIATION`, distinct-actor & circuit-breaker enforced) |
+| `arlog_append_event` | No | Append `rationale`, `tool_call`, `file_diff` (`path` or `paths`), or `state_update` (pointers, `claim`, `task_class`, `phase`, `audit_verdict`, `COMPLETED` gated) |
 | `arlog_run_proof` | No | Execute an allowlisted OS command directly with timeout, output cap, and pre/post `GitStateBinding` |
 | `arlog_run_proof_suite` | No | Execute a named zero-shell proof suite sequentially (fail-fast) and return `proof_seqs` |
 | `arlog_request_human` | No | Submit `INFORM`, `COLLECT`, `AUTHORIZE`, or `ESCALATE` human requests |
@@ -124,7 +126,7 @@ All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `
 | `allowlist` | `arlog allowlist add cargo --prefix test` | Atomically `list`, `add` (`--replace`, `--timeout`), or `remove` allowlist rules |
 | `session` | `arlog session new --carry-open` | Start a fresh genesis-anchored `YYYY-MM-DD-NNN` session with `parent_session` lineage |
 | `skill` | `arlog skill install --gemini` | `print` or `install` the bundled `arlog-ops` skill (`--project`, `--claude`, `--codex`, `--gemini`, `--dir`, `--force`) |
-| `mode` | `arlog mode set master_supervised` / `arlog mode grant --tasks 5` | Show/set orchestration mode (`human_manual`/`master_supervised`/`master_autonomous`), bounds, and autonomous run grants |
+| `mode` | `arlog mode set master_supervised` / `arlog mode grant --tasks 5` / `arlog mode mcp-config` | Show/set orchestration mode (hash-chained Tier-2 anchor), bounds, autonomous run grants, and print multi-role `.mcp.json` |
 | `claim` | `arlog claim t1 --reclaim --reason "worker crashed"` | Claim, `--release`, or audited `--reclaim` a task on the active branch (Tier 2) |
 | `goal` | `arlog goal "Ship v1.3"` / `arlog goal --clear` | Set or clear the active branch goal |
 | `prove` | `arlog prove --task t1 --suite default` | Run allowlisted OS command or named suite (`--allow-red` exits `0` on `RED`) |

@@ -685,6 +685,7 @@ pub(crate) fn handle_decide<WOut: Write>(
         supersedes_seq: None,
         is_proof_waiver: args.waive_proof,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     let event = rt
         .command
@@ -761,6 +762,7 @@ pub(crate) fn handle_approve<WOut: Write, WErr: Write>(
         supersedes_seq: None,
         is_proof_waiver: false,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     let event = rt
         .command
@@ -789,6 +791,7 @@ pub(crate) fn handle_revoke<WOut: Write>(
         supersedes_seq: Some(args.seq),
         is_proof_waiver: false,
         autonomous_grant_tasks: None,
+        orchestration_mode: None,
     };
     let event = rt
         .command

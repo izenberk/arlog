@@ -1082,6 +1082,7 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                     supersedes_seq: None,
                     is_proof_waiver: true,
                     autonomous_grant_tasks: None,
+                    orchestration_mode: None,
                 },
             )
             .unwrap();

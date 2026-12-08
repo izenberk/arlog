@@ -686,6 +686,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
         EventDetail::FileDiff {
             task,
             path,
+            paths,
             added,
             removed,
             summary,
@@ -700,10 +701,15 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                     ))
                 );
             }
+            let display_path = if paths.is_empty() {
+                path.clone()
+            } else {
+                paths.join(", ")
+            };
             let _ = writeln!(
                 out,
                 "    path: {}",
-                yaml_quote(&sanitize_single_line(path, MAX_SINGLE_LINE_BYTES))
+                yaml_quote(&sanitize_single_line(&display_path, MAX_SINGLE_LINE_BYTES))
             );
             let _ = writeln!(out, "    added: {added}");
             let _ = writeln!(out, "    removed: {removed}");
@@ -763,6 +769,9 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             note,
             artifacts,
             claim,
+            task_class,
+            phase,
+            audit_verdict,
             ..
         } => {
             let _ = writeln!(
@@ -771,6 +780,23 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                 yaml_quote(&sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES))
             );
             let _ = writeln!(out, "    status: {}", yaml_quote(task_status_str(*status)));
+            if let Some(cls) = task_class {
+                let _ = writeln!(out, "    task_class: {}", yaml_quote(cls.as_str()));
+            }
+            if let Some(p) = phase {
+                let _ = writeln!(out, "    phase: {}", yaml_quote(p.as_str()));
+            }
+            if let Some(verdict) = audit_verdict {
+                let verdict_str = format!("{}: {}", verdict.outcome.as_str(), verdict.summary);
+                let _ = writeln!(
+                    out,
+                    "    audit_verdict: {}",
+                    yaml_quote(&sanitize_single_line(
+                        &verdict_str,
+                        MAX_HANDOFF_DELTA_FIELD_BYTES
+                    ))
+                );
+            }
             if let Some(claim_action) = claim {
                 let claim_label = match claim_action {
                     crate::core::domain::TaskClaimAction::Claim => "claim".to_owned(),
@@ -858,9 +884,13 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             supersedes_seq,
             is_proof_waiver,
             autonomous_grant_tasks,
+            orchestration_mode,
         } => {
             if let Some(grant_tasks) = autonomous_grant_tasks {
                 let _ = writeln!(out, "    autonomous_grant_tasks: {grant_tasks}");
+            }
+            if let Some(mode) = orchestration_mode {
+                let _ = writeln!(out, "    orchestration_mode: {}", yaml_quote(mode.as_str()));
             }
             if let Some(req_id) = request_id {
                 let _ = writeln!(

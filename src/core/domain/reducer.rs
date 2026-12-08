@@ -356,7 +356,11 @@ impl SessionState {
                 if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
                     record.claim = None;
                 }
-                if *phase == Some(TaskPhase::SpecLocked)
+                let consumes_autonomous_grant = *phase == Some(TaskPhase::SpecLocked)
+                    || (record.task_class == TaskClass::Chore
+                        && !record.step_contract_enabled
+                        && *status != TaskStatus::Cancelled);
+                if consumes_autonomous_grant
                     && let Some(grant) = &mut self.autonomous_grant
                     && !grant.consumed_tasks.iter().any(|t| t == task)
                     && grant.consumed_tasks.len() < MAX_AUTONOMOUS_MAX_TASKS as usize
@@ -421,6 +425,7 @@ impl SessionState {
                 supersedes_seq,
                 is_proof_waiver,
                 autonomous_grant_tasks,
+                orchestration_mode,
                 ..
             } => {
                 self.decisions.insert(
@@ -435,6 +440,7 @@ impl SessionState {
                         superseded_by: None,
                         summary: truncate_utf8_summary(decision, MAX_DECISION_SUMMARY_BYTES),
                         autonomous_grant_tasks: *autonomous_grant_tasks,
+                        orchestration_mode: *orchestration_mode,
                     },
                 );
                 if let Some(sup_seq) = supersedes_seq {
@@ -512,6 +518,7 @@ impl SessionState {
             EventDetail::FileDiff {
                 task: Some(task),
                 path,
+                paths,
                 ..
             } => {
                 let record = self
@@ -519,7 +526,21 @@ impl SessionState {
                     .entry(task.clone())
                     .or_insert_with(default_task_record);
                 record_implementer_provenance(record, &event.actor, event.model_id.as_deref());
-                push_unique_bounded_file(&mut record.modified_files, path);
+                if !paths.is_empty() {
+                    for entry in paths {
+                        let trimmed = entry.trim();
+                        if !trimmed.is_empty() {
+                            push_unique_bounded_file(&mut record.modified_files, trimmed);
+                        }
+                    }
+                } else {
+                    for segment in path.split(',') {
+                        let trimmed = segment.trim();
+                        if !trimmed.is_empty() {
+                            push_unique_bounded_file(&mut record.modified_files, trimmed);
+                        }
+                    }
+                }
                 // CRITICAL-1: Any file_diff logged after AUDITED invalidates the prior audit pass.
                 if record.phase == Some(TaskPhase::Audited) {
                     record.phase = Some(TaskPhase::SpecLocked);

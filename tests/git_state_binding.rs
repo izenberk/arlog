@@ -731,6 +731,7 @@ fn s15_o7_tier2_waiver_escape_hatch() {
                 supersedes_seq: None,
                 is_proof_waiver: true,
                 autonomous_grant_tasks: None,
+                orchestration_mode: None,
             },
         )
         .expect("record waiver");

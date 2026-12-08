@@ -101,6 +101,17 @@ pub fn enforce_step_contract(
         step_contract.unwrap_or_else(|| existing.is_some_and(|r| r.step_contract_enabled));
     let full_contract = requires_full_step_contract(policy.mode, effective_class, effective_opt_in);
 
+    // 1b. Autonomous grant enforcement for lightweight `chore` tasks in `master_autonomous`:
+    //     Fail closed on the first Tier-1 non-CANCELLED StateUpdate if no grant or budget exhausted.
+    if policy.mode == OrchestrationMode::MasterAutonomous
+        && caller_tier != AuthorityTier::HumanCli
+        && effective_class == TaskClass::Chore
+        && !full_contract
+        && *status != TaskStatus::Cancelled
+    {
+        verify_autonomous_grant(state, policy, task)?;
+    }
+
     // 2. SPEC_LOCKED transition validation.
     if *phase == Some(TaskPhase::SpecLocked) {
         if existing
@@ -338,6 +349,7 @@ fn is_valid_spec_approval_decision(d: &crate::core::domain::RecordedDecision, ta
         || d.superseded_by.is_some()
         || d.is_proof_waiver
         || d.autonomous_grant_tasks.is_some()
+        || d.orchestration_mode.is_some()
         || d.task.as_deref() != Some(task)
     {
         return false;

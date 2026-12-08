@@ -138,6 +138,7 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
             || rec.superseded_by.is_some()
             || rec.is_proof_waiver
             || rec.autonomous_grant_tasks.is_some()
+            || rec.orchestration_mode.is_some()
         {
             continue;
         }
@@ -200,6 +201,7 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
             supersedes_seq: None,
             is_proof_waiver: false,
             autonomous_grant_tasks: None,
+            orchestration_mode: None,
         })?;
         carried_decisions = carried_decisions.saturating_add(1);
     }

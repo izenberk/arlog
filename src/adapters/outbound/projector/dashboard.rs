@@ -128,7 +128,7 @@ pub(crate) fn render_dashboard(
             {
                 let _ = writeln!(
                     out,
-                    "    Audit    : rounds {}/{} (total {})",
+                    "    Audit    : remediations {}/{} (total {})",
                     record.audit_round_in_window,
                     policy.max_audit_rounds,
                     record.total_audit_rounds
