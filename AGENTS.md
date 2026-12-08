@@ -1,4 +1,4 @@
-# AGENTS.md — arlog 1.0
+# AGENTS.md — arlog (v1.x)
 
 Repository configuration and non-negotiable boundaries for **arlog** (Rust Edition).
 Follow the installed global skills (`req-analyzer` -> `jit-spec` -> `spec-implement` -> `redteam-review`, plus `session-handoff`) for process rules and Rust guardrails, and treat `docs/BLUEPRINT.md` as the architecture & ADR reference.
@@ -20,7 +20,7 @@ Follow the installed global skills (`req-analyzer` -> `jit-spec` -> `spec-implem
 
 | Path | Mode | Rule |
 | :--- | :--- | :--- |
-| `src/`, `tests/` | `agent-delegated` | Implement only from a `LOCKED` spec in `docs/specs/`. |
+| `src/`, `tests/`, `skills/arlog-ops/` | `agent-delegated` | Implement only from a `LOCKED` spec in `docs/specs/`. |
 | `docs/briefs/`, `docs/specs/`, `docs/adr/`, `docs/HANDOFF.md` | `agent-delegated` | Authored via the corresponding skill; specs require human sign-off to move `DRAFT` -> `LOCKED`. |
 | `Cargo.toml` | `spec-gated` | Only add crates from the ADR-001 allowlist in `docs/BLUEPRINT.md` or explicitly approved in a `LOCKED` spec / ADR. |
 | `docs/BLUEPRINT.md`, `AGENTS.md` | `human-owned` | Read-only unless explicitly asked to edit. |
@@ -28,9 +28,11 @@ Follow the installed global skills (`req-analyzer` -> `jit-spec` -> `spec-implem
 ## Repo-Specific Hard Boundaries
 
 1. **Hexagonal purity:** `src/core/` MUST NOT import `crate::adapters`, `std::fs`, `std::process`, `std::net`, or OS syscall crates. Wire services with static dispatch over `core::ports` traits.
-2. **Local-first & sync v1.0:** No networking/remote sync and no async runtime (`tokio`) in v1.0 (ADR-002).
+2. **Local-first ledger & sync v1.x:** No ledger networking/remote sync and no async runtime (`tokio`) in v1.x (ADR-002; CLI self-update via `arlog update` per ADR-0004 only).
 3. **Zero `unsafe` & RAII unwind:** Enforce `#![forbid(unsafe_code)]` and `panic = "unwind"` in `[profile.release]` (ADR-003) so lock and zeroize drop guards always execute.
 4. **MCP stdio purity:** In `arlog mcp`, `stdout` is strictly reserved for JSON-RPC 2.0 frames (diagnostics go to `stderr` only).
+5. **BLAKE3 chain backward compatibility:** New event/state fields must be strictly additive (`skip_serializing_if` when empty/default) so existing `v1.0–v1.x` ledgers verify identically.
+6. **Embedded skill & MCP caps:** Keep `skills/arlog-ops/SKILL.md <= 8 KiB`, `skills/arlog-ops/references/cli.md <= 16 KiB`, and MCP `initialize.instructions <= 2 KiB`.
 
 ## Execution Ledger (arlog)
 This repository uses `arlog` as the source of truth for execution state and verification.
