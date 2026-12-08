@@ -617,6 +617,9 @@ Goal: Fix Redis Connection Timeout in Worker
 
 ## 14\. แผนการพัฒนาต่อยอด: Orchestration-First (`v1.3`) สู่ Cross-Machine (`v2.0`)
 
+> **[SUPERSEDED — `v1.4` Back to Core (`docs/adr/0007-v1-4-back-to-core.md`)]**
+> แนวทาง 3-Seat Orchestration Governance ใน §14.1–§14.2 (`OrchestrationMode`, `AutonomousRunGrant`, `--role`/`ARLOG_ROLE`, Step Contract, `arlog_submit_audit_verdict`) ถูกเก็บถาวรไว้ที่แท็ก `archive/v1.3-orchestration` และถอดออกจาก `main` ใน `v1.4.0` เพื่อย้อนกลับสู่แกนหลัก 2-Seat (`HumanCli` + Driver Agent) ตาม Engineering Pillars ทั้ง 6 ข้อ โดยคงไว้เฉพาะ **Cross-Session Context Bus** (`status --task`, `spec_path`/`context_files`/`depends_on`), **Single-Writer Task Claims** (Pillar 3) และการปรับปรุงแกนหลักจาก Slice 20 ส่วนทิศทาง **Cross-Machine (`v2.0`)** ใน §14.3 ยังคงเป็นเป้าหมายระยะถัดไป
+
 หลังจาก `arlog v1.2.0` ส่งมอบแกนหลัก Local-First Execution Ledger, Multi-Proof Suites, Git-Bound Stale-Proof Guard (`GitStateBinding`), Session Rollover, Bundled `arlog-ops` Skill และ Read-Only MCP Audit Digest (`arlog_get_audit_digest` / `arlog_get_proof_detail`) ครบถ้วนแล้ว แผนการยกระดับต่อจากนี้กำหนดลำดับอย่างชัดเจนเป็น **2 ระยะต่อเนื่อง: Orchestration-First (`v1.3`) ก่อน แล้วจึงขยายสู่ Cross-Machine (`v2.0`)**
 
 ### 14.1 เหตุผลเชิงสถาปัตยกรรมของการเรียงลำดับ (Why Orchestration Before Cross-Machine)
