@@ -2,6 +2,7 @@ pub mod io;
 pub mod lock;
 pub mod recovery;
 pub mod segments;
+pub mod sync;
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -22,11 +23,12 @@ use crate::adapters::outbound::filestore::segments::{
 };
 use crate::core::domain::{
     BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS,
-    MAX_SESSIONS_PER_UTC_DAY, SCHEMA_VERSION_V1, SessionState, validate_branch_name,
-    validate_identifier, validate_serialized_event_size, validate_session_id,
+    MAX_MACHINES_JSON_BYTES, MAX_SESSIONS_PER_UTC_DAY, MachineRegistry, SCHEMA_VERSION_V1,
+    SessionState, validate_branch_name, validate_identifier, validate_serialized_event_size,
+    validate_session_id,
 };
-use crate::core::ports::{Clock, Hasher, LedgerStore, LedgerWriteTx};
-use crate::core::services::plan_session_rollover;
+use crate::core::ports::{Clock, EventSigner, Hasher, LedgerStore, LedgerWriteTx, NoopEventSigner};
+use crate::core::services::plan_session_rollover_with_signer;
 use crate::error::ArlogError;
 
 pub const ARLOG_DIR_NAME: &str = ".arlog";
@@ -38,9 +40,10 @@ pub use segments::{MAX_FORK_DEPTH, MAX_LINE_READ_BYTES, MAX_QUARANTINE_BYTES};
 const LOCK_FILE_NAME: &str = "lock";
 const HEAD_FILE_NAME: &str = "HEAD";
 const CONFIG_FILE_NAME: &str = "config.json";
+pub const MACHINES_FILE_NAME: &str = "machines.json";
 const QUARANTINE_DIR_NAME: &str = "quarantine";
-const SESSIONS_DIR_NAME: &str = "sessions";
-const BRANCHES_DIR_NAME: &str = "branches";
+pub(crate) const SESSIONS_DIR_NAME: &str = "sessions";
+pub(crate) const BRANCHES_DIR_NAME: &str = "branches";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadPointer {
@@ -84,7 +87,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         self.arlog_dir.join(LOCK_FILE_NAME)
     }
 
-    fn head_path(&self) -> PathBuf {
+    pub(crate) fn head_path(&self) -> PathBuf {
         self.arlog_dir.join(HEAD_FILE_NAME)
     }
 
@@ -92,18 +95,22 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         self.arlog_dir.join(CONFIG_FILE_NAME)
     }
 
+    pub fn machines_path(&self) -> PathBuf {
+        self.arlog_dir.join(MACHINES_FILE_NAME)
+    }
+
     fn quarantine_dir(&self) -> PathBuf {
         self.arlog_dir.join(QUARANTINE_DIR_NAME)
     }
 
-    fn branches_root(&self, session_id: &str) -> PathBuf {
+    pub(crate) fn branches_root(&self, session_id: &str) -> PathBuf {
         self.arlog_dir
             .join(SESSIONS_DIR_NAME)
             .join(session_id)
             .join(BRANCHES_DIR_NAME)
     }
 
-    fn branch_dir(&self, session_id: &str, branch: &str) -> PathBuf {
+    pub(crate) fn branch_dir(&self, session_id: &str, branch: &str) -> PathBuf {
         self.branches_root(session_id).join(branch)
     }
 
@@ -119,7 +126,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         .unwrap_or(LOCK_TIMEOUT_SECS)
     }
 
-    fn lock_and_load_workspace(
+    pub(crate) fn lock_and_load_workspace(
         &self,
         exclusive: bool,
     ) -> Result<(FileLockGuard, HeadPointer, Config), ArlogError> {
@@ -183,6 +190,87 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         Ok(out)
     }
 
+    pub(crate) fn read_machine_registry_unlocked(
+        &self,
+    ) -> Result<Option<MachineRegistry>, ArlogError> {
+        let path = self.machines_path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ArlogError::InvalidInput {
+                        field: "machines.json",
+                        reason: "workspace machine registry must be a regular non-symlink file",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ArlogError::Io {
+                    context: "stat workspace machine registry",
+                    source,
+                });
+            }
+        }
+        let reg: MachineRegistry = read_json_file_bounded(
+            &path,
+            MAX_MACHINES_JSON_BYTES,
+            "read workspace machine registry",
+        )?;
+        reg.validate()?;
+        Ok(Some(reg))
+    }
+
+    pub fn load_machine_registry(&self) -> Result<Option<MachineRegistry>, ArlogError> {
+        let (_guard, _, _) = self.lock_and_load_workspace(false)?;
+        self.read_machine_registry_unlocked()
+    }
+
+    pub fn save_machine_registry(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
+        registry.validate()?;
+        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        atomic_write_json(
+            &self.machines_path(),
+            registry,
+            "save workspace machine registry",
+        )
+    }
+
+    pub fn update_machine_registry<F, R>(&self, f: F) -> Result<R, ArlogError>
+    where
+        F: FnOnce(Option<MachineRegistry>) -> Result<(MachineRegistry, R), ArlogError>,
+    {
+        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        let path = self.machines_path();
+        let current = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ArlogError::InvalidInput {
+                        field: "machines.json",
+                        reason: "workspace machine registry must be a regular non-symlink file",
+                    });
+                }
+                let reg: MachineRegistry = read_json_file_bounded(
+                    &path,
+                    MAX_MACHINES_JSON_BYTES,
+                    "read workspace machine registry",
+                )?;
+                reg.validate()?;
+                Some(reg)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(ArlogError::Io {
+                    context: "stat workspace machine registry",
+                    source,
+                });
+            }
+        };
+        let (updated, out) = f(current)?;
+        updated.validate()?;
+        atomic_write_json(&path, &updated, "save workspace machine registry")?;
+        Ok(out)
+    }
+
     pub fn init_with_config(&self, config: &Config) -> Result<(), ArlogError> {
         config.validate()?;
         if self.head_path().is_file() {
@@ -219,6 +307,8 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             parent_branch: None,
             fork_seq: None,
             anchor_hash: GENESIS_HASH.to_owned(),
+            relocated_from_branch: None,
+            relocated_through_seq: None,
         };
         let state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
 
@@ -256,6 +346,17 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         carry_open: bool,
         actor: &str,
     ) -> Result<SessionRolloverResult, ArlogError> {
+        self.rollover_session_with_signer(source_branch, carry_open, actor, &NoopEventSigner)
+    }
+
+    pub fn rollover_session_with_signer<A: EventSigner>(
+        &self,
+        source_branch: &str,
+        carry_open: bool,
+        actor: &str,
+        signer: &A,
+    ) -> Result<SessionRolloverResult, ArlogError> {
+        signer.check_ready()?;
         validate_branch_name(source_branch)?;
         validate_identifier("actor", actor)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
@@ -280,7 +381,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         let source_events = read_full_chain(&source_branches_root, source_branch, &self.hasher)?;
 
         let new_session_id = self.allocate_next_session_id(&head.session_id)?;
-        let plan = plan_session_rollover(
+        let plan = plan_session_rollover_with_signer(
             &source_state,
             &source_events,
             &new_session_id,
@@ -288,6 +389,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             actor,
             &self.clock,
             &self.hasher,
+            signer,
         )?;
 
         let sessions_root = self.arlog_dir.join(SESSIONS_DIR_NAME);
@@ -312,6 +414,8 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
                 parent_branch: None,
                 fork_seq: None,
                 anchor_hash: GENESIS_HASH.to_owned(),
+                relocated_from_branch: None,
+                relocated_through_seq: None,
             };
             atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write rolled meta")?;
             let seg = OpenOptions::new()
@@ -685,6 +789,10 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
             let _ = fs::remove_dir_all(&new_dir);
         }
         write_result
+    }
+
+    fn load_machine_registry(&mut self) -> Result<Option<MachineRegistry>, ArlogError> {
+        self.store.read_machine_registry_unlocked()
     }
 }
 

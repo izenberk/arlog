@@ -4,8 +4,8 @@ pub mod stats;
 use serde::Serialize;
 
 use crate::core::domain::{
-    Event, EventDetail, GitStateBinding, MAX_PROOF_DETAIL_MAX_BYTES, MAX_TAIL_TYPE_FILTERS,
-    MIN_PROOF_DETAIL_MAX_BYTES, ProofStage, TaskStatus, validate_identifier,
+    EnvFingerprint, Event, EventDetail, GitStateBinding, MAX_PROOF_DETAIL_MAX_BYTES,
+    MAX_TAIL_TYPE_FILTERS, MIN_PROOF_DETAIL_MAX_BYTES, ProofStage, TaskStatus, validate_identifier,
 };
 use crate::core::services::MAX_RECENT_EVENTS_LIMIT;
 use crate::error::ArlogError;
@@ -13,6 +13,7 @@ use crate::error::ArlogError;
 pub use audit::{
     AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
     AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
+    build_audit_digest_with_attestation, build_audit_digest_with_context,
 };
 pub use stats::{
     EventTypeStat, HandoffBudgetStat, LedgerStats, ProofStats, SessionMdStat, TaskStats,
@@ -215,6 +216,10 @@ pub struct ProofDetail {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_state: Option<GitStateBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_fingerprint: Option<EnvFingerprint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
     pub captured_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_output_bytes: Option<u64>,
@@ -266,6 +271,7 @@ pub fn extract_proof_detail(
         output_bytes,
         output_blake3,
         git_state,
+        env_fingerprint,
     } = &event.detail
     else {
         return Err(ArlogError::InvalidInput {
@@ -309,6 +315,8 @@ pub fn extract_proof_detail(
         verified_by_os: *verified_by_os,
         duration_ms: *duration_ms,
         git_state: git_state.clone(),
+        env_fingerprint: env_fingerprint.clone(),
+        machine_id: event.machine_id.clone(),
         captured_bytes,
         original_output_bytes: *output_bytes,
         output_blake3: output_blake3.clone(),

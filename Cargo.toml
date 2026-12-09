@@ -1,12 +1,17 @@
 [package]
 name = "arlog"
-version = "1.4.1"
+version = "2.0.0"
 edition = "2024"
 
 [dependencies]
+argon2 = "0.5"
+base64 = "0.22"
 blake3 = "1"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
 fs4 = "0.13"
+getrandom = "0.3"
 parking_lot = "0.12"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

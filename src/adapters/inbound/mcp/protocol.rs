@@ -18,7 +18,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "\
 arlog is a local-first, proof-gated execution ledger (Tier-1 AgentRecorded vs. Tier-2 HumanCli).
 1. Session Start: Call arlog_get_state (pass `task` for <=2 KiB task packet) and arlog_verify_chain before planning or editing.
 2. Halt Safety: If halted=true or chain verification fails, stop mutations and ask a human to run `arlog unhalt --reason \"<reason>\"`.
-3. Authority & Claims: Agents are Tier-1 only (allowlist/waivers/approvals/goals/rollover are Tier-2 CLI). Max 1 active mutating claim per branch; terminal COMPLETED/CANCELLED auto-releases claims.
+3. Authority & Claims: Agents are Tier-1 offline only (allowlist/waivers/approvals/goals/rollover/machine/key/sync are Tier-2 CLI). Max 1 active mutating claim per branch; terminal COMPLETED/CANCELLED auto-releases claims.
 4. OS-Verified Proofs: Run arlog_run_proof_suite/arlog_run_proof after ALL edits and cite exact seqs via proof or proof_set; post-proof edits fail with STALE_PROOF unless waived.
 5. Audit & Docs: Use arlog_get_audit_digest and arlog_get_proof_detail for review. Run `arlog skill print` (or `--cli-ref`) for docs.";
 
@@ -131,6 +131,19 @@ pub enum McpToolErrorCode {
     HashChainMismatch,
     Serialization,
     Io,
+    KeystoreSecurityViolation,
+    MachineNotInitialized,
+    MachineAlreadyRevoked,
+    MachineNotFound,
+    MachineLimitExceeded,
+    SignatureVerificationFailed,
+    KeystoreCryptoError,
+    InvalidRecoveryToken,
+    SyncBundleInvalid,
+    SyncCryptoError,
+    SyncConflict,
+    SyncTransportFailed,
+    SyncTimeout,
 }
 
 impl McpToolErrorCode {
@@ -166,6 +179,19 @@ impl McpToolErrorCode {
             ArlogError::HashChainMismatch { .. } => Self::HashChainMismatch,
             ArlogError::Serialization { .. } => Self::Serialization,
             ArlogError::Io { .. } => Self::Io,
+            ArlogError::KeystoreSecurityViolation { .. } => Self::KeystoreSecurityViolation,
+            ArlogError::MachineNotInitialized => Self::MachineNotInitialized,
+            ArlogError::MachineAlreadyRevoked { .. } => Self::MachineAlreadyRevoked,
+            ArlogError::MachineNotFound { .. } => Self::MachineNotFound,
+            ArlogError::MachineLimitExceeded { .. } => Self::MachineLimitExceeded,
+            ArlogError::SignatureVerificationFailed { .. } => Self::SignatureVerificationFailed,
+            ArlogError::KeystoreCryptoError { .. } => Self::KeystoreCryptoError,
+            ArlogError::InvalidRecoveryToken { .. } => Self::InvalidRecoveryToken,
+            ArlogError::SyncBundleInvalid { .. } => Self::SyncBundleInvalid,
+            ArlogError::SyncCryptoError { .. } => Self::SyncCryptoError,
+            ArlogError::SyncConflict { .. } => Self::SyncConflict,
+            ArlogError::SyncTransportFailed { .. } => Self::SyncTransportFailed,
+            ArlogError::SyncTimeout { .. } => Self::SyncTimeout,
         }
     }
 }
@@ -457,6 +483,30 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         }
         ArlogError::Serialization { .. } | ArlogError::Io { .. } => {
             "Check local filesystem permissions and disk health, then retry; escalate to a human operator if persistent."
+        }
+        ArlogError::KeystoreSecurityViolation { .. } => {
+            "Keystore path or permissions violated security policy. Ask a human operator to place the keystore outside the repo with 0600 permissions."
+        }
+        ArlogError::MachineNotInitialized => {
+            "Workspace requires signed events but local machine identity is missing. Ask a human operator to run `arlog machine init`."
+        }
+        ArlogError::MachineAlreadyRevoked { .. }
+        | ArlogError::MachineNotFound { .. }
+        | ArlogError::MachineLimitExceeded { .. } => {
+            "Ask a human operator to inspect enrolled machines via `arlog machine list` and update trust settings."
+        }
+        ArlogError::SignatureVerificationFailed { .. } => {
+            "Event signature verification failed. Stop mutations and ask a human operator to run `arlog verify` and inspect `.arlog/machines.json`."
+        }
+        ArlogError::KeystoreCryptoError { .. } | ArlogError::InvalidRecoveryToken { .. } => {
+            "Ask a human operator to verify the workspace key/passphrase or re-import the recovery token via CLI."
+        }
+        ArlogError::SyncBundleInvalid { .. }
+        | ArlogError::SyncCryptoError { .. }
+        | ArlogError::SyncConflict { .. }
+        | ArlogError::SyncTransportFailed { .. }
+        | ArlogError::SyncTimeout { .. } => {
+            "Sync operations are Tier-2 CLI only. Ask a human operator to inspect remote/bundle sync status via `arlog sync status` or `arlog sync pull --dry-run`."
         }
     }
 }

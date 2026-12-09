@@ -1,17 +1,17 @@
 use std::fmt::Write as _;
 
 use crate::core::domain::{
-    CompletionEvidence, Event, EventDetail, PendingHumanGate, RecordedDecision, SaeRateWindow,
-    SecurityViolation, SessionState, TaskRecord,
+    CompletionEvidence, EnvFingerprint, Event, EventDetail, PendingHumanGate, RecordedDecision,
+    SaeRateWindow, SecurityViolation, SessionState, TaskRecord,
 };
 
 use super::sanitize::{sanitize_single_line, yaml_quote};
 use super::{
     MAX_HANDOFF_BYTES, MAX_HANDOFF_COMPLETED_TASKS, MAX_HANDOFF_DELTA_FIELD_BYTES,
     MAX_HANDOFF_MODIFIED_FILES, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
-    a2h_intent_str, authority_tier_str, format_display_ts, format_git_binding_token,
-    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, task_status_str,
-    verification_badge, windowed_tasks,
+    a2h_intent_str, authority_tier_str, format_display_ts, format_env_fingerprint_token,
+    format_git_binding_token, proof_stage_str, security_violation_str, short_hash,
+    sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
 };
 
 // Worst-case empty section + omission footer reservations (in UTF-8 bytes)
@@ -25,6 +25,7 @@ pub(crate) fn render_compact_handoff(
     state: &SessionState,
     delta: &[Event],
     display_tz_offset_secs: i32,
+    local_env: Option<&EnvFingerprint>,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
@@ -92,7 +93,7 @@ pub(crate) fn render_compact_handoff(
         "tasks",
         "tasks_omitted",
         windowed.visible.into_iter(),
-        |(name, rec)| format_task_entry(name, rec, state),
+        |(name, rec)| format_task_entry(name, rec, state, local_env),
         reserve_after_tasks,
     );
     if !archived_line.is_empty()
@@ -153,7 +154,7 @@ pub(crate) fn render_compact_handoff(
     }
 
     // Tier 5: Delta Events (pack newest first within remaining budget, emit in caller order)
-    append_delta_events(&mut out, state, delta, display_tz_offset_secs);
+    append_delta_events(&mut out, state, delta, display_tz_offset_secs, local_env);
 
     out
 }
@@ -296,6 +297,7 @@ fn append_delta_events(
     state: &SessionState,
     delta: &[Event],
     display_tz_offset_secs: i32,
+    local_env: Option<&EnvFingerprint>,
 ) {
     if delta.is_empty() {
         let line = "delta_events: []\n";
@@ -312,7 +314,7 @@ fn append_delta_events(
 
     // Pack newest-to-oldest so recent context survives under budget pressure.
     for (rev_idx, event) in delta.iter().rev().enumerate() {
-        let entry = format_delta_event(state, event, display_tz_offset_secs);
+        let entry = format_delta_event(state, event, display_tz_offset_secs, local_env);
         let remaining_older = total.saturating_sub(rev_idx.saturating_add(1));
         let omitted_reserve = if remaining_older > 0 {
             omitted_line_len("delta_events_omitted", remaining_older)
@@ -405,7 +407,12 @@ fn format_alert_entry(violation: SecurityViolation, window: SaeRateWindow) -> St
     out
 }
 
-fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> String {
+fn format_task_entry(
+    name: &str,
+    record: &TaskRecord,
+    state: &SessionState,
+    local_env: Option<&EnvFingerprint>,
+) -> String {
     let mut out = String::new();
     let safe_name = yaml_quote(&sanitize_single_line(name, MAX_IDENTIFIER_DISPLAY_BYTES));
     let badge = verification_badge(record, state);
@@ -418,8 +425,9 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
     );
     let _ = writeln!(out, "    verification: {}", yaml_quote(badge.as_str()));
     if let Some(claim) = &record.claim {
+        let holder_raw = claim.display_holder();
         let holder = yaml_quote(&sanitize_single_line(
-            &claim.actor,
+            &holder_raw,
             MAX_IDENTIFIER_DISPLAY_BYTES,
         ));
         let _ = writeln!(out, "    claimed_by: {holder}");
@@ -450,6 +458,16 @@ fn format_task_entry(name: &str, record: &TaskRecord, state: &SessionState) -> S
             "    latest_proof_stage: {}",
             yaml_quote(proof_stage_str(stage))
         );
+    }
+    if let Some(proof_env) = &record.latest_proof_env {
+        let _ = writeln!(
+            out,
+            "    latest_proof_env: {}",
+            yaml_quote(&format_env_fingerprint_token(proof_env))
+        );
+        if local_env.is_some_and(|local| local != proof_env) {
+            let _ = writeln!(out, "    cross_env_mismatch: true");
+        }
     }
     if let Some(rat_seq) = record.latest_rationale_seq {
         let _ = writeln!(out, "    latest_rationale_seq: {rat_seq}");
@@ -515,7 +533,12 @@ fn format_decision_entry(decision: &RecordedDecision) -> String {
     out
 }
 
-fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_secs: i32) -> String {
+fn format_delta_event(
+    state: &SessionState,
+    event: &Event,
+    display_tz_offset_secs: i32,
+    local_env: Option<&EnvFingerprint>,
+) -> String {
     let mut out = String::new();
     let actor = yaml_quote(&sanitize_single_line(
         &event.actor,
@@ -684,6 +707,7 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
             output_bytes,
             output_blake3: _,
             git_state,
+            env_fingerprint,
         } => {
             // Raw output_snippet is strictly omitted in compact handoff (90% token saving).
             let _ = writeln!(
@@ -711,6 +735,23 @@ fn format_delta_event(state: &SessionState, event: &Event, display_tz_offset_sec
                     "    git: {}",
                     yaml_quote(&format_git_binding_token(binding))
                 );
+            }
+            if let Some(mid) = &event.machine_id {
+                let _ = writeln!(
+                    out,
+                    "    machine_id: {}",
+                    yaml_quote(&sanitize_single_line(mid, MAX_IDENTIFIER_DISPLAY_BYTES))
+                );
+            }
+            if let Some(fp) = env_fingerprint {
+                let _ = writeln!(
+                    out,
+                    "    env: {}",
+                    yaml_quote(&format_env_fingerprint_token(fp))
+                );
+                if local_env.is_some_and(|local| local != fp) {
+                    let _ = writeln!(out, "    cross_env_mismatch: true");
+                }
             }
         }
         EventDetail::StateUpdate {

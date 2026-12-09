@@ -207,10 +207,15 @@ impl Redactor for RegexRedactor {
             EventDetail::Proof {
                 cmd,
                 output_snippet,
+                env_fingerprint,
                 ..
             } => {
                 self.redact_field_in_place(cmd);
                 self.redact_field_in_place(output_snippet);
+                if let Some(fp) = env_fingerprint {
+                    self.redact_opt_field_in_place(&mut fp.toolchain);
+                    fp.clamp_toolchain_to_bounds();
+                }
             }
             EventDetail::StateUpdate {
                 note,

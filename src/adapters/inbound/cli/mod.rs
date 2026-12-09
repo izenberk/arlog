@@ -1,8 +1,11 @@
 mod allowlist;
 pub mod args;
 mod handlers;
+mod machine;
 pub mod skill;
 mod stats;
+mod sync;
+mod sync_remote;
 pub mod update;
 pub mod workspace;
 
@@ -117,6 +120,31 @@ where
             tz_flag,
             stdout,
         ),
+        Command::Machine(machine_args) => machine::handle_machine(
+            machine_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+        ),
+        Command::Key(key_args) => machine::handle_key(
+            key_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+        ),
+        Command::Sync(sync_args) => sync::handle_sync(
+            sync_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+            stderr,
+        ),
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,
@@ -156,7 +184,13 @@ where
                 }
                 Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
                 Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
-                Command::Init(_) | Command::Mcp(_) | Command::Skill(_) | Command::Update(_) => {
+                Command::Init(_)
+                | Command::Mcp(_)
+                | Command::Machine(_)
+                | Command::Key(_)
+                | Command::Sync(_)
+                | Command::Skill(_)
+                | Command::Update(_) => {
                     unreachable!()
                 }
             },
@@ -192,7 +226,9 @@ pub fn map_error_to_exit_code(err: &ArlogError) -> u8 {
         ArlogError::InvalidInput { .. } => EXIT_USAGE,
         ArlogError::HashChainMismatch { .. }
         | ArlogError::CorruptLedger { .. }
-        | ArlogError::BranchHalted { .. } => EXIT_INTEGRITY,
+        | ArlogError::BranchHalted { .. }
+        | ArlogError::SignatureVerificationFailed { .. }
+        | ArlogError::SyncCryptoError { .. } => EXIT_INTEGRITY,
         _ => EXIT_ERROR,
     }
 }

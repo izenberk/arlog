@@ -774,6 +774,8 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             branch: "main".to_owned(),
             actor: actor.to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: prev.to_owned(),
             hash: String::new(),
             detail,
@@ -822,6 +824,7 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_bytes: None,
             output_blake3: None,
             git_state: mutated_git,
+            env_fingerprint: None,
         },
     );
     let e2 = make_ev(
@@ -839,6 +842,7 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_bytes: None,
             output_blake3: None,
             git_state: clean_git.clone(),
+            env_fingerprint: None,
         },
     );
     let mut st = SessionState::new_root("2026-12-08-001", "main");
@@ -874,6 +878,7 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_bytes: None,
             output_blake3: None,
             git_state: clean_git,
+            env_fingerprint: None,
         },
     );
     let c2 = make_ev(
@@ -907,6 +912,7 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_bytes: None,
             output_blake3: None,
             git_state: dirty_trunc_git,
+            env_fingerprint: None,
         },
     );
     let mut st2 = SessionState::new_root("2026-12-08-001", "main");
@@ -1255,6 +1261,8 @@ fn o8c_projections_truncation_claim_rendering_and_seq0_fix() {
         branch: "main".to_owned(),
         actor: "old-agent".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: "GENESIS".to_owned(),
         hash: String::new(),
         detail: EventDetail::StateUpdate {

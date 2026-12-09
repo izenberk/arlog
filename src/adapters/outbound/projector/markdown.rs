@@ -1,15 +1,17 @@
 use std::fmt::Write as _;
 
-use crate::core::domain::{CompletionEvidence, Event, EventDetail, ProofStage, SessionState};
+use crate::core::domain::{
+    CompletionEvidence, EnvFingerprint, Event, EventDetail, ProofStage, SessionState,
+};
 
 use super::sanitize::{
     markdown_fence, markdown_inline_code, sanitize_multiline, sanitize_single_line,
 };
 use super::{
     MAX_IDENTIFIER_DISPLAY_BYTES, MAX_MARKDOWN_PROOF_SNIPPET_BYTES, MarkdownProofMode,
-    a2h_intent_str, authority_tier_str, format_display_ts, format_git_binding_token,
-    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, sorted_tasks,
-    task_status_str, verification_badge,
+    a2h_intent_str, authority_tier_str, format_display_ts, format_env_fingerprint_token,
+    format_git_binding_token, proof_stage_str, security_violation_str, short_hash,
+    sorted_pending_gates, sorted_tasks, task_status_str, verification_badge,
 };
 
 // Full-fidelity single-line ceiling for Markdown non-snippet fields (upstream max event is 64 KB).
@@ -20,6 +22,7 @@ pub(crate) fn render_markdown_session(
     events: &[Event],
     display_tz_offset_secs: i32,
     proof_mode: MarkdownProofMode,
+    local_env: Option<&EnvFingerprint>,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
@@ -133,12 +136,39 @@ pub(crate) fn render_markdown_session(
             }
             let _ = writeln!(out, ")");
             if let Some(claim) = &record.claim {
-                let holder = sanitize_single_line(&claim.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let holder_raw = claim.display_holder();
+                let holder = sanitize_single_line(&holder_raw, MAX_IDENTIFIER_DISPLAY_BYTES);
                 let _ = writeln!(
                     out,
                     "  - Claim: {} (seq #{})",
                     markdown_inline_code(&holder),
                     claim.claimed_seq
+                );
+            }
+            if let Some(proof_env) = &record.latest_proof_env {
+                let env_tok = format_env_fingerprint_token(proof_env);
+                let machine_part = record
+                    .latest_proof_machine_id
+                    .as_deref()
+                    .map(|m| {
+                        format!(
+                            " (machine: {})",
+                            markdown_inline_code(&sanitize_single_line(
+                                m,
+                                MAX_IDENTIFIER_DISPLAY_BYTES
+                            ))
+                        )
+                    })
+                    .unwrap_or_default();
+                let mismatch_part = if local_env.is_some_and(|local| local != proof_env) {
+                    " *(cross-env mismatch)*"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "  - Proof env: {}{machine_part}{mismatch_part}",
+                    markdown_inline_code(&env_tok)
                 );
             }
             if let Some(err) = &record.last_error {
@@ -243,7 +273,14 @@ pub(crate) fn render_markdown_session(
     }
 
     for event in events {
-        render_event(&mut out, state, event, display_tz_offset_secs, proof_mode);
+        render_event(
+            &mut out,
+            state,
+            event,
+            display_tz_offset_secs,
+            proof_mode,
+            local_env,
+        );
     }
 
     out
@@ -255,6 +292,7 @@ fn render_event(
     event: &Event,
     display_tz_offset_secs: i32,
     proof_mode: MarkdownProofMode,
+    local_env: Option<&EnvFingerprint>,
 ) {
     let ts = format_display_ts(&event.ts, display_tz_offset_secs);
     let actor = sanitize_single_line(&event.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -275,9 +313,16 @@ fn render_event(
         .filter(|m| !m.is_empty())
         .map(|m| format!(" | **Model:** {}", markdown_inline_code(&m)))
         .unwrap_or_default();
+    let machine_segment = event
+        .machine_id
+        .as_deref()
+        .map(|m| sanitize_single_line(m, MAX_IDENTIFIER_DISPLAY_BYTES))
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" | **Machine:** {}", markdown_inline_code(&m)))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "- **Actor:** {}{model_segment} | **ID:** {} | **Hash:** {} (prev: {})",
+        "- **Actor:** {}{model_segment}{machine_segment} | **ID:** {} | **Hash:** {} (prev: {})",
         markdown_inline_code(&actor),
         markdown_inline_code(&id),
         markdown_inline_code(&hash),
@@ -383,6 +428,7 @@ fn render_event(
             output_bytes,
             output_blake3,
             git_state,
+            env_fingerprint,
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);
@@ -404,6 +450,13 @@ fn render_event(
             if let Some(binding) = git_state {
                 let token = format_git_binding_token(binding);
                 let _ = write!(out, " | **Git:** {}", markdown_inline_code(&token));
+            }
+            if let Some(fp) = env_fingerprint {
+                let token = format_env_fingerprint_token(fp);
+                let _ = write!(out, " | **Env:** {}", markdown_inline_code(&token));
+                if local_env.is_some_and(|local| local != fp) {
+                    let _ = write!(out, " *(cross-env mismatch)*");
+                }
             }
             let _ = writeln!(out);
             let _ = writeln!(out, "- **Command:** {}", markdown_inline_code(&safe_cmd));

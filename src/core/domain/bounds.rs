@@ -73,6 +73,123 @@ pub const MAX_ACTIVE_CLAIMS_PER_BRANCH: usize = 1;
 pub const MAX_EMBEDDED_CORE_SKILL_BYTES: usize = 8_192;
 pub const MAX_EMBEDDED_CLI_REF_BYTES: usize = 16_384;
 
+pub const MAX_ENROLLED_MACHINES: usize = 32;
+pub const MAX_MACHINE_ID_BYTES: usize = 64;
+pub const MAX_MACHINE_LABEL_BYTES: usize = 128;
+pub const KEY_ID_HEX_LEN: usize = 16;
+pub const ED25519_PUBKEY_BYTES: usize = 32;
+pub const ED25519_SIG_BYTES: usize = 64;
+pub const WORKSPACE_KEY_BYTES: usize = 32;
+pub const MAX_MACHINES_JSON_BYTES: u64 = 65_536;
+pub const MAX_KEYSTORE_FILE_BYTES: u64 = 16_384;
+pub const MAX_RECOVERY_TOKEN_BYTES: usize = 512;
+pub const MAX_ENV_FINGERPRINT_BYTES: usize = 512;
+pub const MAX_ENV_OS_BYTES: usize = 64;
+pub const MAX_ENV_ARCH_BYTES: usize = 64;
+pub const MAX_ENV_TOOLCHAIN_BYTES: usize = 256;
+pub const ENV_PROBE_TIMEOUT_SECS: u64 = 2;
+pub const MAX_ENV_PROBE_STDOUT_BYTES: usize = 4_096;
+pub const MAX_SYNC_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 60;
+pub const MAX_SYNC_TIMEOUT_SECS: u64 = 60;
+pub const MAX_SYNC_REMOTE_REFS: usize = 64;
+pub const MAX_GIT_REMOTE_NAME_BYTES: usize = 64;
+pub const MAX_SYNC_LIST_STDOUT_BYTES: usize = 1_048_576;
+pub const SYNC_REF_PREFIX: &str = "refs/arlog";
+pub const SYNC_BUNDLE_BLOB_NAME: &str = "bundle.arlog";
+pub const SYNC_BUNDLE_FORMAT_V1: u16 = 1;
+pub const MAX_SYNC_HEADER_BYTES: usize = 4_096;
+pub const MAX_SYNC_SESSIONS: usize = 1_024;
+pub const MAX_SYNC_BRANCHES_PER_SESSION: usize = 256;
+pub const MAX_SYNC_EVENTS_PER_BRANCH: usize = 100_000;
+pub const SYNC_BUNDLE_KDF_SALT_BYTES: usize = 16;
+pub const SYNC_BUNDLE_NONCE_BYTES: usize = 24;
+pub const ATTESTATION_ALG_ED25519: &str = "ed25519";
+
+pub fn validate_env_token(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), ArlogError> {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "must be non-empty ASCII [A-Za-z0-9._-] within maximum byte bound",
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_machine_id(name: &str) -> Result<(), ArlogError> {
+    validate_path_segment("machine_id", name)
+}
+
+pub fn validate_git_remote_name(name: &str) -> Result<(), ArlogError> {
+    validate_path_segment("remote", name)
+}
+
+pub fn validate_sync_timeout_secs(secs: u64) -> Result<(), ArlogError> {
+    if (1..=MAX_SYNC_TIMEOUT_SECS).contains(&secs) {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "timeout",
+            reason: "must be between 1 and 60 seconds",
+        })
+    }
+}
+
+pub fn format_machine_sync_ref(workspace_id: &str, machine_id: &str) -> Result<String, ArlogError> {
+    crate::core::domain::machine::validate_workspace_id(workspace_id)?;
+    validate_machine_id(machine_id)?;
+    Ok(format!(
+        "{SYNC_REF_PREFIX}/{workspace_id}/machines/{machine_id}"
+    ))
+}
+
+pub fn parse_machine_sync_ref(ref_name: &str) -> Option<(&str, &str)> {
+    let rest = ref_name.strip_prefix("refs/arlog/")?;
+    let mut parts = rest.split('/');
+    let workspace_id = parts.next()?;
+    let segment = parts.next()?;
+    let machine_id = parts.next()?;
+    if segment != "machines" || parts.next().is_some() {
+        return None;
+    }
+    crate::core::domain::machine::validate_workspace_id(workspace_id).ok()?;
+    validate_machine_id(machine_id).ok()?;
+    Some((workspace_id, machine_id))
+}
+
+pub fn validate_key_id(key_id: &str) -> Result<(), ArlogError> {
+    if key_id.len() != KEY_ID_HEX_LEN || !is_lowercase_hex(key_id) {
+        return Err(ArlogError::InvalidInput {
+            field: "key_id",
+            reason: "must be a 16-character lowercase hexadecimal key fingerprint",
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_machine_label(label: &str) -> Result<(), ArlogError> {
+    if label.trim().is_empty()
+        || label.len() > MAX_MACHINE_LABEL_BYTES
+        || label.chars().any(char::is_control)
+        || contains_bidi_char(label)
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "label",
+            reason: "must be non-blank, <= 128 bytes, without control or BiDi characters",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_task_handoff_budget(max_bytes: usize) -> Result<(), ArlogError> {
     if (MIN_TASK_HANDOFF_BYTES..=MAX_TASK_HANDOFF_BYTES).contains(&max_bytes) {
         Ok(())
@@ -84,13 +201,15 @@ pub fn validate_task_handoff_budget(max_bytes: usize) -> Result<(), ArlogError> 
     }
 }
 
+pub fn is_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn contains_bidi_char(value: &str) -> bool {
-    value.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-    })
+    value.chars().any(is_bidi_char)
 }
 
 pub fn validate_actor_input(actor: &str) -> Result<(), ArlogError> {

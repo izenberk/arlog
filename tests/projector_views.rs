@@ -24,6 +24,8 @@ fn make_event(seq: u64, branch: &str, actor: &str, detail: EventDetail) -> Event
         branch: branch.to_owned(),
         actor: actor.to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: if seq <= 1 {
             "GENESIS".to_owned()
         } else {
@@ -41,6 +43,8 @@ fn task_record(status: TaskStatus) -> TaskRecord {
         latest_proof_stage: None,
         latest_proof_verified: false,
         latest_proof_git: None,
+        latest_proof_env: None,
+        latest_proof_machine_id: None,
         latest_rationale_seq: None,
         latest_rationale_summary: None,
         modified_files: Vec::new(),
@@ -251,6 +255,7 @@ fn o3_halted_branch_banner_survives_saturation() {
                     output_bytes: None,
                     output_blake3: None,
                     git_state: None,
+                    env_fingerprint: None,
                 },
             )
         })
@@ -312,6 +317,7 @@ fn o4_anti_spoofing_sanitization_all_views() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
     );
 
@@ -412,6 +418,7 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 output_bytes: None,
                 output_blake3: None,
                 git_state: None,
+                env_fingerprint: None,
             },
         ),
         make_event(
@@ -576,6 +583,7 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                     output_bytes: None,
                     output_blake3: None,
                     git_state: None,
+                    env_fingerprint: None,
                 },
             )
         })
@@ -846,6 +854,7 @@ fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
     );
 
@@ -1337,6 +1346,7 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 output_bytes: None,
                 output_blake3: None,
                 git_state: None,
+                env_fingerprint: None,
             },
         ),
         make_event(
@@ -1354,6 +1364,7 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 output_bytes: Some(10_240),
                 output_blake3: Some(fake_digest.clone()),
                 git_state: None,
+                env_fingerprint: None,
             },
         ),
         make_event(

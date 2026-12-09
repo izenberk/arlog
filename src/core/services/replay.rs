@@ -1,6 +1,122 @@
-use crate::core::domain::{Event, GENESIS_HASH, SessionState, validate_branch_name};
-use crate::core::ports::Hasher;
+use crate::core::domain::{
+    AttestationStatus, Event, EventDetail, GENESIS_HASH, MachineRegistry, SecurityViolation,
+    SessionState, validate_branch_name,
+};
+use crate::core::ports::{Hasher, SignatureVerifier};
 use crate::error::ArlogError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttestationVerificationSummary {
+    pub verified_signed: u64,
+    pub unsigned_legacy: u64,
+}
+
+pub fn is_exempt_unsigned_recovery_event(ev: &Event) -> bool {
+    matches!(
+        &ev.detail,
+        EventDetail::SecurityAudit {
+            violation_type: SecurityViolation::TornTailRecovered,
+            ..
+        }
+    )
+}
+
+pub fn verify_event_attestations<V: SignatureVerifier>(
+    branch: &str,
+    events: &[Event],
+    registry: Option<&MachineRegistry>,
+    verifier: &V,
+) -> Result<AttestationVerificationSummary, ArlogError> {
+    let (summary, _seen_signed) =
+        verify_event_attestations_monotonic(branch, events, registry, verifier, false)?;
+    Ok(summary)
+}
+
+/// Verifies event attestations along a causal chain while enforcing monotonic attestation:
+/// once any signed event has been observed (`prior_signed` or earlier in `events`),
+/// subsequent unsigned non-`TornTailRecovered` events fail closed with
+/// `SignatureVerificationFailed` (preventing unsigned legacy event smuggling).
+pub fn verify_event_attestations_monotonic<V: SignatureVerifier>(
+    branch: &str,
+    events: &[Event],
+    registry: Option<&MachineRegistry>,
+    verifier: &V,
+    prior_signed: bool,
+) -> Result<(AttestationVerificationSummary, bool), ArlogError> {
+    validate_branch_name(branch)?;
+    let mut summary = AttestationVerificationSummary::default();
+    let mut seen_signed = prior_signed;
+    for ev in events {
+        if ev.attestation.is_none() {
+            if let Some(mid) = &ev.machine_id {
+                return Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(ev.seq),
+                    machine_id: mid.clone(),
+                    reason: "signature stripped: event carries machine_id without attestation"
+                        .to_owned(),
+                });
+            }
+            if seen_signed && !is_exempt_unsigned_recovery_event(ev) {
+                return Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(ev.seq),
+                    machine_id: String::new(),
+                    reason: "unsigned event cannot appear after signed events on an attested chain"
+                        .to_owned(),
+                });
+            }
+            summary.unsigned_legacy = summary.unsigned_legacy.saturating_add(1);
+            continue;
+        }
+        let Some(reg) = registry else {
+            return Err(ArlogError::SignatureVerificationFailed {
+                seq: Some(ev.seq),
+                machine_id: ev.machine_id.clone().unwrap_or_default(),
+                reason: "attested event present but workspace has no .arlog/machines.json registry"
+                    .to_owned(),
+            });
+        };
+        match verifier.verify_event_attestation(ev, reg)? {
+            AttestationStatus::UnsignedLegacy => {
+                if seen_signed && !is_exempt_unsigned_recovery_event(ev) {
+                    return Err(ArlogError::SignatureVerificationFailed {
+                        seq: Some(ev.seq),
+                        machine_id: String::new(),
+                        reason:
+                            "unsigned event cannot appear after signed events on an attested chain"
+                                .to_owned(),
+                    });
+                }
+                summary.unsigned_legacy = summary.unsigned_legacy.saturating_add(1);
+            }
+            AttestationStatus::Verified { .. } => {
+                seen_signed = true;
+                summary.verified_signed = summary.verified_signed.saturating_add(1);
+            }
+            AttestationStatus::Invalid { machine_id, reason } => {
+                return Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(ev.seq),
+                    machine_id,
+                    reason,
+                });
+            }
+            AttestationStatus::UntrustedMachine { machine_id } => {
+                return Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(ev.seq),
+                    machine_id,
+                    reason: "machine is not enrolled in .arlog/machines.json".to_owned(),
+                });
+            }
+            AttestationStatus::RevokedMachine { machine_id } => {
+                return Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(ev.seq),
+                    machine_id,
+                    reason: "machine has been revoked in .arlog/machines.json".to_owned(),
+                });
+            }
+        }
+    }
+    Ok((summary, seen_signed))
+}
 
 pub fn verify_event_chain<H: Hasher>(
     branch: &str,

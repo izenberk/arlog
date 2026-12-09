@@ -1,23 +1,43 @@
-use crate::core::domain::MAX_EVENT_BYTES;
+use crate::core::domain::{EnvFingerprint, MAX_EVENT_BYTES};
+use crate::core::ports::Redactor;
+use zeroize::Zeroizing;
 
 pub mod command;
 pub mod diagnostics;
 pub mod query;
 pub mod replay;
 pub mod session;
+pub mod sync_planner;
 
 pub use command::CommandService;
 pub use diagnostics::{
     AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
     AuditTaskSummary, EventFilter, EventKind, EventTypeStat, HandoffBudgetStat, LedgerStats,
     ProofDetail, ProofDetailRequest, ProofStats, RiskFlagCode, RiskSeverity, SessionMdStat,
-    TAIL_CSV_HEADER, TaskStats, build_audit_digest, compute_ledger_stats, event_task_name,
-    extract_proof_detail, filter_recent_events, format_csv_field, format_event_csv_row,
-    neutralize_spreadsheet_cell, parse_proof_stage_filter,
+    TAIL_CSV_HEADER, TaskStats, build_audit_digest, build_audit_digest_with_attestation,
+    build_audit_digest_with_context, compute_ledger_stats, event_task_name, extract_proof_detail,
+    filter_recent_events, format_csv_field, format_event_csv_row, neutralize_spreadsheet_cell,
+    parse_proof_stage_filter,
 };
 pub use query::QueryService;
-pub use replay::{replay_state_until, verify_event_chain};
-pub use session::{RolloverPlan, plan_session_rollover};
+pub use replay::{
+    AttestationVerificationSummary, replay_state_until, verify_event_attestations,
+    verify_event_chain,
+};
+pub use session::{RolloverPlan, plan_session_rollover, plan_session_rollover_with_signer};
+pub use sync_planner::{
+    apply_plan_to_snapshot, derive_autofork_branch_name, plan_sync_import, rebuild_session_state,
+};
+
+/// Canonically redacts `EnvFingerprint::toolchain` via `Redactor` and re-clamps bounds so
+/// proof capture, local-env checks, audit digest, and projections always produce identical values.
+pub fn sanitize_env_fingerprint<R: Redactor>(fp: &mut EnvFingerprint, redactor: &R) {
+    if let Some(raw_tc) = fp.toolchain.take() {
+        let sanitized = redactor.sanitize_text(Zeroizing::new(raw_tc));
+        fp.toolchain = Some(sanitized);
+    }
+    fp.clamp_toolchain_to_bounds();
+}
 
 pub const DEFAULT_GOAL_ACTOR: &str = "dev";
 pub const MAX_RECENT_EVENTS_LIMIT: usize = 1_000;

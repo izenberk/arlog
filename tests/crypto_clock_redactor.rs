@@ -23,6 +23,8 @@ fn sample_event() -> Event {
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail: EventDetail::Intent {
@@ -314,6 +316,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         output_bytes: None,
         output_blake3: None,
         git_state: None,
+        env_fingerprint: None,
     };
     redactor.sanitize_payload(&mut proof);
     assert_eq!(
@@ -329,6 +332,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         }
     );
 

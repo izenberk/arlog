@@ -50,6 +50,8 @@ fn append_intent(
             branch: tx.branch().to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -393,6 +395,8 @@ fn o7_cow_fork_ancestry_isolation_and_cycle_guard() {
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(3),
         anchor_hash: ev3.hash,
+        relocated_from_branch: None,
+        relocated_through_seq: None,
     };
     let fork_state = SessionState::from_fork(&fork_meta, &base_at_3).expect("fork state");
     store
@@ -562,6 +566,8 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -589,6 +595,8 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: "wrong-prev-hash".to_owned(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -616,6 +624,8 @@ fn rt_crit1_append_event_rejects_mismatched_line_seq_or_hash() {
             branch: DEFAULT_BRANCH.to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: ev1.hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -743,6 +753,8 @@ fn rt_high4_create_fork_validates_parent_anchor_and_leaves_no_orphan() {
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(1),
         anchor_hash: "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+        relocated_from_branch: None,
+        relocated_through_seq: None,
     };
     let bad_state = SessionState::from_fork(&bad_meta, &state1).expect("from_fork");
     let err = store

@@ -3,6 +3,7 @@ pub mod outbound;
 
 pub use inbound::{CommandPort, QueryPort};
 pub use outbound::{
-    Clock, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider, Projector, ProofRunner,
-    Redactor, WorkspaceStateProvider,
+    Clock, EnvironmentProvider, EventSigner, Hasher, LedgerStore, LedgerWriteTx,
+    NoopEnvironmentProvider, NoopEventSigner, NoopSignatureVerifier, NoopWorkspaceStateProvider,
+    Projector, ProofRunner, Redactor, SignatureVerifier, SyncTransport, WorkspaceStateProvider,
 };

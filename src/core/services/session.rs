@@ -5,7 +5,7 @@ use crate::core::domain::{
     SCHEMA_VERSION_V1, SessionState, TaskStatus, VERIFIER_ACTOR, validate_identifier,
     validate_session_id,
 };
-use crate::core::ports::{Clock, Hasher};
+use crate::core::ports::{Clock, EventSigner, Hasher, NoopEventSigner};
 use crate::error::ArlogError;
 
 const CARRYOVER_RATIONALE_BUDGET: usize = MAX_EVENT_BYTES - 4_096;
@@ -33,6 +33,30 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
     clock: &C,
     hasher: &H,
 ) -> Result<RolloverPlan, ArlogError> {
+    plan_session_rollover_with_signer(
+        source_state,
+        source_events,
+        new_session_id,
+        carry_open,
+        actor,
+        clock,
+        hasher,
+        &NoopEventSigner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_session_rollover_with_signer<C: Clock, H: Hasher, A: EventSigner>(
+    source_state: &SessionState,
+    source_events: &[Event],
+    new_session_id: &str,
+    carry_open: bool,
+    actor: &str,
+    clock: &C,
+    hasher: &H,
+    signer: &A,
+) -> Result<RolloverPlan, ArlogError> {
+    signer.check_ready()?;
     validate_session_id(new_session_id)?;
     if actor.trim().is_empty() {
         return Err(ArlogError::InvalidInput {
@@ -99,11 +123,14 @@ pub fn plan_session_rollover<C: Clock, H: Hasher>(
             branch: DEFAULT_BRANCH.to_owned(),
             actor: actor.to_owned(),
             model_id: None,
+            machine_id: signer.machine_id().map(str::to_owned),
+            attestation: None,
             prev_hash: final_state.last_hash.clone(),
             hash: String::new(),
             detail,
         };
         ev.hash = hasher.compute_event_hash(&ev)?;
+        ev.attestation = signer.sign_event(&ev)?;
         ev.validate_envelope()?;
         let serialized = serde_json::to_vec(&ev).map_err(|source| ArlogError::Serialization {
             context: "serialize rollover carryover event",

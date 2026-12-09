@@ -1,6 +1,9 @@
 mod digest;
 mod porcelain;
 mod process;
+pub mod sync_transport;
+
+pub use sync_transport::{GitRefSyncTransport, redact_credentials_in_text, redact_remote_url};
 
 use std::path::{Path, PathBuf};
 
@@ -116,6 +119,16 @@ impl GitWorkspaceStateProvider {
                 } else {
                     Ok(None)
                 }
+            }
+            Err(GitRunError::TimedOut { timeout_secs }) => {
+                Err(ArlogError::WorkspaceStateUnavailable {
+                    reason: format!("git probe exceeded timeout of {timeout_secs}s"),
+                })
+            }
+            Err(GitRunError::StdoutOverflow { max_bytes }) => {
+                Err(ArlogError::WorkspaceStateUnavailable {
+                    reason: format!("git stdout exceeded limit of {max_bytes} bytes"),
+                })
             }
             Err(GitRunError::Unavailable(reason)) => {
                 Err(ArlogError::WorkspaceStateUnavailable { reason })
@@ -267,6 +280,12 @@ fn git_err_to_unavailable(err: GitRunError) -> ArlogError {
     match err {
         GitRunError::BinaryNotFound => ArlogError::WorkspaceStateUnavailable {
             reason: "git binary is unavailable".to_owned(),
+        },
+        GitRunError::TimedOut { timeout_secs } => ArlogError::WorkspaceStateUnavailable {
+            reason: format!("git probe exceeded timeout of {timeout_secs}s"),
+        },
+        GitRunError::StdoutOverflow { max_bytes } => ArlogError::WorkspaceStateUnavailable {
+            reason: format!("git stdout exceeded limit of {max_bytes} bytes"),
         },
         GitRunError::Unavailable(reason) => ArlogError::WorkspaceStateUnavailable { reason },
     }

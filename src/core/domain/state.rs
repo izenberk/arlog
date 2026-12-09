@@ -14,10 +14,14 @@ use crate::core::domain::bounds::{
     validate_identifier,
 };
 use crate::core::domain::event::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, ProofStage,
-    SecurityViolation, TaskStatus, UntrackedPolicy,
+    A2HIntent, AuthorityTier, CompletionEvidence, EnvFingerprint, Event, GitStateBinding,
+    ProofStage, SecurityViolation, TaskStatus, UntrackedPolicy,
 };
 use crate::error::ArlogError;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 const FORBIDDEN_SHELL_WRAPPERS: &[&str] = &[
     "sh",
@@ -143,6 +147,27 @@ pub struct TaskClaim {
     pub actor: String,
     pub session_id: String,
     pub claimed_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+}
+
+impl TaskClaim {
+    pub fn display_holder(&self) -> String {
+        match &self.machine_id {
+            Some(mid) => format!("{}@{mid}", self.actor),
+            None => self.actor.clone(),
+        }
+    }
+
+    pub fn is_held_by(&self, actor: &str, caller_machine_id: Option<&str>) -> bool {
+        if self.actor != actor {
+            return false;
+        }
+        match &self.machine_id {
+            Some(holder_mid) => caller_machine_id == Some(holder_mid.as_str()),
+            None => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +214,10 @@ pub struct TaskRecord {
     pub latest_proof_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_proof_git: Option<GitStateBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_proof_env: Option<EnvFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_proof_machine_id: Option<String>,
     pub latest_rationale_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_rationale_summary: Option<String>,
@@ -284,6 +313,94 @@ pub struct BranchMeta {
     pub parent_branch: Option<String>,
     pub fork_seq: Option<u64>,
     pub anchor_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocated_from_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocated_through_seq: Option<u64>,
+}
+
+impl BranchMeta {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        crate::core::domain::bounds::validate_session_id(&self.session_id)?;
+        if let Some(parent_session) = &self.parent_session {
+            crate::core::domain::bounds::validate_session_id(parent_session)?;
+            if parent_session == &self.session_id {
+                return Err(ArlogError::InvalidInput {
+                    field: "parent_session",
+                    reason: "session cannot be its own parent_session",
+                });
+            }
+        }
+        validate_branch_name(&self.branch)?;
+        validate_identifier("anchor_hash", &self.anchor_hash)?;
+        match (&self.parent_branch, self.fork_seq) {
+            (Some(parent), Some(f_seq)) => {
+                validate_branch_name(parent)?;
+                if parent == &self.branch {
+                    return Err(ArlogError::InvalidInput {
+                        field: "parent_branch",
+                        reason: "branch cannot be its own parent",
+                    });
+                }
+                if f_seq == 0 {
+                    return Err(ArlogError::InvalidInput {
+                        field: "fork_seq",
+                        reason: "must be >= 1 when parent_branch is set",
+                    });
+                }
+            }
+            (None, None) => {
+                if self.anchor_hash != GENESIS_HASH {
+                    return Err(ArlogError::InvalidInput {
+                        field: "anchor_hash",
+                        reason: "root branch anchor_hash must be GENESIS",
+                    });
+                }
+            }
+            _ => {
+                return Err(ArlogError::InvalidInput {
+                    field: "parent_branch",
+                    reason: "parent_branch and fork_seq must either both be set or both be null",
+                });
+            }
+        }
+        match (&self.relocated_from_branch, self.relocated_through_seq) {
+            (Some(orig), Some(through)) => {
+                validate_branch_name(orig)?;
+                if orig == &self.branch {
+                    return Err(ArlogError::InvalidInput {
+                        field: "relocated_from_branch",
+                        reason: "relocated_from_branch must differ from branch",
+                    });
+                }
+                let min_through = self.fork_seq.unwrap_or(0).saturating_add(1);
+                if through < min_through {
+                    return Err(ArlogError::InvalidInput {
+                        field: "relocated_through_seq",
+                        reason: "must be strictly greater than fork_seq (and >= 1)",
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(ArlogError::InvalidInput {
+                    field: "relocated_from_branch",
+                    reason: "relocated_from_branch and relocated_through_seq must either both be set or both be null",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn expected_event_branch(&self, seq: u64) -> &str {
+        if let (Some(orig), Some(through)) =
+            (&self.relocated_from_branch, self.relocated_through_seq)
+            && seq <= through
+        {
+            return orig.as_str();
+        }
+        self.branch.as_str()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +445,8 @@ pub struct Config {
     pub display_tz: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_untracked_policy: Option<UntrackedPolicy>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_local_env_proof: bool,
 }
 
 impl Default for Config {
@@ -342,6 +461,7 @@ impl Default for Config {
             log_rotation_bytes: LOG_ROTATION_BYTES,
             display_tz: None,
             git_untracked_policy: None,
+            require_local_env_proof: false,
         }
     }
 }

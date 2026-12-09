@@ -328,6 +328,8 @@ impl LedgerStore for MemStore {
                     parent_branch: None,
                     fork_seq: None,
                     anchor_hash: "GENESIS".to_owned(),
+                    relocated_from_branch: None,
+                    relocated_through_seq: None,
                 },
                 state: SessionState::new_root(sid, "main"),
                 events: Vec::new(),
@@ -1034,6 +1036,7 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::ProofFailed,

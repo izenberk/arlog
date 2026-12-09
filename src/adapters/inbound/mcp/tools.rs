@@ -845,17 +845,39 @@ fn handle_verify_chain(
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
 
-    match rt.query.verify_chain(branch) {
-        Ok(verified_events) => encode_json_result(
-            &json!({
-                "branch": branch,
-                "verified": true,
-                "verified_events": verified_events,
-            }),
-            "serialize verify chain result",
-        ),
-        Err(err) => ToolDispatchOutcome::ToolError(err),
-    }
+    let verified_events = match rt.query.verify_chain(branch) {
+        Ok(n) => n,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+    let registry = match rt.store.load_machine_registry() {
+        Ok(reg) => reg,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+    let att = match rt.query.verify_attestations(
+        branch,
+        registry.as_ref(),
+        &crate::adapters::outbound::Ed25519SignatureVerifier,
+    ) {
+        Ok(a) => a,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+
+    let payload = if att.verified_signed > 0 {
+        json!({
+            "branch": branch,
+            "verified": true,
+            "verified_events": verified_events,
+            "signed_events": att.verified_signed,
+            "legacy_events": att.unsigned_legacy,
+        })
+    } else {
+        json!({
+            "branch": branch,
+            "verified": true,
+            "verified_events": verified_events,
+        })
+    };
+    encode_json_result(&payload, "serialize verify chain result")
 }
 
 fn handle_get_branch_state(
@@ -908,7 +930,18 @@ fn handle_get_audit_digest(
         since_seq: args.since_seq,
         max_chars: args.max_chars.unwrap_or(DEFAULT_AUDIT_DIGEST_MAX_CHARS),
     };
-    match rt.query.get_audit_digest(branch, &req) {
+    let registry = match rt.store.load_machine_registry() {
+        Ok(reg) => reg,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+    let local_env = rt.local_env();
+    match rt.query.get_audit_digest_with_context(
+        branch,
+        registry.as_ref(),
+        &crate::adapters::outbound::Ed25519SignatureVerifier,
+        local_env.as_ref(),
+        &req,
+    ) {
         Ok(output) => ToolDispatchOutcome::Ok(output.serialized_json),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }

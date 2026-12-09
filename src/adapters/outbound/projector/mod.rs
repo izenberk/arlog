@@ -10,8 +10,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
 use crate::core::domain::{
-    A2HIntent, AuthorityTier, CompletionEvidence, Event, GitStateBinding, PendingHumanGate,
-    ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
+    A2HIntent, AuthorityTier, CompletionEvidence, EnvFingerprint, Event, GitStateBinding,
+    PendingHumanGate, ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
 };
 use crate::core::ports::Projector;
 use crate::error::ArlogError;
@@ -39,22 +39,34 @@ pub enum MarkdownProofMode {
     Omit,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct TextProjector {
     display_tz_offset_secs: i32,
+    local_env: Option<EnvFingerprint>,
 }
 
 impl TextProjector {
     pub const fn new() -> Self {
         Self {
             display_tz_offset_secs: 0,
+            local_env: None,
         }
     }
 
     pub const fn with_tz_offset_secs(offset_secs: i32) -> Self {
         Self {
             display_tz_offset_secs: offset_secs,
+            local_env: None,
         }
+    }
+
+    pub fn with_local_env(mut self, local_env: Option<EnvFingerprint>) -> Self {
+        self.local_env = local_env;
+        self
+    }
+
+    pub fn local_env(&self) -> Option<&EnvFingerprint> {
+        self.local_env.as_ref()
     }
 
     pub const fn tz_offset_secs(&self) -> i32 {
@@ -70,7 +82,7 @@ impl TextProjector {
         state: &SessionState,
         show_all_completed: bool,
     ) -> String {
-        dashboard::render_dashboard(state, show_all_completed)
+        dashboard::render_dashboard(state, show_all_completed, self.local_env.as_ref())
     }
 
     pub fn to_markdown_with_mode(
@@ -79,7 +91,13 @@ impl TextProjector {
         events: &[Event],
         mode: MarkdownProofMode,
     ) -> String {
-        markdown::render_markdown_session(state, events, self.display_tz_offset_secs, mode)
+        markdown::render_markdown_session(
+            state,
+            events,
+            self.display_tz_offset_secs,
+            mode,
+            self.local_env.as_ref(),
+        )
     }
 
     /// Renders a single ANSI/control-sanitized one-line event summary suitable for `arlog tail`.
@@ -177,6 +195,7 @@ impl TextProjector {
                 verified_by_os,
                 duration_ms,
                 git_state,
+                env_fingerprint,
                 ..
             } => {
                 let dur = duration_ms
@@ -186,10 +205,21 @@ impl TextProjector {
                     .as_ref()
                     .map(|g| format!(" git={}", format_git_binding_token(g)))
                     .unwrap_or_default();
+                let env_part = env_fingerprint
+                    .as_ref()
+                    .map(|fp| {
+                        let mismatch = if self.local_env.as_ref().is_some_and(|local| local != fp) {
+                            " [CROSS-ENV MISMATCH]"
+                        } else {
+                            ""
+                        };
+                        format!(" env={}{mismatch}", format_env_fingerprint_token(fp))
+                    })
+                    .unwrap_or_default();
                 (
                     "PROOF",
                     format!(
-                        "task={} stage={} verified={} exit={}{dur}{git} cmd={}",
+                        "task={} stage={} verified={} exit={}{dur}{git}{env_part} cmd={}",
                         sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES),
                         proof_stage_str(*stage),
                         verified_by_os,
@@ -316,7 +346,12 @@ impl Projector for TextProjector {
     }
 
     fn to_compact_handoff(&self, state: &SessionState, delta: &[Event]) -> String {
-        handoff::render_compact_handoff(state, delta, self.display_tz_offset_secs)
+        handoff::render_compact_handoff(
+            state,
+            delta,
+            self.display_tz_offset_secs,
+            self.local_env.as_ref(),
+        )
     }
 
     fn to_task_handoff(
@@ -325,7 +360,7 @@ impl Projector for TextProjector {
         task: &str,
         max_bytes: usize,
     ) -> Result<String, ArlogError> {
-        task_handoff::render_task_handoff(state, task, max_bytes)
+        task_handoff::render_task_handoff(state, task, max_bytes, self.local_env.as_ref())
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {
@@ -564,6 +599,10 @@ pub(crate) fn sorted_pending_gates(state: &SessionState) -> Vec<&PendingHumanGat
             .then_with(|| a.request_id.cmp(&b.request_id)),
     });
     gates
+}
+
+pub(crate) fn format_env_fingerprint_token(fp: &EnvFingerprint) -> String {
+    sanitize::sanitize_single_line(&fp.display_token(), MAX_SINGLE_LINE_BYTES)
 }
 
 pub(crate) fn format_git_binding_token(binding: &GitStateBinding) -> String {

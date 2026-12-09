@@ -2,16 +2,149 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
-    MAX_ARTIFACT_PATH_BYTES, MAX_FILE_DIFF_PATHS, MAX_HUMAN_OPTIONS, MAX_ID_BYTES,
-    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS, MAX_RECLAIM_REASON_BYTES,
-    MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_CONTEXT_FILES, MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1,
-    contains_bidi_char, is_lowercase_hex, validate_branch_name, validate_context_path,
-    validate_identifier, validate_model_id,
+    ATTESTATION_ALG_ED25519, MAX_ARTIFACT_PATH_BYTES, MAX_ENV_ARCH_BYTES,
+    MAX_ENV_FINGERPRINT_BYTES, MAX_ENV_OS_BYTES, MAX_ENV_TOOLCHAIN_BYTES, MAX_FILE_DIFF_PATHS,
+    MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS,
+    MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_CONTEXT_FILES,
+    MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char, is_bidi_char, is_lowercase_hex,
+    validate_branch_name, validate_context_path, validate_env_token, validate_identifier,
+    validate_key_id, validate_machine_id, validate_model_id,
 };
+use crate::core::domain::machine::is_canonical_b64url_64;
 use crate::error::ArlogError;
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Bounded execution environment fingerprint recorded on OS-verified proofs (`<= 512` B JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvFingerprint {
+    pub os: String,
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
+}
+
+impl EnvFingerprint {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        validate_env_token("env_fingerprint.os", &self.os, MAX_ENV_OS_BYTES)?;
+        validate_env_token("env_fingerprint.arch", &self.arch, MAX_ENV_ARCH_BYTES)?;
+        if let Some(tc) = &self.toolchain
+            && (tc.trim().is_empty()
+                || tc != tc.trim()
+                || tc.len() > MAX_ENV_TOOLCHAIN_BYTES
+                || tc.chars().any(char::is_control)
+                || contains_bidi_char(tc)
+                || tc.contains('\u{FEFF}'))
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "env_fingerprint.toolchain",
+                reason: "must be non-blank, trimmed, <= 256 bytes, without control, BiDi, or BOM characters",
+            });
+        }
+        let serialized = serde_json::to_vec(self).map_err(|source| ArlogError::Serialization {
+            context: "validate env_fingerprint size",
+            source,
+        })?;
+        if serialized.len() > MAX_ENV_FINGERPRINT_BYTES {
+            return Err(ArlogError::InvalidInput {
+                field: "env_fingerprint",
+                reason: "serialized environment fingerprint exceeds maximum of 512 bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// Re-sanitizes and clamps `toolchain` to `<= MAX_ENV_TOOLCHAIN_BYTES` and ensures the
+    /// serialized `EnvFingerprint` JSON fits within `<= MAX_ENV_FINGERPRINT_BYTES`, degrading
+    /// `toolchain` to `None` if it becomes empty or cannot fit.
+    pub fn clamp_toolchain_to_bounds(&mut self) {
+        let Some(raw) = self.toolchain.take() else {
+            return;
+        };
+        let mut clean = String::with_capacity(raw.len().min(MAX_ENV_TOOLCHAIN_BYTES));
+        let mut prev_space = false;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !clean.is_empty() && !prev_space {
+                    if clean.len().saturating_add(1) > MAX_ENV_TOOLCHAIN_BYTES {
+                        break;
+                    }
+                    clean.push(' ');
+                    prev_space = true;
+                }
+                continue;
+            }
+            if ch.is_control() || is_bidi_char(ch) || ch == '\u{FEFF}' {
+                continue;
+            }
+            prev_space = false;
+            if clean.len().saturating_add(ch.len_utf8()) > MAX_ENV_TOOLCHAIN_BYTES {
+                break;
+            }
+            clean.push(ch);
+        }
+        let mut candidate = clean.trim().to_owned();
+        while !candidate.is_empty() {
+            self.toolchain = Some(candidate.clone());
+            if serde_json::to_vec(self).is_ok_and(|b| b.len() <= MAX_ENV_FINGERPRINT_BYTES) {
+                return;
+            }
+            let mut end = candidate.len().saturating_sub(1);
+            while end > 0 && !candidate.is_char_boundary(end) {
+                end -= 1;
+            }
+            candidate.truncate(end);
+            let trimmed = candidate.trim_end().to_owned();
+            candidate = trimmed;
+        }
+        self.toolchain = None;
+    }
+
+    pub fn display_token(&self) -> String {
+        match &self.toolchain {
+            Some(tc) => format!("{}/{} ({tc})", self.os, self.arch),
+            None => format!("{}/{}", self.os, self.arch),
+        }
+    }
+
+    pub fn zeroize_sensitive(&mut self) {
+        self.os.zeroize();
+        self.arch.zeroize();
+        if let Some(tc) = &mut self.toolchain {
+            tc.zeroize();
+        }
+    }
+}
+
+/// Canonical base64url (no padding) length of a 64-byte Ed25519 signature.
+pub const ED25519_SIG_B64_LEN: usize = 86;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventAttestation {
+    pub alg: String,
+    pub key_id: String,
+    pub signature: String,
+}
+
+impl EventAttestation {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        if self.alg != ATTESTATION_ALG_ED25519 {
+            return Err(ArlogError::InvalidInput {
+                field: "attestation.alg",
+                reason: "unsupported attestation algorithm (expected `ed25519`)",
+            });
+        }
+        validate_key_id(&self.key_id)?;
+        if !is_canonical_b64url_64(&self.signature) {
+            return Err(ArlogError::InvalidInput {
+                field: "attestation.signature",
+                reason: "must be a canonical 86-character base64url (no-pad) 64-byte Ed25519 signature",
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +158,10 @@ pub struct Event {
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<EventAttestation>,
     pub prev_hash: String,
     pub hash: String,
     #[serde(flatten)]
@@ -78,6 +215,8 @@ pub enum EventDetail {
         output_blake3: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git_state: Option<GitStateBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_fingerprint: Option<EnvFingerprint>,
     },
     StateUpdate {
         task: String,
@@ -330,6 +469,24 @@ impl Event {
         if let Some(model_id) = &self.model_id {
             validate_model_id(model_id)?;
         }
+        if let Some(machine_id) = &self.machine_id {
+            validate_machine_id(machine_id)?;
+            if self.attestation.is_none() {
+                return Err(ArlogError::InvalidInput {
+                    field: "attestation",
+                    reason: "event with machine_id must include cryptographic attestation",
+                });
+            }
+        }
+        if let Some(att) = &self.attestation {
+            if self.machine_id.is_none() {
+                return Err(ArlogError::InvalidInput {
+                    field: "machine_id",
+                    reason: "attested event must specify machine_id",
+                });
+            }
+            att.validate()?;
+        }
         validate_identifier("prev_hash", &self.prev_hash)?;
         if self.hash.len() > MAX_ID_BYTES || self.hash.chars().any(char::is_control) {
             return Err(ArlogError::InvalidInput {
@@ -415,6 +572,7 @@ impl EventDetail {
                 output_snippet,
                 output_blake3,
                 git_state,
+                env_fingerprint,
                 ..
             } => {
                 validate_identifier("task", task)?;
@@ -434,6 +592,9 @@ impl EventDetail {
                 }
                 if let Some(binding) = git_state {
                     binding.validate()?;
+                }
+                if let Some(fp) = env_fingerprint {
+                    fp.validate()?;
                 }
                 Ok(())
             }
@@ -662,11 +823,15 @@ impl EventDetail {
                 task,
                 cmd,
                 output_snippet,
+                env_fingerprint,
                 ..
             } => {
                 task.zeroize();
                 cmd.zeroize();
                 output_snippet.zeroize();
+                if let Some(fp) = env_fingerprint {
+                    fp.zeroize_sensitive();
+                }
             }
             Self::StateUpdate {
                 task,

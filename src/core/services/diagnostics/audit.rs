@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::core::domain::{
-    AUDIT_HIGH_RETRY_THRESHOLD, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS, Event,
-    EventDetail, GitStateBinding, MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS,
-    MIN_AUDIT_DIGEST_MAX_CHARS, ProofStage, SecurityViolation, SessionState, TaskRecord,
-    TaskStatus, VERIFIER_ACTOR, truncate_utf8_summary, validate_identifier,
+    AUDIT_HIGH_RETRY_THRESHOLD, AttestationStatus, CompletionEvidence,
+    DEFAULT_AUDIT_DIGEST_MAX_CHARS, EnvFingerprint, Event, EventDetail, GitStateBinding,
+    MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
+    MachineRegistry, ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
+    VERIFIER_ACTOR, truncate_utf8_summary, validate_identifier,
 };
-use crate::core::ports::Hasher;
+use crate::core::ports::{Hasher, NoopSignatureVerifier, SignatureVerifier};
 use crate::core::services::replay::verify_event_chain;
 use crate::error::ArlogError;
 
@@ -50,6 +51,7 @@ pub enum RiskSeverity {
 pub enum RiskFlagCode {
     BranchHalted,
     ChainIntegrityFailed,
+    UntrustedMachineSignature,
     UnverifiedProof,
     WaiverCompletion,
     ProofMutatedWorkspace,
@@ -60,6 +62,7 @@ pub enum RiskFlagCode {
     ForcedClaimReclaim,
     FailedProofUnrecovered,
     HighRetryLoop,
+    CrossEnvProofMismatch,
     ProofDirtyTree,
     ProofNonGit,
     StaleOpenTask,
@@ -154,6 +157,29 @@ pub fn build_audit_digest<H: Hasher>(
     hasher: &H,
     req: &AuditDigestRequest,
 ) -> Result<AuditDigestOutput, ArlogError> {
+    build_audit_digest_with_attestation(state, events, hasher, None, &NoopSignatureVerifier, req)
+}
+
+pub fn build_audit_digest_with_attestation<H: Hasher, V: SignatureVerifier>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    req: &AuditDigestRequest,
+) -> Result<AuditDigestOutput, ArlogError> {
+    build_audit_digest_with_context(state, events, hasher, registry, sig_verifier, None, req)
+}
+
+pub fn build_audit_digest_with_context<H: Hasher, V: SignatureVerifier>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    local_env: Option<&EnvFingerprint>,
+    req: &AuditDigestRequest,
+) -> Result<AuditDigestOutput, ArlogError> {
     if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&req.max_chars) {
         return Err(ArlogError::InvalidInput {
             field: "max_chars",
@@ -210,10 +236,25 @@ pub fn build_audit_digest<H: Hasher>(
         });
     }
 
-    collect_proof_flags(state, events, &scoped, &mut flags);
+    collect_attestation_flags(events, registry, sig_verifier, &mut flags);
+    collect_proof_flags(
+        state,
+        events,
+        &scoped,
+        hasher,
+        registry,
+        sig_verifier,
+        local_env,
+        &mut flags,
+    );
     collect_gate_and_security_flags(state, &scoped, req.task.as_deref(), &mut flags);
     collect_task_flags(state, events, req.task.as_deref(), &mut flags);
     collect_identity_flags(&scoped, &mut flags);
+
+    let attestation_ok = !flags
+        .iter()
+        .any(|f| f.code == RiskFlagCode::UntrustedMachineSignature);
+    let integrity_ok = integrity_ok && attestation_ok;
 
     flags.sort_by(|a, b| {
         a.severity
@@ -258,48 +299,213 @@ pub fn build_audit_digest<H: Hasher>(
     })
 }
 
-fn collect_proof_flags(
+struct GroupedAttestationFailure {
+    latest_seq: u64,
+    count: usize,
+    base_detail: String,
+    task: Option<String>,
+}
+
+fn collect_attestation_flags<V: SignatureVerifier>(
+    all_events: &[Event],
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    flags: &mut Vec<AuditRiskFlag>,
+) {
+    // Group by (failure_kind, machine_id) so hundreds of bad/revoked events cannot flood
+    // AuditDigest or evict High-severity flags during budget trimming.
+    let mut grouped: BTreeMap<(&'static str, String), GroupedAttestationFailure> = BTreeMap::new();
+
+    for ev in all_events {
+        if ev.attestation.is_none() && ev.machine_id.is_none() {
+            continue;
+        }
+        let task = event_task_name(&ev.detail).map(str::to_owned);
+        let record_failure =
+            |grouped: &mut BTreeMap<(&'static str, String), GroupedAttestationFailure>,
+             kind: &'static str,
+             mid: String,
+             detail: String,
+             seq: u64,
+             task: Option<String>| {
+                let entry =
+                    grouped
+                        .entry((kind, mid))
+                        .or_insert_with(|| GroupedAttestationFailure {
+                            latest_seq: seq,
+                            count: 0,
+                            base_detail: detail,
+                            task: task.clone(),
+                        });
+                entry.count = entry.count.saturating_add(1);
+                if seq >= entry.latest_seq {
+                    entry.latest_seq = seq;
+                    entry.task = task;
+                }
+            };
+
+        if ev.attestation.is_none() {
+            let mid = ev.machine_id.clone().unwrap_or_default();
+            let detail = format!("signature stripped from machine `{mid}` event");
+            record_failure(&mut grouped, "stripped", mid, detail, ev.seq, task);
+            continue;
+        }
+        let Some(reg) = registry else {
+            let mid = ev.machine_id.clone().unwrap_or_default();
+            record_failure(
+                &mut grouped,
+                "no_registry",
+                mid,
+                "attested event present but workspace has no .arlog/machines.json registry"
+                    .to_owned(),
+                ev.seq,
+                task,
+            );
+            continue;
+        };
+        let status = match sig_verifier.verify_event_attestation(ev, reg) {
+            Ok(s) => s,
+            Err(err) => AttestationStatus::Invalid {
+                machine_id: ev.machine_id.clone().unwrap_or_default(),
+                reason: err.to_string(),
+            },
+        };
+        match status {
+            AttestationStatus::UnsignedLegacy | AttestationStatus::Verified { .. } => {}
+            AttestationStatus::Invalid { machine_id, reason } => {
+                let detail = format!("invalid signature from machine `{machine_id}`: {reason}");
+                record_failure(&mut grouped, "invalid", machine_id, detail, ev.seq, task);
+            }
+            AttestationStatus::UntrustedMachine { machine_id } => {
+                let detail =
+                    format!("machine `{machine_id}` is not enrolled in .arlog/machines.json");
+                record_failure(&mut grouped, "untrusted", machine_id, detail, ev.seq, task);
+            }
+            AttestationStatus::RevokedMachine { machine_id } => {
+                let detail = format!("machine `{machine_id}` is revoked in .arlog/machines.json");
+                record_failure(&mut grouped, "revoked", machine_id, detail, ev.seq, task);
+            }
+        }
+    }
+
+    for (_key, item) in grouped {
+        let raw = if item.count > 1 {
+            format!(
+                "{} ({} occurrences; latest #{})",
+                item.base_detail, item.count, item.latest_seq
+            )
+        } else {
+            item.base_detail
+        };
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Critical,
+            code: RiskFlagCode::UntrustedMachineSignature,
+            task: item.task,
+            seq: Some(item.latest_seq),
+            detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                .unwrap_or_else(|| "untrusted machine signature".to_owned()),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
     state: &SessionState,
     all_events: &[Event],
     scoped: &[&Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    local_env: Option<&EnvFingerprint>,
     flags: &mut Vec<AuditRiskFlag>,
 ) {
     let mut latest_clean_green_by_task: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut latest_local_env_green_by_task: BTreeMap<&str, u64> = BTreeMap::new();
     for ev in all_events {
         if let EventDetail::Proof {
             task,
             exit_code: 0,
             stage: ProofStage::Green,
             verified_by_os: true,
-            git_state:
+            git_state,
+            env_fingerprint,
+            ..
+        } = &ev.detail
+        {
+            if matches!(
+                git_state,
                 Some(GitStateBinding::Git {
                     is_dirty: false,
                     digest_truncated: false,
                     mutated_during_proof: false,
                     ..
-                }),
-            ..
-        } = &ev.detail
-        {
-            let entry = latest_clean_green_by_task.entry(task.as_str()).or_insert(0);
-            if ev.seq > *entry {
-                *entry = ev.seq;
+                })
+            ) {
+                let entry = latest_clean_green_by_task.entry(task.as_str()).or_insert(0);
+                if ev.seq > *entry {
+                    *entry = ev.seq;
+                }
+            }
+            if let (Some(local), Some(proof_env)) = (local_env, env_fingerprint)
+                && proof_env == local
+                && !matches!(
+                    git_state,
+                    Some(GitStateBinding::Git {
+                        mutated_during_proof: true,
+                        ..
+                    }) | Some(GitStateBinding::Git {
+                        digest_truncated: true,
+                        ..
+                    })
+                )
+                && hasher.verify_event_hash(ev).is_ok_and(|ok| ok)
+            {
+                let attestation_valid =
+                    if registry.is_some() || ev.machine_id.is_some() || ev.attestation.is_some() {
+                        registry.is_some_and(|reg| {
+                            matches!(
+                                sig_verifier.verify_event_attestation(ev, reg),
+                                Ok(AttestationStatus::Verified { .. })
+                            )
+                        })
+                    } else {
+                        true
+                    };
+                if attestation_valid {
+                    let entry = latest_local_env_green_by_task
+                        .entry(task.as_str())
+                        .or_insert(0);
+                    if ev.seq > *entry {
+                        *entry = ev.seq;
+                    }
+                }
             }
         }
     }
 
     let mut grouped: BTreeMap<(RiskSeverity, RiskFlagCode, String), (u64, usize)> = BTreeMap::new();
+    let mut grouped_env_mismatch: BTreeMap<String, (u64, usize, String)> = BTreeMap::new();
 
     for ev in scoped {
         let EventDetail::Proof {
             task,
             verified_by_os,
             git_state,
+            env_fingerprint,
             ..
         } = &ev.detail
         else {
             continue;
         };
+
+        let task_rec = state.tasks.get(task.as_str());
+        let is_cited = task_rec
+            .and_then(|r| r.completion_evidence.as_ref())
+            .is_some_and(|ce| match ce {
+                CompletionEvidence::Proof { seq } => *seq == ev.seq,
+                CompletionEvidence::ProofSet { seqs } => seqs.contains(&ev.seq),
+                CompletionEvidence::HumanWaiver { .. } => false,
+            });
 
         if !verified_by_os {
             record_grouped(
@@ -310,6 +516,25 @@ fn collect_proof_flags(
                 ev.seq,
             );
         }
+
+        if let (Some(local), Some(proof_env)) = (local_env, env_fingerprint)
+            && proof_env != local
+        {
+            let superseded_by_local_green = latest_local_env_green_by_task
+                .get(task.as_str())
+                .is_some_and(|&local_seq| local_seq > ev.seq);
+            if is_cited || !superseded_by_local_green {
+                let entry = grouped_env_mismatch
+                    .entry(task.clone())
+                    .or_insert_with(|| (0, 0, String::new()));
+                entry.1 = entry.1.saturating_add(1);
+                if ev.seq >= entry.0 {
+                    entry.0 = ev.seq;
+                    entry.2 = proof_env.display_token();
+                }
+            }
+        }
+
         if let Some(binding) = git_state {
             match binding {
                 GitStateBinding::NotAGitRepo => {
@@ -337,14 +562,6 @@ fn collect_proof_flags(
                         );
                     }
                     if *digest_truncated || *is_dirty {
-                        let task_rec = state.tasks.get(task.as_str());
-                        let is_cited = task_rec
-                            .and_then(|r| r.completion_evidence.as_ref())
-                            .is_some_and(|ce| match ce {
-                                CompletionEvidence::Proof { seq } => *seq == ev.seq,
-                                CompletionEvidence::ProofSet { seqs } => seqs.contains(&ev.seq),
-                                CompletionEvidence::HumanWaiver { .. } => false,
-                            });
                         // HIGH-2: Require strict temporal superseding by a strictly newer
                         // same-task clean OS-verified GREEN proof (never downgrade a newer
                         // post-completion dirty/truncated proof based on older completion evidence).
@@ -410,6 +627,27 @@ fn collect_proof_flags(
             seq: Some(latest_seq),
             detail,
         });
+    }
+
+    if let Some(local) = local_env {
+        let local_tok = local.display_token();
+        for (task, (latest_seq, count, proof_tok)) in grouped_env_mismatch {
+            let raw = if count > 1 {
+                format!(
+                    "{count}x proof env `{proof_tok}` differs from local `{local_tok}` (latest #{latest_seq})"
+                )
+            } else {
+                format!("proof env `{proof_tok}` differs from local `{local_tok}` (#{latest_seq})")
+            };
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Medium,
+                code: RiskFlagCode::CrossEnvProofMismatch,
+                task: Some(task),
+                seq: Some(latest_seq),
+                detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                    .unwrap_or_else(|| "proof environment differs from local host".to_owned()),
+            });
+        }
     }
 }
 

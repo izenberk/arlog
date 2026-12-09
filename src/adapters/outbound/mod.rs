@@ -1,4 +1,6 @@
 pub mod clock;
+pub mod crypto;
+pub mod env;
 pub mod filestore;
 pub mod git;
 pub mod hasher;
@@ -7,8 +9,15 @@ pub mod redactor;
 pub mod verifier;
 
 pub use clock::SystemClock;
+pub use crypto::{
+    Ed25519EventSigner, Ed25519SignatureVerifier, FileKeystore, OptionalEventSigner,
+    decode_recovery_token, encode_recovery_token, resolve_keystore_dir,
+};
+pub use env::OsEnvironmentProvider;
 pub use filestore::{FileStore, HeadPointer};
-pub use git::GitWorkspaceStateProvider;
+pub use git::{
+    GitRefSyncTransport, GitWorkspaceStateProvider, redact_credentials_in_text, redact_remote_url,
+};
 pub use hasher::Blake3Hasher;
 pub use projector::{MarkdownProofMode, TextProjector};
 pub use redactor::RegexRedactor;

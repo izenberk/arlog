@@ -1,19 +1,24 @@
 use std::collections::BTreeMap;
 
 use crate::core::domain::{
-    AuthorityTier, Event, MAX_HANDOFF_BUDGET_BYTES, PendingHumanGate, RecordedDecision,
-    SaeRateWindow, SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus,
-    validate_branch_name, validate_identifier, validate_task_handoff_budget,
+    AuthorityTier, EnvFingerprint, Event, MAX_HANDOFF_BUDGET_BYTES, MachineRegistry,
+    PendingHumanGate, RecordedDecision, SaeRateWindow, SecurityViolation, SessionState,
+    TaskContextPacket, TaskDependencyStatus, validate_branch_name, validate_identifier,
+    validate_task_handoff_budget,
 };
-use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort};
+use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort, SignatureVerifier};
 use crate::error::ArlogError;
 
 use super::diagnostics::{
     AuditDigestOutput, AuditDigestRequest, EventFilter, LedgerStats, ProofDetail,
-    ProofDetailRequest, build_audit_digest, compute_ledger_stats, extract_proof_detail,
+    ProofDetailRequest, build_audit_digest, build_audit_digest_with_attestation,
+    build_audit_digest_with_context, compute_ledger_stats, extract_proof_detail,
     filter_recent_events,
 };
-use super::replay::{replay_state_until, verify_event_chain};
+use super::replay::{
+    AttestationVerificationSummary, replay_state_until, verify_event_attestations,
+    verify_event_chain,
+};
 use super::{MAX_HANDOFF_TAIL_LIMIT, MAX_RECENT_EVENTS_LIMIT};
 
 const DEFAULT_STATS_HANDOFF_TAIL: usize = 10;
@@ -95,6 +100,57 @@ where
         validate_branch_name(branch)?;
         let (state, events) = self.store.read_branch_for_audit(branch)?;
         build_audit_digest(&state, &events, &self.hasher, req)
+    }
+
+    pub fn get_audit_digest_with_attestation<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        build_audit_digest_with_attestation(
+            &state,
+            &events,
+            &self.hasher,
+            registry,
+            sig_verifier,
+            req,
+        )
+    }
+
+    pub fn get_audit_digest_with_context<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+        local_env: Option<&EnvFingerprint>,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        build_audit_digest_with_context(
+            &state,
+            &events,
+            &self.hasher,
+            registry,
+            sig_verifier,
+            local_env,
+            req,
+        )
+    }
+
+    pub fn verify_attestations<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+    ) -> Result<AttestationVerificationSummary, ArlogError> {
+        validate_branch_name(branch)?;
+        let events = self.store.read_all(branch)?;
+        verify_event_attestations(branch, &events, registry, sig_verifier)
     }
 
     pub fn get_proof_detail(

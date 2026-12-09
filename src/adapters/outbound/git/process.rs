@@ -1,7 +1,6 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,7 +8,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-const GIT_SAFE_ENV_ALLOWLIST: &[&str] = &[
+pub(crate) const GIT_SAFE_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -22,7 +21,40 @@ const GIT_SAFE_ENV_ALLOWLIST: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
-const READ_CHUNK_BYTES: usize = 8_192;
+pub(crate) const GIT_SYNC_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+];
+
+const READ_CHUNK_BYTES: usize = 16_384;
+const WRITE_CHUNK_BYTES: usize = 65_536;
 const POLL_INTERVAL_MS: u64 = 10;
 const TIMEOUT_GRACE_MS: u64 = 250;
 
@@ -34,21 +66,25 @@ pub(crate) struct GitCommandOutput {
 
 pub(crate) enum GitRunError {
     BinaryNotFound,
+    TimedOut { timeout_secs: u64 },
+    StdoutOverflow { max_bytes: usize },
     Unavailable(String),
 }
 
-struct GitProcessGuard {
+struct GitProcessGuard<'a> {
     child: Child,
+    stop_stdin: &'a AtomicBool,
     reaped: bool,
     group_killed: bool,
     #[cfg(not(unix))]
     cached_status: Option<ExitStatus>,
 }
 
-impl GitProcessGuard {
-    fn new(child: Child) -> Self {
+impl<'a> GitProcessGuard<'a> {
+    fn new(child: Child, stop_stdin: &'a AtomicBool) -> Self {
         Self {
             child,
+            stop_stdin,
             reaped: false,
             group_killed: false,
             #[cfg(not(unix))]
@@ -121,6 +157,7 @@ impl GitProcessGuard {
     }
 
     fn kill_group_hard(&mut self) {
+        self.stop_stdin.store(true, Ordering::Release);
         #[cfg(unix)]
         {
             if !self.reaped
@@ -140,8 +177,9 @@ impl GitProcessGuard {
     }
 }
 
-impl Drop for GitProcessGuard {
+impl Drop for GitProcessGuard<'_> {
     fn drop(&mut self) {
+        self.stop_stdin.store(true, Ordering::Release);
         if !self.group_killed {
             self.kill_group_hard();
         }
@@ -193,6 +231,25 @@ fn read_pipe_bounded<R: Read>(
     (out, overflowed)
 }
 
+fn write_pipe_chunked<W: Write>(mut writer: W, bytes: &[u8], stop_flag: &AtomicBool) {
+    let mut offset = 0usize;
+    while offset < bytes.len() && !stop_flag.load(Ordering::Acquire) {
+        let end = offset.saturating_add(WRITE_CHUNK_BYTES).min(bytes.len());
+        let Some(chunk) = bytes.get(offset..end) else {
+            break;
+        };
+        match writer.write(chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                offset = offset.saturating_add(n);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = writer.flush();
+}
+
 pub(crate) fn run_git_bounded(
     git_bin: &str,
     workspace_root: &Path,
@@ -201,6 +258,39 @@ pub(crate) fn run_git_bounded(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<GitCommandOutput, GitRunError> {
+    run_git_bounded_with_options(
+        git_bin,
+        workspace_root,
+        args,
+        None,
+        GIT_SAFE_ENV_ALLOWLIST,
+        &[],
+        Duration::from_secs(timeout_secs),
+        timeout_secs,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_git_bounded_with_options(
+    git_bin: &str,
+    workspace_root: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    env_allowlist: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    reported_timeout_secs: u64,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<GitCommandOutput, GitRunError> {
+    if timeout.is_zero() {
+        return Err(GitRunError::TimedOut {
+            timeout_secs: reported_timeout_secs,
+        });
+    }
+
     let mut child = {
         let mut cmd = Command::new(git_bin);
         cmd.args(args)
@@ -209,14 +299,21 @@ pub(crate) fn run_git_bounded(
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        for key in GIT_SAFE_ENV_ALLOWLIST {
+        for key in env_allowlist {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
             }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
 
         #[cfg(unix)]
@@ -233,6 +330,13 @@ pub(crate) fn run_git_bounded(
         })?
     };
 
+    let stdin_pipe = if stdin_bytes.is_some() {
+        Some(child.stdin.take().ok_or_else(|| {
+            GitRunError::Unavailable("failed to attach git stdin pipe".to_owned())
+        })?)
+    } else {
+        None
+    };
     let stdout_pipe = child
         .stdout
         .take()
@@ -242,87 +346,122 @@ pub(crate) fn run_git_bounded(
         .take()
         .ok_or_else(|| GitRunError::Unavailable("failed to attach git stderr pipe".to_owned()))?;
 
-    let mut guard = GitProcessGuard::new(child);
-    let stdout_overflow = Arc::new(AtomicBool::new(false));
-    let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let stdout_overflow = AtomicBool::new(false);
+    let stderr_overflow = AtomicBool::new(false);
+    let stop_stdin = AtomicBool::new(false);
 
-    let stdout_flag = Arc::clone(&stdout_overflow);
-    let stdout_handle = thread::Builder::new()
-        .name("arlog-git-stdout".to_owned())
-        .spawn(move || read_pipe_bounded(stdout_pipe, max_stdout_bytes, &stdout_flag, true))
-        .map_err(|err| GitRunError::Unavailable(format!("spawn git stdout reader: {err}")))?;
+    // Construct `GitProcessGuard` INSIDE `thread::scope` so that if any subsequent
+    // `spawn_scoped` fails, `guard`'s `Drop` kills and reaps the child (closing all pipes)
+    // BEFORE `thread::scope` joins already-spawned reader/writer threads.
+    thread::scope(|scope| {
+        let mut guard = GitProcessGuard::new(child, &stop_stdin);
 
-    let stderr_flag = Arc::clone(&stderr_overflow);
-    let stderr_handle = thread::Builder::new()
-        .name("arlog-git-stderr".to_owned())
-        .spawn(move || read_pipe_bounded(stderr_pipe, max_stderr_bytes, &stderr_flag, false))
-        .map_err(|err| GitRunError::Unavailable(format!("spawn git stderr reader: {err}")))?;
+        let stdin_handle = match (stdin_pipe, stdin_bytes) {
+            (Some(pipe), Some(bytes)) => Some(
+                thread::Builder::new()
+                    .name("arlog-git-stdin".to_owned())
+                    .spawn_scoped(scope, || write_pipe_chunked(pipe, bytes, &stop_stdin))
+                    .map_err(|err| {
+                        GitRunError::Unavailable(format!("spawn git stdin writer: {err}"))
+                    })?,
+            ),
+            _ => None,
+        };
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
+        let stdout_handle = thread::Builder::new()
+            .name("arlog-git-stdout".to_owned())
+            .spawn_scoped(scope, || {
+                read_pipe_bounded(stdout_pipe, max_stdout_bytes, &stdout_overflow, true)
+            })
+            .map_err(|err| GitRunError::Unavailable(format!("spawn git stdout reader: {err}")))?;
 
-    loop {
-        if stdout_overflow.load(Ordering::Acquire) {
-            guard.kill_group_hard();
-            let _ = guard.reap_blocking();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            return Err(GitRunError::Unavailable(format!(
-                "git stdout exceeded limit of {max_stdout_bytes} bytes"
-            )));
-        }
+        let stderr_handle = thread::Builder::new()
+            .name("arlog-git-stderr".to_owned())
+            .spawn_scoped(scope, || {
+                read_pipe_bounded(stderr_pipe, max_stderr_bytes, &stderr_overflow, false)
+            })
+            .map_err(|err| GitRunError::Unavailable(format!("spawn git stderr reader: {err}")))?;
 
-        match guard.poll_exited_unreaped() {
-            Ok(true) => {
+        let deadline = Instant::now() + timeout;
+        let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
+
+        loop {
+            if stdout_overflow.load(Ordering::Acquire) {
                 guard.kill_group_hard();
-                let status = guard.reap_blocking();
-                let (stdout, out_overflowed) = stdout_handle.join().unwrap_or_default();
-                let (stderr, _) = stderr_handle.join().unwrap_or_default();
-                if out_overflowed || stdout_overflow.load(Ordering::Acquire) {
-                    return Err(GitRunError::Unavailable(format!(
-                        "git stdout exceeded limit of {max_stdout_bytes} bytes"
-                    )));
+                let _ = guard.reap_blocking();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
                 }
-                let exit_code = status.map(status_to_exit_code).unwrap_or(1);
-                return Ok(GitCommandOutput {
-                    exit_code,
-                    stdout,
-                    stderr,
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(GitRunError::StdoutOverflow {
+                    max_bytes: max_stdout_bytes,
                 });
             }
-            Ok(false) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    guard.kill_group_term();
-                    let grace_deadline = Instant::now() + Duration::from_millis(TIMEOUT_GRACE_MS);
-                    while Instant::now() < grace_deadline {
-                        if matches!(guard.poll_exited_unreaped(), Ok(true)) {
-                            break;
-                        }
-                        thread::sleep(poll_interval);
+
+            match guard.poll_exited_unreaped() {
+                Ok(true) => {
+                    guard.kill_group_hard();
+                    let status = guard.reap_blocking();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
                     }
+                    let (stdout, out_overflowed) = stdout_handle.join().unwrap_or_default();
+                    let (stderr, _) = stderr_handle.join().unwrap_or_default();
+                    if out_overflowed || stdout_overflow.load(Ordering::Acquire) {
+                        return Err(GitRunError::StdoutOverflow {
+                            max_bytes: max_stdout_bytes,
+                        });
+                    }
+                    let exit_code = status.map(status_to_exit_code).unwrap_or(1);
+                    return Ok(GitCommandOutput {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(false) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        stop_stdin.store(true, Ordering::Release);
+                        guard.kill_group_term();
+                        let grace_deadline =
+                            Instant::now() + Duration::from_millis(TIMEOUT_GRACE_MS);
+                        while Instant::now() < grace_deadline {
+                            if matches!(guard.poll_exited_unreaped(), Ok(true)) {
+                                break;
+                            }
+                            thread::sleep(poll_interval);
+                        }
+                        guard.kill_group_hard();
+                        let _ = guard.reap_blocking();
+                        if let Some(h) = stdin_handle {
+                            let _ = h.join();
+                        }
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(GitRunError::TimedOut {
+                            timeout_secs: reported_timeout_secs,
+                        });
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(poll_interval));
+                }
+                Err(err) => {
                     guard.kill_group_hard();
                     let _ = guard.reap_blocking();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(GitRunError::Unavailable(format!(
-                        "git probe exceeded timeout of {timeout_secs}s"
+                        "failed waiting on git process: {err}"
                     )));
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(poll_interval));
-            }
-            Err(err) => {
-                guard.kill_group_hard();
-                let _ = guard.reap_blocking();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(GitRunError::Unavailable(format!(
-                    "failed waiting on git probe: {err}"
-                )));
             }
         }
-    }
+    })
 }
 
 fn status_to_exit_code(status: ExitStatus) -> i32 {

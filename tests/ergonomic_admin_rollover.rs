@@ -1065,6 +1065,8 @@ fn o9_mcp_initialize_instructions_and_stdio_purity() {
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "agent".to_owned(),
         model_id: Some("arlog-verifier".to_owned()),
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail: EventDetail::Rationale {

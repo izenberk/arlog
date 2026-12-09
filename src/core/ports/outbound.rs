@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
 use crate::core::domain::{
-    BranchMeta, Event, EventDetail, GitStateBinding, ProofExecutionResult, SessionState,
+    AttestationStatus, BranchMeta, EnvFingerprint, Event, EventAttestation, EventDetail,
+    GitStateBinding, MachineRegistry, ProofExecutionResult, RemoteSyncRef, SessionState,
 };
 use crate::error::ArlogError;
 
@@ -25,6 +27,11 @@ pub trait LedgerWriteTx {
         meta: &BranchMeta,
         initial_state: &SessionState,
     ) -> Result<(), ArlogError>;
+
+    /// Loads `.arlog/machines.json` lock-free under the already-held exclusive transaction lock.
+    fn load_machine_registry(&mut self) -> Result<Option<MachineRegistry>, ArlogError> {
+        Ok(None)
+    }
 }
 
 pub trait LedgerStore {
@@ -140,6 +147,184 @@ pub struct NoopWorkspaceStateProvider;
 impl WorkspaceStateProvider for NoopWorkspaceStateProvider {
     fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
         Ok(GitStateBinding::NotAGitRepo)
+    }
+}
+
+pub trait EnvironmentProvider {
+    fn capture_environment(&self) -> Option<EnvFingerprint>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopEnvironmentProvider;
+
+impl EnvironmentProvider for NoopEnvironmentProvider {
+    fn capture_environment(&self) -> Option<EnvFingerprint> {
+        None
+    }
+}
+
+pub trait EventSigner {
+    fn check_ready(&self) -> Result<(), ArlogError> {
+        Ok(())
+    }
+
+    fn machine_id(&self) -> Option<&str>;
+
+    fn sign_event(&self, event: &Event) -> Result<Option<EventAttestation>, ArlogError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopEventSigner;
+
+impl EventSigner for NoopEventSigner {
+    fn machine_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn sign_event(&self, _event: &Event) -> Result<Option<EventAttestation>, ArlogError> {
+        Ok(None)
+    }
+}
+
+pub trait SignatureVerifier {
+    fn verify_event_attestation(
+        &self,
+        event: &Event,
+        registry: &MachineRegistry,
+    ) -> Result<AttestationStatus, ArlogError>;
+
+    /// Cryptographically validates all Ed25519 public keys and derived `key_id`s in a registry.
+    fn verify_registry_keys(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
+        registry.validate()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSignatureVerifier;
+
+impl SignatureVerifier for NoopSignatureVerifier {
+    fn verify_event_attestation(
+        &self,
+        event: &Event,
+        _registry: &MachineRegistry,
+    ) -> Result<AttestationStatus, ArlogError> {
+        if event.attestation.is_none() {
+            Ok(AttestationStatus::UnsignedLegacy)
+        } else {
+            Ok(AttestationStatus::Invalid {
+                machine_id: event.machine_id.clone().unwrap_or_default(),
+                reason: "signature verification adapter not configured".to_owned(),
+            })
+        }
+    }
+}
+
+pub trait SyncTransport {
+    fn remote_name(&self) -> &str;
+
+    fn remote_url_redacted(&self) -> Result<String, ArlogError>;
+
+    fn list_remote_refs(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<RemoteSyncRef>, ArlogError>;
+
+    fn list_local_tracking_refs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BTreeMap<String, String>, ArlogError>;
+
+    fn push_bundle(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        wire: &[u8],
+    ) -> Result<RemoteSyncRef, ArlogError>;
+
+    fn fetch_bundle(&self, remote_ref: &RemoteSyncRef) -> Result<Vec<u8>, ArlogError>;
+
+    fn record_fetched_tracking_ref(&self, remote_ref: &RemoteSyncRef) -> Result<(), ArlogError>;
+}
+
+impl<T: SyncTransport + ?Sized> SyncTransport for &T {
+    fn remote_name(&self) -> &str {
+        (**self).remote_name()
+    }
+
+    fn remote_url_redacted(&self) -> Result<String, ArlogError> {
+        (**self).remote_url_redacted()
+    }
+
+    fn list_remote_refs(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<RemoteSyncRef>, ArlogError> {
+        (**self).list_remote_refs(workspace_id)
+    }
+
+    fn list_local_tracking_refs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BTreeMap<String, String>, ArlogError> {
+        (**self).list_local_tracking_refs(workspace_id)
+    }
+
+    fn push_bundle(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        wire: &[u8],
+    ) -> Result<RemoteSyncRef, ArlogError> {
+        (**self).push_bundle(workspace_id, machine_id, wire)
+    }
+
+    fn fetch_bundle(&self, remote_ref: &RemoteSyncRef) -> Result<Vec<u8>, ArlogError> {
+        (**self).fetch_bundle(remote_ref)
+    }
+
+    fn record_fetched_tracking_ref(&self, remote_ref: &RemoteSyncRef) -> Result<(), ArlogError> {
+        (**self).record_fetched_tracking_ref(remote_ref)
+    }
+}
+
+impl<T: SyncTransport + ?Sized> SyncTransport for Arc<T> {
+    fn remote_name(&self) -> &str {
+        (**self).remote_name()
+    }
+
+    fn remote_url_redacted(&self) -> Result<String, ArlogError> {
+        (**self).remote_url_redacted()
+    }
+
+    fn list_remote_refs(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<RemoteSyncRef>, ArlogError> {
+        (**self).list_remote_refs(workspace_id)
+    }
+
+    fn list_local_tracking_refs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BTreeMap<String, String>, ArlogError> {
+        (**self).list_local_tracking_refs(workspace_id)
+    }
+
+    fn push_bundle(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        wire: &[u8],
+    ) -> Result<RemoteSyncRef, ArlogError> {
+        (**self).push_bundle(workspace_id, machine_id, wire)
+    }
+
+    fn fetch_bundle(&self, remote_ref: &RemoteSyncRef) -> Result<Vec<u8>, ArlogError> {
+        (**self).fetch_bundle(remote_ref)
+    }
+
+    fn record_fetched_tracking_ref(&self, remote_ref: &RemoteSyncRef) -> Result<(), ArlogError> {
+        (**self).record_fetched_tracking_ref(remote_ref)
     }
 }
 
@@ -438,5 +623,73 @@ impl<T: WorkspaceStateProvider + ?Sized> WorkspaceStateProvider for &T {
 impl<T: WorkspaceStateProvider + ?Sized> WorkspaceStateProvider for Arc<T> {
     fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
         (**self).capture_workspace_state()
+    }
+}
+
+impl<T: EnvironmentProvider + ?Sized> EnvironmentProvider for &T {
+    fn capture_environment(&self) -> Option<EnvFingerprint> {
+        (**self).capture_environment()
+    }
+}
+
+impl<T: EnvironmentProvider + ?Sized> EnvironmentProvider for Arc<T> {
+    fn capture_environment(&self) -> Option<EnvFingerprint> {
+        (**self).capture_environment()
+    }
+}
+
+impl<T: EventSigner + ?Sized> EventSigner for &T {
+    fn check_ready(&self) -> Result<(), ArlogError> {
+        (**self).check_ready()
+    }
+
+    fn machine_id(&self) -> Option<&str> {
+        (**self).machine_id()
+    }
+
+    fn sign_event(&self, event: &Event) -> Result<Option<EventAttestation>, ArlogError> {
+        (**self).sign_event(event)
+    }
+}
+
+impl<T: EventSigner + ?Sized> EventSigner for Arc<T> {
+    fn check_ready(&self) -> Result<(), ArlogError> {
+        (**self).check_ready()
+    }
+
+    fn machine_id(&self) -> Option<&str> {
+        (**self).machine_id()
+    }
+
+    fn sign_event(&self, event: &Event) -> Result<Option<EventAttestation>, ArlogError> {
+        (**self).sign_event(event)
+    }
+}
+
+impl<T: SignatureVerifier + ?Sized> SignatureVerifier for &T {
+    fn verify_event_attestation(
+        &self,
+        event: &Event,
+        registry: &MachineRegistry,
+    ) -> Result<AttestationStatus, ArlogError> {
+        (**self).verify_event_attestation(event, registry)
+    }
+
+    fn verify_registry_keys(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
+        (**self).verify_registry_keys(registry)
+    }
+}
+
+impl<T: SignatureVerifier + ?Sized> SignatureVerifier for Arc<T> {
+    fn verify_event_attestation(
+        &self,
+        event: &Event,
+        registry: &MachineRegistry,
+    ) -> Result<AttestationStatus, ArlogError> {
+        (**self).verify_event_attestation(event, registry)
+    }
+
+    fn verify_registry_keys(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
+        (**self).verify_registry_keys(registry)
     }
 }

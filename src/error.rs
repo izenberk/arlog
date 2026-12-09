@@ -143,4 +143,53 @@ pub enum ArlogError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("keystore security violation: {reason}")]
+    KeystoreSecurityViolation { reason: String },
+
+    #[error("local machine identity is not initialized (run `arlog machine init`)")]
+    MachineNotInitialized,
+
+    #[error("machine `{machine_id}` is already revoked")]
+    MachineAlreadyRevoked { machine_id: String },
+
+    #[error("machine `{machine_id}` not found in workspace registry")]
+    MachineNotFound { machine_id: String },
+
+    #[error("enrolled machine limit exceeded (maximum {max} machines per workspace)")]
+    MachineLimitExceeded { max: usize },
+
+    #[error("signature verification failed for machine `{machine_id}` (seq: {seq:?}): {reason}")]
+    SignatureVerificationFailed {
+        seq: Option<u64>,
+        machine_id: String,
+        reason: String,
+    },
+
+    #[error("keystore crypto failure in {context}: {reason}")]
+    KeystoreCryptoError {
+        context: &'static str,
+        reason: String,
+    },
+
+    #[error("invalid recovery token: {reason}")]
+    InvalidRecoveryToken { reason: &'static str },
+
+    #[error("invalid sync bundle: {reason}")]
+    SyncBundleInvalid { reason: String },
+
+    #[error("sync crypto failure in {context}: {reason}")]
+    SyncCryptoError {
+        context: &'static str,
+        reason: String,
+    },
+
+    #[error("sync conflict on branch `{branch}`: {reason}")]
+    SyncConflict { branch: String, reason: String },
+
+    #[error("sync transport failed for remote `{remote}`: {reason}")]
+    SyncTransportFailed { remote: String, reason: String },
+
+    #[error("sync transport for remote `{remote}` exceeded timeout of {timeout_secs}s")]
+    SyncTimeout { remote: String, timeout_secs: u64 },
 }

@@ -26,6 +26,8 @@ fn default_task_record() -> TaskRecord {
         latest_proof_stage: None,
         latest_proof_verified: false,
         latest_proof_git: None,
+        latest_proof_env: None,
+        latest_proof_machine_id: None,
         latest_rationale_seq: None,
         latest_rationale_summary: None,
         modified_files: Vec::new(),
@@ -63,6 +65,7 @@ impl SessionState {
                 stage,
                 verified_by_os,
                 git_state,
+                env_fingerprint,
                 ..
             } => {
                 let record = self
@@ -73,6 +76,8 @@ impl SessionState {
                 record.latest_proof_stage = Some(*stage);
                 record.latest_proof_verified = *verified_by_os && *exit_code == 0;
                 record.latest_proof_git = git_state.clone();
+                record.latest_proof_env = env_fingerprint.clone();
+                record.latest_proof_machine_id = event.machine_id.clone();
                 record.attempts = record.attempts.saturating_add(1);
                 if *stage == ProofStage::Red || *exit_code != 0 {
                     record.failed_proofs = record.failed_proofs.saturating_add(1);
@@ -129,6 +134,7 @@ impl SessionState {
                                 actor: event.actor.clone(),
                                 session_id: event.session.clone(),
                                 claimed_seq: event.seq,
+                                machine_id: event.machine_id.clone(),
                             });
                         }
                         TaskClaimAction::Release => {
@@ -138,17 +144,22 @@ impl SessionState {
                             let from_actor = record
                                 .claim
                                 .as_ref()
-                                .map(|c| c.actor.clone())
+                                .map(TaskClaim::display_holder)
                                 .unwrap_or_else(|| "(unclaimed)".to_owned());
                             record.claim = Some(TaskClaim {
                                 actor: event.actor.clone(),
                                 session_id: event.session.clone(),
                                 claimed_seq: event.seq,
+                                machine_id: event.machine_id.clone(),
                             });
+                            let to_actor = match &event.machine_id {
+                                Some(mid) => format!("{}@{mid}", event.actor),
+                                None => event.actor.clone(),
+                            };
                             record.last_reclaim = Some(TaskReclaimRecord {
                                 seq: event.seq,
                                 from_actor,
-                                to_actor: event.actor.clone(),
+                                to_actor,
                                 reason: reason.clone(),
                             });
                         }

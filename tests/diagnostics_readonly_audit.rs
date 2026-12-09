@@ -88,6 +88,8 @@ fn append_direct_event(
                 branch: tx.branch().to_owned(),
                 actor: actor.to_owned(),
                 model_id: model_id.map(str::to_owned),
+                machine_id: None,
+                attestation: None,
                 prev_hash: state.last_hash.clone(),
                 hash: String::new(),
                 detail,
@@ -152,6 +154,7 @@ fn o1_filtered_tail_post_filter_limit_and_validation() {
             output_bytes: Some(6),
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
     append_direct_event(
@@ -170,6 +173,7 @@ fn o1_filtered_tail_post_filter_limit_and_validation() {
             output_bytes: Some(2),
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
     for idx in 0..5 {
@@ -370,6 +374,7 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             output_bytes: Some(3),
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
     let green = append_direct_event(
@@ -388,6 +393,7 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             output_bytes: Some(2),
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
     append_direct_event(
@@ -624,6 +630,7 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
                 digest_truncated: true,
                 mutated_during_proof: true,
             }),
+            env_fingerprint: None,
         },
     );
     // 3. Two more RED proofs (total 3 -> HIGH_RETRY_LOOP + FAILED_PROOF_UNRECOVERED) + non-git
@@ -644,6 +651,7 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
                 output_bytes: Some(6),
                 output_blake3: None,
                 git_state: Some(GitStateBinding::NotAGitRepo),
+                env_fingerprint: None,
             },
         );
     }
@@ -864,6 +872,7 @@ fn o6_audit_digest_halted_tampered_hash_and_corrupt_jsonl_fail_closed() {
             output_bytes: Some(2),
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
     let (session_id, _) = store.active_session_and_branch().expect("head");
@@ -1010,6 +1019,7 @@ fn o7_proof_detail_utf8_pagination_and_edge_cases() {
             output_bytes: Some(50_000),
             output_blake3: Some("a".repeat(64)),
             git_state: Some(GitStateBinding::NotAGitRepo),
+            env_fingerprint: None,
         },
     );
 

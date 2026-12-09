@@ -1,38 +1,65 @@
 use zeroize::Zeroizing;
 
 use crate::core::domain::{
-    A2HIntent, AuthorityTier, BranchMeta, CompletionEvidence, DEFAULT_PROOF_TIMEOUT_SECS, Event,
-    EventDetail, GitStateBinding, HumanDecisionInput, HumanRequestInput,
-    MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES, MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS,
-    MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS, MAX_PROOF_TIMEOUT_SECS,
-    MAX_RECLAIM_REASON_BYTES, ProofStage, ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1,
-    SaeDecision, SecurityViolation, SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR,
-    validate_actor_input, validate_branch_name, validate_identifier, validate_model_id,
+    A2HIntent, AttestationStatus, AuthorityTier, BranchMeta, CompletionEvidence,
+    DEFAULT_PROOF_TIMEOUT_SECS, EnvFingerprint, Event, EventDetail, GitStateBinding,
+    HumanDecisionInput, HumanRequestInput, MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES,
+    MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS,
+    MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, MachineRegistry, ProofStage,
+    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
+    SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR, validate_actor_input,
+    validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
-    Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, NoopWorkspaceStateProvider,
-    ProofRunner, Redactor, WorkspaceStateProvider,
+    Clock, CommandPort, EnvironmentProvider, EventSigner, Hasher, LedgerStore, LedgerWriteTx,
+    NoopEnvironmentProvider, NoopEventSigner, NoopSignatureVerifier, NoopWorkspaceStateProvider,
+    ProofRunner, Redactor, SignatureVerifier, WorkspaceStateProvider,
 };
 use crate::error::ArlogError;
 
 use super::replay::replay_state_until;
 use super::{
     DEFAULT_GOAL_ACTOR, MAX_AUDIT_ACTION_BYTES, MAX_AUDIT_REASON_BYTES,
-    MAX_PROOF_CMD_DISPLAY_BYTES, MAX_RAW_INPUT_BYTES,
+    MAX_PROOF_CMD_DISPLAY_BYTES, MAX_RAW_INPUT_BYTES, sanitize_env_fingerprint,
 };
 
 const REDACT_MARKER_PREFIX: &str = "[REDACTED:";
 
-pub struct CommandService<S, C, R, H, V, W = NoopWorkspaceStateProvider> {
+pub struct CommandService<
+    S,
+    C,
+    R,
+    H,
+    V,
+    W = NoopWorkspaceStateProvider,
+    A = NoopEventSigner,
+    E = NoopEnvironmentProvider,
+    SV = NoopSignatureVerifier,
+> {
     store: S,
     clock: C,
     redactor: R,
     hasher: H,
     verifier: V,
     workspace_state: W,
+    signer: A,
+    env_provider: E,
+    sig_verifier: SV,
+    require_local_env_proof: bool,
 }
 
-impl<S, C, R, H, V> CommandService<S, C, R, H, V, NoopWorkspaceStateProvider>
+impl<S, C, R, H, V>
+    CommandService<
+        S,
+        C,
+        R,
+        H,
+        V,
+        NoopWorkspaceStateProvider,
+        NoopEventSigner,
+        NoopEnvironmentProvider,
+        NoopSignatureVerifier,
+    >
 where
     S: LedgerStore,
     C: Clock,
@@ -52,7 +79,18 @@ where
     }
 }
 
-impl<S, C, R, H, V, W> CommandService<S, C, R, H, V, W>
+impl<S, C, R, H, V, W>
+    CommandService<
+        S,
+        C,
+        R,
+        H,
+        V,
+        W,
+        NoopEventSigner,
+        NoopEnvironmentProvider,
+        NoopSignatureVerifier,
+    >
 where
     S: LedgerStore,
     C: Clock,
@@ -69,6 +107,78 @@ where
         verifier: V,
         workspace_state: W,
     ) -> Self {
+        Self::with_workspace_state_and_signer(
+            store,
+            clock,
+            redactor,
+            hasher,
+            verifier,
+            workspace_state,
+            NoopEventSigner,
+        )
+    }
+}
+
+impl<S, C, R, H, V, W, A>
+    CommandService<S, C, R, H, V, W, A, NoopEnvironmentProvider, NoopSignatureVerifier>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+    W: WorkspaceStateProvider,
+    A: EventSigner,
+{
+    pub fn with_workspace_state_and_signer(
+        store: S,
+        clock: C,
+        redactor: R,
+        hasher: H,
+        verifier: V,
+        workspace_state: W,
+        signer: A,
+    ) -> Self {
+        Self::with_v2_ports(
+            store,
+            clock,
+            redactor,
+            hasher,
+            verifier,
+            workspace_state,
+            signer,
+            NoopEnvironmentProvider,
+            NoopSignatureVerifier,
+            false,
+        )
+    }
+}
+
+impl<S, C, R, H, V, W, A, E, SV> CommandService<S, C, R, H, V, W, A, E, SV>
+where
+    S: LedgerStore,
+    C: Clock,
+    R: Redactor,
+    H: Hasher,
+    V: ProofRunner,
+    W: WorkspaceStateProvider,
+    A: EventSigner,
+    E: EnvironmentProvider,
+    SV: SignatureVerifier,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_v2_ports(
+        store: S,
+        clock: C,
+        redactor: R,
+        hasher: H,
+        verifier: V,
+        workspace_state: W,
+        signer: A,
+        env_provider: E,
+        sig_verifier: SV,
+        require_local_env_proof: bool,
+    ) -> Self {
         Self {
             store,
             clock,
@@ -76,6 +186,10 @@ where
             hasher,
             verifier,
             workspace_state,
+            signer,
+            env_provider,
+            sig_verifier,
+            require_local_env_proof,
         }
     }
 
@@ -107,11 +221,14 @@ where
             branch: tx.branch().to_owned(),
             actor: actor.to_owned(),
             model_id: model_id.map(str::to_owned),
+            machine_id: self.signer.machine_id().map(str::to_owned),
+            attestation: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail,
         };
         event.hash = self.hasher.compute_event_hash(&event)?;
+        event.attestation = self.signer.sign_event(&event)?;
         event.validate_envelope()?;
 
         let serialized =
@@ -181,6 +298,8 @@ where
                     branch: tx.branch().to_owned(),
                     actor: VERIFIER_ACTOR.to_owned(),
                     model_id: None,
+                    machine_id: self.signer.machine_id().map(str::to_owned),
+                    attestation: None,
                     prev_hash: state.last_hash.clone(),
                     hash: String::new(),
                     detail: EventDetail::SecurityAudit {
@@ -191,6 +310,7 @@ where
                     },
                 };
                 audit.hash = self.hasher.compute_event_hash(&audit)?;
+                audit.attestation = self.signer.sign_event(&audit)?;
                 let serialized =
                     serde_json::to_vec(&audit).map_err(|source| ArlogError::Serialization {
                         context: "serialize security audit event",
@@ -266,6 +386,7 @@ where
         args: &[&str],
         timeout_override: Option<u64>,
     ) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_identifier("task", task)?;
         if let Some(timeout) = timeout_override
@@ -300,12 +421,20 @@ where
             DEFAULT_PROOF_TIMEOUT_SECS,
             MAX_PROOF_OUTPUT_BYTES,
         );
-        // Probe workspace git state strictly outside `.arlog/lock` after command exits cleanly.
-        let bound_git_state = if matches!(&exec_res, Ok(res) if !res.timed_out) {
+        // Probe workspace git state & environment strictly outside `.arlog/lock` after command exits cleanly.
+        let (bound_git_state, env_fingerprint) = if matches!(&exec_res, Ok(res) if !res.timed_out) {
             let post_git_state = self.workspace_state.capture_workspace_state()?;
-            Some(reconcile_proof_git_state(pre_git_state, post_git_state))
+            let mut env_fp = self.env_provider.capture_environment();
+            if let Some(ref mut fp) = env_fp {
+                sanitize_env_fingerprint(fp, &self.redactor);
+                fp.validate()?;
+            }
+            (
+                Some(reconcile_proof_git_state(pre_git_state, post_git_state)),
+                env_fp,
+            )
         } else {
-            None
+            (None, None)
         };
         let cmd_display = self.format_proof_cmd(program, args);
 
@@ -335,6 +464,7 @@ where
                         output_bytes,
                         output_blake3,
                         git_state: bound_git_state,
+                        env_fingerprint,
                     };
                     self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, None, detail, "run_proof")
                 }
@@ -389,6 +519,7 @@ where
         task: &str,
         steps: &[ProofSuiteStep],
     ) -> Result<ProofSuiteRunResult, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_identifier("task", task)?;
         if steps.is_empty() {
@@ -454,6 +585,7 @@ where
     }
 
     pub fn clear_goal(&self, branch: &str) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         self.store.with_write_tx(branch, |tx| {
             let mut state = load_unhalted_state(tx)?;
@@ -480,6 +612,7 @@ where
         payload: EventDetail,
     ) -> Result<Event, ArlogError> {
         let mut guard = ZeroizeDetailGuard::new(payload);
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_actor_input(actor)?;
         if let Some(m) = model_id {
@@ -500,7 +633,7 @@ where
                     ..
                 })
             );
-        let current_workspace_state = if needs_git_freshness {
+        let (current_workspace_state, current_env) = if needs_git_freshness {
             let pre_state = self.store.load_state(branch)?;
             if pre_state.halted {
                 return Err(ArlogError::BranchHalted {
@@ -510,9 +643,20 @@ where
                         .unwrap_or_else(|| "branch is halted".to_owned()),
                 });
             }
-            Some(self.workspace_state.capture_workspace_state()?)
+            let ws_state = self.workspace_state.capture_workspace_state()?;
+            let env_fp = if self.require_local_env_proof {
+                let mut fp = self.env_provider.capture_environment();
+                if let Some(ref mut f) = fp {
+                    sanitize_env_fingerprint(f, &self.redactor);
+                    f.validate()?;
+                }
+                fp
+            } else {
+                None
+            };
+            (Some(ws_state), env_fp)
         } else {
-            None
+            (None, None)
         };
 
         self.store.with_write_tx(branch, |tx| {
@@ -591,7 +735,13 @@ where
 
             validate_appendable_payload(detail)?;
 
-            if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
+            if let Err(violation) = enforce_task_claim_policy(
+                &state,
+                actor,
+                self.signer.machine_id(),
+                caller_tier,
+                detail,
+            ) {
                 return match violation {
                     ClaimPolicyFailure::Direct(err) => Err(err),
                     ClaimPolicyFailure::SecurityAudit {
@@ -629,13 +779,17 @@ where
                 ..
             } = detail
             {
-                validate_completion_evidence(
-                    tx,
-                    &state,
-                    task,
-                    ev,
-                    current_workspace_state.as_ref(),
-                )?;
+                let registry = tx.load_machine_registry()?;
+                let check_ctx = CompletionCheckContext {
+                    current_workspace_state: current_workspace_state.as_ref(),
+                    current_env: current_env.as_ref(),
+                    local_machine_id: self.signer.machine_id(),
+                    require_local_env_proof: self.require_local_env_proof,
+                    hasher: &self.hasher,
+                    sig_verifier: &self.sig_verifier,
+                    registry: registry.as_ref(),
+                };
+                validate_completion_evidence(tx, &state, task, ev, &check_ctx)?;
             }
 
             self.redactor.sanitize_payload(detail);
@@ -676,6 +830,7 @@ where
             claim: Some(action),
         });
 
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_actor_input(actor)?;
         validate_identifier("task", task)?;
@@ -754,7 +909,13 @@ where
 
             validate_appendable_payload(detail)?;
 
-            if let Err(violation) = enforce_task_claim_policy(&state, actor, caller_tier, detail) {
+            if let Err(violation) = enforce_task_claim_policy(
+                &state,
+                actor,
+                self.signer.machine_id(),
+                caller_tier,
+                detail,
+            ) {
                 return match violation {
                     ClaimPolicyFailure::Direct(err) => Err(err),
                     ClaimPolicyFailure::SecurityAudit {
@@ -797,6 +958,7 @@ where
         model_id: Option<&str>,
         req: HumanRequestInput,
     ) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_actor_input(actor)?;
         if let Some(m) = model_id {
@@ -872,8 +1034,8 @@ where
                 .tasks
                 .get(&req.task)
                 .and_then(|r| r.claim.as_ref())
-                .filter(|h| h.actor != actor)
-                .map(|h| h.actor.clone())
+                .filter(|h| !h.is_held_by(actor, self.signer.machine_id()))
+                .map(|h| h.display_holder())
             {
                 let reason = format!(
                     "actor `{actor}` attempted request_human on claimed task `{}` held by `{holder_actor}`",
@@ -919,6 +1081,7 @@ where
         model_id: Option<&str>,
         dec: HumanDecisionInput,
     ) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_actor_input(actor)?;
         if let Some(m) = model_id {
@@ -988,8 +1151,8 @@ where
                             .tasks
                             .get(task_name)
                             .and_then(|r| r.claim.as_ref())
-                            .filter(|h| h.actor != actor)
-                            .map(|h| (task_name.to_owned(), h.actor.clone()))
+                            .filter(|h| !h.is_held_by(actor, self.signer.machine_id()))
+                            .map(|h| (task_name.to_owned(), h.display_holder()))
                     });
                 if let Some((task_name, holder_actor)) = conflict {
                     let reason = format!(
@@ -1113,7 +1276,7 @@ where
     }
 }
 
-impl<S, C, R, H, V, W> CommandPort for CommandService<S, C, R, H, V, W>
+impl<S, C, R, H, V, W, A, E, SV> CommandPort for CommandService<S, C, R, H, V, W, A, E, SV>
 where
     S: LedgerStore,
     C: Clock,
@@ -1121,12 +1284,16 @@ where
     H: Hasher,
     V: ProofRunner,
     W: WorkspaceStateProvider,
+    A: EventSigner,
+    E: EnvironmentProvider,
+    SV: SignatureVerifier,
 {
     fn init_workspace(&self) -> Result<(), ArlogError> {
         self.store.init()
     }
 
     fn set_goal(&self, branch: &str, goal: Zeroizing<String>) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         if goal.len() > MAX_RAW_INPUT_BYTES {
             let raw_bytes = goal.len();
@@ -1207,6 +1374,7 @@ where
         at_seq: u64,
         new_branch: &str,
     ) -> Result<BranchMeta, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(source_branch)?;
         validate_branch_name(new_branch)?;
         if source_branch == new_branch {
@@ -1267,6 +1435,8 @@ where
                 parent_branch: Some(source_branch.to_owned()),
                 fork_seq: Some(at_seq),
                 anchor_hash,
+                relocated_from_branch: None,
+                relocated_through_seq: None,
             };
             let initial_state = SessionState::from_fork(&meta, &base_state)?;
             tx.create_fork(&meta, &initial_state)?;
@@ -1280,6 +1450,7 @@ where
         actor: &str,
         reason: Zeroizing<String>,
     ) -> Result<Event, ArlogError> {
+        self.signer.check_ready()?;
         validate_branch_name(branch)?;
         validate_identifier("actor", actor)?;
         if actor == VERIFIER_ACTOR {
@@ -1442,11 +1613,20 @@ fn raw_detail_bytes(detail: &EventDetail) -> usize {
             task,
             cmd,
             output_snippet,
+            env_fingerprint,
             ..
-        } => task
-            .len()
-            .saturating_add(cmd.len())
-            .saturating_add(output_snippet.len()),
+        } => {
+            let env_bytes = env_fingerprint.as_ref().map_or(0, |fp| {
+                fp.os
+                    .len()
+                    .saturating_add(fp.arch.len())
+                    .saturating_add(fp.toolchain.as_ref().map_or(0, String::len))
+            });
+            task.len()
+                .saturating_add(cmd.len())
+                .saturating_add(output_snippet.len())
+                .saturating_add(env_bytes)
+        }
         EventDetail::HumanRequest {
             request_id,
             task,
@@ -1524,6 +1704,12 @@ fn clamp_post_redaction_bounds(detail: &mut EventDetail) {
                 };
             }
         }
+        EventDetail::Proof {
+            env_fingerprint: Some(fp),
+            ..
+        } => {
+            fp.clamp_toolchain_to_bounds();
+        }
         _ => {}
     }
 }
@@ -1540,14 +1726,14 @@ enum ClaimPolicyFailure {
 fn find_other_active_claim<'a>(
     state: &'a SessionState,
     exclude_task: &str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(&'a str, String)> {
     let mut active_count = 0usize;
-    let mut first_other: Option<(&str, &str)> = None;
+    let mut first_other: Option<(&str, String)> = None;
     for (name, rec) in &state.tasks {
         if let Some(claim) = &rec.claim {
             active_count = active_count.saturating_add(1);
             if name != exclude_task && first_other.is_none() {
-                first_other = Some((name.as_str(), claim.actor.as_str()));
+                first_other = Some((name.as_str(), claim.display_holder()));
             }
         }
     }
@@ -1561,6 +1747,7 @@ fn find_other_active_claim<'a>(
 fn enforce_task_claim_policy(
     state: &SessionState,
     actor: &str,
+    caller_machine_id: Option<&str>,
     caller_tier: AuthorityTier,
     detail: &EventDetail,
 ) -> Result<(), ClaimPolicyFailure> {
@@ -1587,17 +1774,17 @@ fn enforce_task_claim_policy(
                         }));
                     }
                     if let Some(holder) = existing_claim
-                        && holder.actor != actor
+                        && !holder.is_held_by(actor, caller_machine_id)
                     {
+                        let holder_label = holder.display_holder();
                         return Err(ClaimPolicyFailure::SecurityAudit {
                             action: "claim_task",
                             reason: format!(
-                                "actor `{actor}` attempted to claim task `{task}` already held by `{}`",
-                                holder.actor
+                                "actor `{actor}` attempted to claim task `{task}` already held by `{holder_label}`"
                             ),
                             err: ArlogError::TaskClaimConflict {
                                 task: task.clone(),
-                                holder: holder.actor.clone(),
+                                holder: holder_label,
                                 attempted_actor: actor.to_owned(),
                             },
                         });
@@ -1611,7 +1798,7 @@ fn enforce_task_claim_policy(
                             ),
                             err: ArlogError::ActiveClaimLimitExceeded {
                                 active_task: active_task.to_owned(),
-                                active_holder: active_holder.to_owned(),
+                                active_holder,
                                 attempted_task: task.clone(),
                             },
                         });
@@ -1620,18 +1807,18 @@ fn enforce_task_claim_policy(
                 }
                 Some(TaskClaimAction::Release) => {
                     if let Some(holder) = existing_claim
-                        && holder.actor != actor
+                        && !holder.is_held_by(actor, caller_machine_id)
                         && caller_tier != AuthorityTier::HumanCli
                     {
+                        let holder_label = holder.display_holder();
                         return Err(ClaimPolicyFailure::SecurityAudit {
                             action: "release_task_claim",
                             reason: format!(
-                                "actor `{actor}` attempted to release claim on `{task}` held by `{}`",
-                                holder.actor
+                                "actor `{actor}` attempted to release claim on `{task}` held by `{holder_label}`"
                             ),
                             err: ArlogError::UnauthorizedTaskMutation {
                                 task: task.clone(),
-                                holder: holder.actor.clone(),
+                                holder: holder_label,
                                 attempted_actor: actor.to_owned(),
                             },
                         });
@@ -1658,7 +1845,7 @@ fn enforce_task_claim_policy(
                             ),
                             err: ArlogError::ActiveClaimLimitExceeded {
                                 active_task: active_task.to_owned(),
-                                active_holder: active_holder.to_owned(),
+                                active_holder,
                                 attempted_task: task.clone(),
                             },
                         });
@@ -1667,18 +1854,18 @@ fn enforce_task_claim_policy(
                 }
                 None => {
                     if let Some(holder) = existing_claim
-                        && holder.actor != actor
+                        && !holder.is_held_by(actor, caller_machine_id)
                         && caller_tier != AuthorityTier::HumanCli
                     {
+                        let holder_label = holder.display_holder();
                         return Err(ClaimPolicyFailure::SecurityAudit {
                             action: "append_event:state_update",
                             reason: format!(
-                                "actor `{actor}` attempted state_update on claimed task `{task}` held by `{}`",
-                                holder.actor
+                                "actor `{actor}` attempted state_update on claimed task `{task}` held by `{holder_label}`"
                             ),
                             err: ArlogError::UnauthorizedTaskMutation {
                                 task: task.clone(),
-                                holder: holder.actor.clone(),
+                                holder: holder_label,
                                 attempted_actor: actor.to_owned(),
                             },
                         });
@@ -1691,18 +1878,18 @@ fn enforce_task_claim_policy(
             task: Some(task), ..
         } => {
             if let Some(holder) = state.tasks.get(task).and_then(|r| r.claim.as_ref())
-                && holder.actor != actor
+                && !holder.is_held_by(actor, caller_machine_id)
                 && caller_tier != AuthorityTier::HumanCli
             {
+                let holder_label = holder.display_holder();
                 return Err(ClaimPolicyFailure::SecurityAudit {
                     action: "append_event:file_diff",
                     reason: format!(
-                        "actor `{actor}` attempted file_diff on claimed task `{task}` held by `{}`",
-                        holder.actor
+                        "actor `{actor}` attempted file_diff on claimed task `{task}` held by `{holder_label}`"
                     ),
                     err: ArlogError::UnauthorizedTaskMutation {
                         task: task.clone(),
-                        holder: holder.actor.clone(),
+                        holder: holder_label,
                         attempted_actor: actor.to_owned(),
                     },
                 });
@@ -1713,18 +1900,18 @@ fn enforce_task_claim_policy(
             task: Some(task), ..
         } => {
             if let Some(holder) = state.tasks.get(task).and_then(|r| r.claim.as_ref())
-                && holder.actor != actor
+                && !holder.is_held_by(actor, caller_machine_id)
                 && caller_tier != AuthorityTier::HumanCli
             {
+                let holder_label = holder.display_holder();
                 return Err(ClaimPolicyFailure::SecurityAudit {
                     action: "append_event:rationale",
                     reason: format!(
-                        "actor `{actor}` attempted rationale on claimed task `{task}` held by `{}`",
-                        holder.actor
+                        "actor `{actor}` attempted rationale on claimed task `{task}` held by `{holder_label}`"
                     ),
                     err: ArlogError::UnauthorizedTaskMutation {
                         task: task.clone(),
-                        holder: holder.actor.clone(),
+                        holder: holder_label,
                         attempted_actor: actor.to_owned(),
                     },
                 });
@@ -1900,65 +2087,238 @@ fn validate_proof_git_freshness(
     }
 }
 
-fn validate_single_green_proof<Tx: LedgerWriteTx>(
+struct CompletionCheckContext<'a, H, SV> {
+    current_workspace_state: Option<&'a GitStateBinding>,
+    current_env: Option<&'a EnvFingerprint>,
+    local_machine_id: Option<&'a str>,
+    require_local_env_proof: bool,
+    hasher: &'a H,
+    sig_verifier: &'a SV,
+    registry: Option<&'a MachineRegistry>,
+}
+
+fn validate_remote_clean_git_requirement(
+    task: &str,
+    proof_seq: u64,
+    proof_git_state: Option<&GitStateBinding>,
+    current_workspace_state: Option<&GitStateBinding>,
+) -> Result<(), ArlogError> {
+    match proof_git_state {
+        Some(GitStateBinding::Git {
+            head_sha: Some(_),
+            is_dirty: false,
+            digest_truncated: false,
+            mutated_during_proof: false,
+            ..
+        }) => {}
+        _ => {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason: "remote proof requires a committed Git HEAD with a clean working tree"
+                    .to_owned(),
+            });
+        }
+    }
+    match current_workspace_state {
+        Some(GitStateBinding::Git {
+            head_sha: Some(_),
+            is_dirty: false,
+            digest_truncated: false,
+            mutated_during_proof: false,
+            ..
+        }) => Ok(()),
+        _ => Err(ArlogError::StaleProof {
+            task: task.to_owned(),
+            proof_seq,
+            reason: "local workspace must have a clean Git working tree on the matching commit to accept a remote proof"
+                .to_owned(),
+        }),
+    }
+}
+
+fn verify_cited_event_integrity_and_attestation<H: Hasher, SV: SignatureVerifier>(
+    branch: &str,
+    seq: u64,
+    referenced: &Event,
+    ctx: &CompletionCheckContext<'_, H, SV>,
+) -> Result<(), ArlogError> {
+    referenced.validate_envelope()?;
+    if !ctx.hasher.verify_event_hash(referenced)? {
+        let expected = ctx.hasher.compute_event_hash(referenced)?;
+        return Err(ArlogError::HashChainMismatch {
+            branch: branch.to_owned(),
+            seq,
+            expected,
+            found: referenced.hash.clone(),
+        });
+    }
+
+    // Fail closed on forged, untrusted, revoked, or unattested completion evidence
+    // whenever the workspace is enrolled or the event carries machine/attestation metadata.
+    if referenced.machine_id.is_some() || referenced.attestation.is_some() {
+        let Some(reg) = ctx.registry else {
+            return Err(ArlogError::SignatureVerificationFailed {
+                seq: Some(seq),
+                machine_id: referenced.machine_id.clone().unwrap_or_default(),
+                reason:
+                    "workspace has no .arlog/machines.json registry to verify event attestation"
+                        .to_owned(),
+            });
+        };
+        match ctx.sig_verifier.verify_event_attestation(referenced, reg)? {
+            AttestationStatus::Verified { .. } => Ok(()),
+            AttestationStatus::Invalid { machine_id, reason } => {
+                Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(seq),
+                    machine_id,
+                    reason,
+                })
+            }
+            AttestationStatus::UntrustedMachine { machine_id } => {
+                Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(seq),
+                    machine_id,
+                    reason: "evidence signed by unenrolled or untrusted machine".to_owned(),
+                })
+            }
+            AttestationStatus::RevokedMachine { machine_id } => {
+                Err(ArlogError::SignatureVerificationFailed {
+                    seq: Some(seq),
+                    machine_id,
+                    reason: "evidence signed by revoked machine".to_owned(),
+                })
+            }
+            AttestationStatus::UnsignedLegacy => Err(ArlogError::SignatureVerificationFailed {
+                seq: Some(seq),
+                machine_id: referenced.machine_id.clone().unwrap_or_default(),
+                reason: "evidence event lacks cryptographic attestation".to_owned(),
+            }),
+        }
+    } else if ctx.registry.is_some() {
+        Err(ArlogError::SignatureVerificationFailed {
+            seq: Some(seq),
+            machine_id: String::new(),
+            reason: "enrolled workspace requires Ed25519-attested evidence for task completion"
+                .to_owned(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifier>(
     tx: &mut Tx,
     task: &str,
     seq: u64,
-) -> Result<Option<GitStateBinding>, ArlogError> {
+    ctx: &CompletionCheckContext<'_, H, SV>,
+) -> Result<(), ArlogError> {
     let referenced = tx
         .read_event(seq)?
         .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
             task: task.to_owned(),
             reason: "referenced proof event not found on branch timeline",
         })?;
-    match &referenced.detail {
-        EventDetail::Proof {
-            task: proof_task,
-            exit_code,
-            stage,
-            verified_by_os,
-            git_state,
-            ..
-        } => {
-            if !*verified_by_os {
-                return Err(ArlogError::InvalidCompletionEvidence {
-                    task: task.to_owned(),
-                    reason: "proof event was not verified by OS",
-                });
-            }
-            if *exit_code != 0 || *stage != ProofStage::Green {
-                return Err(ArlogError::InvalidCompletionEvidence {
-                    task: task.to_owned(),
-                    reason: "proof event must be a passing GREEN proof with exit_code 0",
-                });
-            }
-            if proof_task != task {
-                return Err(ArlogError::InvalidCompletionEvidence {
-                    task: task.to_owned(),
-                    reason: "proof event task does not match StateUpdate task",
-                });
-            }
-            Ok(git_state.clone())
-        }
-        _ => Err(ArlogError::InvalidCompletionEvidence {
+    verify_cited_event_integrity_and_attestation(tx.branch(), seq, &referenced, ctx)?;
+
+    let EventDetail::Proof {
+        task: proof_task,
+        exit_code,
+        stage,
+        verified_by_os,
+        git_state,
+        env_fingerprint,
+        ..
+    } = &referenced.detail
+    else {
+        return Err(ArlogError::InvalidCompletionEvidence {
             task: task.to_owned(),
             reason: "completion evidence must reference a Proof event",
-        }),
+        });
+    };
+
+    if !*verified_by_os {
+        return Err(ArlogError::InvalidCompletionEvidence {
+            task: task.to_owned(),
+            reason: "proof event was not verified by OS",
+        });
     }
+    if *exit_code != 0 || *stage != ProofStage::Green {
+        return Err(ArlogError::InvalidCompletionEvidence {
+            task: task.to_owned(),
+            reason: "proof event must be a passing GREEN proof with exit_code 0",
+        });
+    }
+    if proof_task != task {
+        return Err(ArlogError::InvalidCompletionEvidence {
+            task: task.to_owned(),
+            reason: "proof event task does not match StateUpdate task",
+        });
+    }
+
+    // Remote attested proofs require a clean Git working tree on a matching committed HEAD.
+    let is_remote = referenced
+        .machine_id
+        .as_deref()
+        .is_some_and(|proof_mid| ctx.local_machine_id != Some(proof_mid));
+    if is_remote {
+        validate_remote_clean_git_requirement(
+            task,
+            seq,
+            git_state.as_ref(),
+            ctx.current_workspace_state,
+        )?;
+    }
+
+    validate_proof_git_freshness(task, seq, git_state.as_ref(), ctx.current_workspace_state)?;
+
+    // Opt-in local policy: require proof environment fingerprint to match local host/toolchain.
+    if ctx.require_local_env_proof {
+        let Some(local_env) = ctx.current_env else {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq: seq,
+                reason:
+                    "local environment fingerprint unavailable while require_local_env_proof is enabled"
+                        .to_owned(),
+            });
+        };
+        let Some(proof_env) = env_fingerprint else {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq: seq,
+                reason:
+                    "proof lacks environment fingerprint while require_local_env_proof is enabled"
+                        .to_owned(),
+            });
+        };
+        if proof_env != local_env {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq: seq,
+                reason: format!(
+                    "proof environment `{}` differs from local environment `{}` (require_local_env_proof is enabled)",
+                    proof_env.display_token(),
+                    local_env.display_token()
+                ),
+            });
+        }
+    }
+
+    Ok(())
 }
 
-fn validate_completion_evidence<Tx: LedgerWriteTx>(
+fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifier>(
     tx: &mut Tx,
     state: &SessionState,
     task: &str,
     evidence: &CompletionEvidence,
-    current_workspace_state: Option<&GitStateBinding>,
+    ctx: &CompletionCheckContext<'_, H, SV>,
 ) -> Result<(), ArlogError> {
     evidence.validate_bounds(task)?;
     match evidence {
         CompletionEvidence::Proof { seq } => {
-            let proof_git_state = validate_single_green_proof(tx, task, *seq)?;
-
+            validate_single_green_proof(tx, task, *seq, ctx)?;
             let is_latest = state
                 .tasks
                 .get(task)
@@ -1970,12 +2330,6 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                     reason: "proof is stale or superseded by a newer proof for this task",
                 });
             }
-            validate_proof_git_freshness(
-                task,
-                *seq,
-                proof_git_state.as_ref(),
-                current_workspace_state,
-            )?;
             Ok(())
         }
         CompletionEvidence::ProofSet { seqs } => {
@@ -1998,13 +2352,7 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                         reason: "proof in proof_set predates a failed proof for this task",
                     });
                 }
-                let proof_git_state = validate_single_green_proof(tx, task, seq)?;
-                validate_proof_git_freshness(
-                    task,
-                    seq,
-                    proof_git_state.as_ref(),
-                    current_workspace_state,
-                )?;
+                validate_single_green_proof(tx, task, seq, ctx)?;
             }
             Ok(())
         }
@@ -2040,6 +2388,12 @@ fn validate_completion_evidence<Tx: LedgerWriteTx>(
                     reason: "referenced human waiver event not found in ledger",
                 }
             })?;
+            verify_cited_event_integrity_and_attestation(
+                tx.branch(),
+                *decision_seq,
+                &referenced,
+                ctx,
+            )?;
             match &referenced.detail {
                 EventDetail::HumanDecision {
                     authority_tier: AuthorityTier::HumanCli,

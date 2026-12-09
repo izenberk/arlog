@@ -170,9 +170,12 @@ pub(crate) fn handle_session<WOut: Write>(
     match args.command {
         SessionCommand::New(new_args) => {
             let source_branch = rt.resolve_branch(branch_override)?;
-            let res =
-                rt.store
-                    .rollover_session(&source_branch, new_args.carry_open, &new_args.actor)?;
+            let res = rt.store.rollover_session_with_signer(
+                &source_branch,
+                new_args.carry_open,
+                &new_args.actor,
+                rt.signer(),
+            )?;
             let summary = if new_args.carry_open {
                 format!(
                     "Started new session `{}` (parent: `{}`, source branch: `{}`; carried goal={}, tasks={}, gates={}, decisions={}, events={})",
@@ -613,7 +616,20 @@ pub(crate) fn handle_verify<WOut: Write>(
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
     let verified_tip = rt.query.verify_chain(&branch)?;
-    let msg = format!("VERIFIED branch `{branch}` (events: {verified_tip})");
+    let registry = rt.store.load_machine_registry()?;
+    let att = rt.query.verify_attestations(
+        &branch,
+        registry.as_ref(),
+        &crate::adapters::outbound::Ed25519SignatureVerifier,
+    )?;
+    let msg = if att.verified_signed > 0 {
+        format!(
+            "VERIFIED branch `{branch}` (events: {verified_tip}, signed: {}, legacy: {})",
+            att.verified_signed, att.unsigned_legacy
+        )
+    } else {
+        format!("VERIFIED branch `{branch}` (events: {verified_tip})")
+    };
     let _ = writeln_out(stdout, &msg)?;
     Ok(EXIT_OK)
 }

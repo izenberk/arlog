@@ -1,16 +1,20 @@
 use std::fmt::Write as _;
 
-use crate::core::domain::{CompletionEvidence, ProofStage, SessionState};
+use crate::core::domain::{CompletionEvidence, EnvFingerprint, ProofStage, SessionState};
 
 use super::sanitize::sanitize_single_line;
 use super::{
     MAX_DASHBOARD_COMPLETED_TASKS, MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES,
-    VerificationBadge, a2h_intent_str, authority_tier_str, format_git_binding_token,
-    proof_stage_str, security_violation_str, short_hash, sorted_pending_gates, task_status_str,
-    verification_badge, windowed_tasks,
+    VerificationBadge, a2h_intent_str, authority_tier_str, format_env_fingerprint_token,
+    format_git_binding_token, proof_stage_str, security_violation_str, short_hash,
+    sorted_pending_gates, task_status_str, verification_badge, windowed_tasks,
 };
 
-pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -> String {
+pub(crate) fn render_dashboard(
+    state: &SessionState,
+    show_all_completed: bool,
+    local_env: Option<&EnvFingerprint>,
+) -> String {
     let mut out = String::with_capacity(1024);
 
     let session = sanitize_single_line(&state.session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
@@ -85,7 +89,8 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
             let _ = writeln!(out, "- {safe_name} [{status}] [{}]", badge.as_str());
 
             if let Some(claim) = &record.claim {
-                let holder = sanitize_single_line(&claim.actor, MAX_IDENTIFIER_DISPLAY_BYTES);
+                let holder_raw = claim.display_holder();
+                let holder = sanitize_single_line(&holder_raw, MAX_IDENTIFIER_DISPLAY_BYTES);
                 let _ = writeln!(out, "    Claim    : {holder} (seq #{})", claim.claimed_seq);
             }
             if let Some(reclaim) = &record.last_reclaim {
@@ -105,6 +110,32 @@ pub(crate) fn render_dashboard(state: &SessionState, show_all_completed: bool) -
 
             let proof_summary = format_proof_summary(record, badge);
             let _ = writeln!(out, "    Proof    : {proof_summary}");
+            if let Some(proof_env) = &record.latest_proof_env {
+                let env_tok = format_env_fingerprint_token(proof_env);
+                let machine_suffix = record
+                    .latest_proof_machine_id
+                    .as_deref()
+                    .map(|m| {
+                        format!(
+                            " [machine: {}]",
+                            sanitize_single_line(m, MAX_IDENTIFIER_DISPLAY_BYTES)
+                        )
+                    })
+                    .unwrap_or_default();
+                let mismatch_suffix = local_env
+                    .filter(|local| *local != proof_env)
+                    .map(|local| {
+                        format!(
+                            " [CROSS-ENV MISMATCH vs local {}]",
+                            format_env_fingerprint_token(local)
+                        )
+                    })
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "    ProofEnv : {env_tok}{machine_suffix}{mismatch_suffix}"
+                );
+            }
             let _ = writeln!(
                 out,
                 "    Proofs   : {} ({} failed)",

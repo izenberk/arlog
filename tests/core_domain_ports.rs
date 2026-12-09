@@ -28,6 +28,8 @@ fn make_event(seq: u64, detail: EventDetail) -> Event {
         branch: DEFAULT_BRANCH.to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "deadbeef".to_owned(),
         detail,
@@ -73,6 +75,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
         EventDetail::StateUpdate {
             task: "Fix Redis Timeout".to_owned(),
@@ -312,6 +315,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         output_bytes: None,
         output_blake3: None,
         git_state: None,
+        env_fingerprint: None,
     };
     assert!(exact_snippet.validate().is_ok());
 
@@ -326,6 +330,7 @@ fn o4_bounds_and_schema_version_enforcement() {
         output_bytes: None,
         output_blake3: None,
         git_state: None,
+        env_fingerprint: None,
     };
     assert!(matches!(
         oversize_snippet.validate(),
@@ -525,6 +530,8 @@ fn o7_root_and_fork_state_initialization() {
             latest_proof_stage: Some(ProofStage::Red),
             latest_proof_verified: true,
             latest_proof_git: None,
+            latest_proof_env: None,
+            latest_proof_machine_id: None,
             latest_rationale_seq: Some(9),
             latest_rationale_summary: None,
             modified_files: vec!["src/worker.rs".to_owned()],
@@ -585,6 +592,8 @@ fn o7_root_and_fork_state_initialization() {
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(13),
         anchor_hash: "hash-at-13".to_owned(),
+        relocated_from_branch: None,
+        relocated_through_seq: None,
     };
     let forked = SessionState::from_fork(&meta, &root).expect("valid fork metadata");
 
@@ -862,6 +871,8 @@ where
             branch: tx.branch().to_owned(),
             actor: "dev".to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::Intent {
@@ -1258,6 +1269,8 @@ fn rt_med2_fork_validation_rejects_missing_or_mismatched_seq() {
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: None,
         anchor_hash: "abc".to_owned(),
+        relocated_from_branch: None,
+        relocated_through_seq: None,
     };
     assert!(matches!(
         SessionState::from_fork(&missing_seq, &base),
@@ -1274,6 +1287,8 @@ fn rt_med2_fork_validation_rejects_missing_or_mismatched_seq() {
         parent_branch: Some(DEFAULT_BRANCH.to_owned()),
         fork_seq: Some(5),
         anchor_hash: "abc".to_owned(),
+        relocated_from_branch: None,
+        relocated_through_seq: None,
     };
     assert!(matches!(
         SessionState::from_fork(&mismatched_seq, &base),
@@ -1301,6 +1316,8 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "1".repeat(64),
         detail: EventDetail::Proof {
@@ -1314,6 +1331,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
     };
     state.apply_event(&red_ev);
@@ -1327,6 +1345,8 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: "1".repeat(64),
         hash: "2".repeat(64),
         detail: EventDetail::Proof {
@@ -1340,6 +1360,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             output_bytes: None,
             output_blake3: None,
             git_state: None,
+            env_fingerprint: None,
         },
     };
     state.apply_event(&green_ev);
@@ -1360,6 +1381,8 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
         branch: "main".to_owned(),
         actor: "dev".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: "2".repeat(64),
         hash: "3".repeat(64),
         detail: EventDetail::HumanDecision {
@@ -1456,6 +1479,8 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         branch: "main".to_owned(),
         actor: VERIFIER_ACTOR.to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: String::new(),
         detail,
@@ -1614,6 +1639,8 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
         branch: "main".to_owned(),
         actor: "agent-1".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "a".repeat(64),
         detail: valid_set,
@@ -1636,6 +1663,7 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             output_bytes: Some(100),
             output_blake3: Some(bad_hex.to_owned()),
             git_state: None,
+            env_fingerprint: None,
         };
         assert!(matches!(
             bad_proof.validate(),
@@ -1832,6 +1860,8 @@ fn s14_o4_o5_rationale_filediff_artifacts_validation_and_reducer_wiring() {
         branch: "main".to_owned(),
         actor: "agent-1".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: GENESIS_HASH.to_owned(),
         hash: "a".repeat(64),
         detail,

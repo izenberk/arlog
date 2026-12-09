@@ -1,16 +1,16 @@
 use std::fmt::Write as _;
 
 use crate::core::domain::{
-    AuthorityTier, PendingHumanGate, RecordedDecision, SaeRateWindow, SecurityViolation,
-    SessionState, TaskRecord, validate_task_handoff_budget,
+    AuthorityTier, EnvFingerprint, PendingHumanGate, RecordedDecision, SaeRateWindow,
+    SecurityViolation, SessionState, TaskRecord, validate_task_handoff_budget,
 };
 use crate::error::ArlogError;
 
 use super::sanitize::{sanitize_single_line, yaml_quote};
 use super::{
     MAX_IDENTIFIER_DISPLAY_BYTES, MAX_SINGLE_LINE_BYTES, a2h_intent_str, authority_tier_str,
-    format_git_binding_token, proof_stage_str, security_violation_str, short_hash, task_status_str,
-    verification_badge,
+    format_env_fingerprint_token, format_git_binding_token, proof_stage_str,
+    security_violation_str, short_hash, task_status_str, verification_badge,
 };
 
 const TIGHT_BUDGET_THRESHOLD: usize = 768;
@@ -23,6 +23,7 @@ pub(crate) fn render_task_handoff(
     state: &SessionState,
     task: &str,
     max_bytes: usize,
+    local_env: Option<&EnvFingerprint>,
 ) -> Result<String, ArlogError> {
     validate_task_handoff_budget(max_bytes)?;
     let record = state
@@ -80,7 +81,7 @@ pub(crate) fn render_task_handoff(
 
     // Tier 2: Actionable task context (goal, spec_path, proof, rationale, depends_on, context_files)
     append_tier2_scalars(&mut out, state, record, text_cap, max_bytes);
-    append_tier2_proof_and_rationale(&mut out, record, text_cap, max_bytes);
+    append_tier2_proof_and_rationale(&mut out, record, local_env, text_cap, max_bytes);
     append_tier2_pointers(&mut out, state, record, id_cap, text_cap, max_bytes);
 
     // Tier 3: Supporting context (active decisions, modified_files, last_error)
@@ -166,7 +167,8 @@ fn append_tier0_header(
 
     match &record.claim {
         Some(claim) => {
-            let holder = yaml_quote_bounded(&claim.actor, id_cap);
+            let holder_raw = claim.display_holder();
+            let holder = yaml_quote_bounded(&holder_raw, id_cap);
             let claim_session = yaml_quote_bounded(&claim.session_id, id_cap);
             let full = format!(
                 "claim:\n  actor: {holder}\n  session: {claim_session}\n  seq: {}\n",
@@ -393,6 +395,7 @@ fn append_tier2_scalars(
 fn append_tier2_proof_and_rationale(
     out: &mut String,
     record: &TaskRecord,
+    local_env: Option<&EnvFingerprint>,
     text_cap: usize,
     max_bytes: usize,
 ) {
@@ -417,6 +420,16 @@ fn append_tier2_proof_and_rationale(
         );
     }
     let _ = try_push(out, &proof_block, max_bytes);
+    if let Some(proof_env) = &record.latest_proof_env {
+        let env_line = format!(
+            "latest_proof_env: {}\n",
+            yaml_quote_bounded(&format_env_fingerprint_token(proof_env), text_cap)
+        );
+        let _ = try_push(out, &env_line, max_bytes);
+        if local_env.is_some_and(|local| local != proof_env) {
+            let _ = try_push(out, "cross_env_mismatch: true\n", max_bytes);
+        }
+    }
 
     if let Some(rat_seq) = record.latest_rationale_seq {
         let mut rat_block = format!("latest_rationale_seq: {rat_seq}\n");

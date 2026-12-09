@@ -10,7 +10,7 @@ use crate::adapters::outbound::filestore::segments::{
 };
 use crate::core::domain::{
     BranchMeta, Config, Event, EventDetail, SCHEMA_VERSION_V1, SecurityViolation, SessionState,
-    VERIFIER_ACTOR, validate_branch_name, validate_session_id,
+    VERIFIER_ACTOR, validate_branch_name,
 };
 use crate::core::ports::{Clock, Hasher};
 use crate::error::ArlogError;
@@ -37,8 +37,13 @@ fn scan_local_branch_events_with_mode<H: Hasher>(
     hasher: &H,
     verify_hashes: bool,
 ) -> Result<LocalBranchScan, ArlogError> {
-    validate_session_id(&meta.session_id)?;
-    validate_branch_name(&meta.branch)?;
+    if let Err(err) = meta.validate() {
+        return Err(ArlogError::CorruptLedger {
+            branch: meta.branch.clone(),
+            seq: meta.fork_seq,
+            reason: format!("invalid branch metadata: {err}"),
+        });
+    }
 
     let segments = list_segments(branch_dir)?;
     let mut events = Vec::new();
@@ -69,7 +74,7 @@ fn scan_local_branch_events_with_mode<H: Hasher>(
                     reason: format!("invalid event envelope: {err}"),
                 });
             }
-            if ev.branch != meta.branch || ev.session != meta.session_id {
+            if ev.branch != meta.expected_event_branch(ev.seq) || ev.session != meta.session_id {
                 return Err(ArlogError::CorruptLedger {
                     branch: meta.branch.clone(),
                     seq: Some(ev.seq),
@@ -127,10 +132,28 @@ fn scan_local_branch_events_with_mode<H: Hasher>(
         }
     }
 
+    if torn_tail.is_none()
+        && let Some(through) = meta.relocated_through_seq
+    {
+        let tip_seq = events
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(meta.fork_seq.unwrap_or(0));
+        if tip_seq < through {
+            return Err(ArlogError::CorruptLedger {
+                branch: meta.branch.clone(),
+                seq: Some(through),
+                reason: format!(
+                    "relocated branch log tip seq {tip_seq} is behind relocated_through_seq {through}"
+                ),
+            });
+        }
+    }
+
     Ok(LocalBranchScan { events, torn_tail })
 }
 
-fn verify_state_not_ahead_of_log(
+pub(crate) fn verify_state_not_ahead_of_log(
     meta: &BranchMeta,
     state: &SessionState,
     events: &[Event],
@@ -231,6 +254,8 @@ pub fn recover_and_reconcile_write<H: Hasher, C: Clock>(
             branch: meta.branch.clone(),
             actor: VERIFIER_ACTOR.to_owned(),
             model_id: None,
+            machine_id: None,
+            attestation: None,
             prev_hash: state.last_hash.clone(),
             hash: String::new(),
             detail: EventDetail::SecurityAudit {
@@ -261,7 +286,10 @@ pub fn recover_and_reconcile_write<H: Hasher, C: Clock>(
     Ok(state)
 }
 
-fn validate_state_matches_meta(meta: &BranchMeta, state: &SessionState) -> Result<(), ArlogError> {
+pub(crate) fn validate_state_matches_meta(
+    meta: &BranchMeta,
+    state: &SessionState,
+) -> Result<(), ArlogError> {
     if state.schema_version != SCHEMA_VERSION_V1 {
         return Err(ArlogError::UnsupportedSchemaVersion {
             found: state.schema_version,
@@ -477,7 +505,10 @@ fn read_full_chain_with_mode<H: Hasher>(
         match (parent, fork_seq) {
             (Some(parent_name), Some(f_seq)) => {
                 current_branch = parent_name;
-                next_limit = Some(f_seq);
+                // Propagate the monotonic minimum ceiling up the ancestry stack so a
+                // grandchild forked at `fork_seq < parent.fork_seq` never inherits
+                // excess events past its own fork anchor.
+                next_limit = Some(next_limit.map_or(f_seq, |cur| cur.min(f_seq)));
             }
             (None, None) => break,
             _ => {
@@ -492,10 +523,11 @@ fn read_full_chain_with_mode<H: Hasher>(
 
     stack.reverse();
     let mut full_events: Vec<Event> = Vec::new();
+    let mut prev_full_len_events: Vec<Event> = Vec::new();
 
     for seg in stack {
         if let Some(fork_seq) = seg.meta.fork_seq {
-            let anchor_event = full_events
+            let anchor_event = prev_full_len_events
                 .iter()
                 .find(|ev| ev.seq == fork_seq)
                 .ok_or_else(|| ArlogError::CorruptLedger {
@@ -511,13 +543,15 @@ fn read_full_chain_with_mode<H: Hasher>(
                     found: anchor_event.hash.clone(),
                 });
             }
+            // Trim untruncated verification buffer to this segment's own fork point.
+            prev_full_len_events.retain(|ev| ev.seq <= fork_seq);
         }
 
         for ev in seg.events {
-            if seg.take_until_seq.is_some_and(|limit| ev.seq > limit) {
-                break;
+            prev_full_len_events.push(ev.clone());
+            if seg.take_until_seq.is_none_or(|limit| ev.seq <= limit) {
+                full_events.push(ev);
             }
-            full_events.push(ev);
         }
     }
 

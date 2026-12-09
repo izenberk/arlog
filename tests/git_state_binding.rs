@@ -1042,6 +1042,8 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
                 branch: "main".to_owned(),
                 actor: "arlog-verifier".to_owned(),
                 model_id: None,
+                machine_id: None,
+                attestation: None,
                 prev_hash: state.last_hash.clone(),
                 hash: String::new(),
                 detail: EventDetail::Proof {
@@ -1055,6 +1057,7 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
                     output_bytes: None,
                     output_blake3: None,
                     git_state: None,
+                    env_fingerprint: None,
                 },
             };
             legacy_ev.hash = hasher.compute_event_hash(&legacy_ev)?;
@@ -1260,6 +1263,8 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         branch: "main".to_owned(),
         actor: "arlog-verifier".to_owned(),
         model_id: None,
+        machine_id: None,
+        attestation: None,
         prev_hash: "GENESIS".to_owned(),
         hash: "c".repeat(64),
         detail: EventDetail::Proof {
@@ -1273,6 +1278,7 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
             output_bytes: None,
             output_blake3: None,
             git_state: Some(binding),
+            env_fingerprint: None,
         },
     };
     let mut state = SessionState::new_root("2026-12-07-001", "main");

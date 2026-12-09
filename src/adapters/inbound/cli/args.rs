@@ -70,6 +70,12 @@ pub enum Command {
     Session(SessionArgs),
     /// Claim, release, or forcibly reclaim a task on the active branch (Tier 2 HumanCli)
     Claim(ClaimArgs),
+    /// Manage per-machine Ed25519 identity and trusted peer registry (Tier 2 HumanCli)
+    Machine(MachineArgs),
+    /// Export or import workspace E2EE recovery tokens (Tier 2 HumanCli)
+    Key(KeyArgs),
+    /// Synchronize end-to-end encrypted ledgers via Git orphan refs or portable bundle files (Tier 2 HumanCli)
+    Sync(SyncArgs),
     /// Print or install the bundled arlog-ops agent skill
     Skill(SkillArgs),
     /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
@@ -525,4 +531,247 @@ pub struct SkillInstallArgs {
     /// Overwrite an existing regular `SKILL.md` file (symlinks are still rejected)
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MachineArgs {
+    #[command(subcommand)]
+    pub command: MachineCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MachineCommand {
+    /// Initialize local device Ed25519 identity, workspace E2EE key, and enroll this machine
+    Init(MachineInitArgs),
+    /// List enrolled and revoked machines in .arlog/machines.json
+    List(MachineListArgs),
+    /// Trust an external peer machine's Ed25519 public key in .arlog/machines.json
+    Trust(MachineTrustArgs),
+    /// Revoke a previously enrolled machine in .arlog/machines.json
+    Revoke(MachineRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MachineInitArgs {
+    /// Explicit machine identifier (defaults to sanitized hostname + random hex suffix)
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Human-readable label for this workstation (e.g. "desktop", "macbook-pro")
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Optional passphrase to encrypt the workspace E2EE key at rest (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MachineListArgs {
+    /// Emit raw MachineRegistry as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MachineTrustArgs {
+    /// Peer machine identifier
+    #[arg(long)]
+    pub id: String,
+
+    /// Peer 32-byte Ed25519 public key encoded as 43-char base64url (no padding)
+    #[arg(long, allow_hyphen_values = true)]
+    pub pubkey: String,
+
+    /// Optional human-readable workstation label
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MachineRevokeArgs {
+    /// Machine identifier to revoke
+    #[arg(long)]
+    pub id: String,
+
+    /// Non-empty audit reason for revocation
+    #[arg(long)]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct KeyArgs {
+    #[command(subcommand)]
+    pub command: KeyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Export a checksummed workspace E2EE recovery token (`arlog-rec-v2:` or `arlog-rec-v2p:`)
+    ExportRecovery(KeyExportRecoveryArgs),
+    /// Import a workspace E2EE recovery token into the local external keystore
+    ImportRecovery(KeyImportRecoveryArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct KeyExportRecoveryArgs {
+    /// Passphrase to unlock a passphrase-protected local workspace key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Optional passphrase to wrap the exported token with Argon2id + XChaCha20-Poly1305
+    #[arg(long, allow_hyphen_values = true)]
+    pub wrap_passphrase: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("recovery_source")
+        .required(true)
+        .multiple(false)
+        .args(["token", "token_file"])
+))]
+pub struct KeyImportRecoveryArgs {
+    /// Checksummed recovery token (`arlog-rec-v2:...` or `arlog-rec-v2p:...`)
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Regular file containing the recovery token (<= 512 bytes)
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+
+    /// Passphrase to unwrap an `arlog-rec-v2p:` token (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Optional passphrase to encrypt the imported key at rest in the local keystore
+    #[arg(long, allow_hyphen_values = true)]
+    pub lock_passphrase: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    #[command(subcommand)]
+    pub command: SyncCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCommand {
+    /// Export an authenticated, E2EE encrypted sync bundle file (excludes .arlog/config.json)
+    Export(SyncExportArgs),
+    /// Verify, decrypt, plan, and atomically import an E2EE sync bundle file
+    Import(SyncImportArgs),
+    /// Push an authenticated E2EE snapshot to a per-machine Git orphan ref (refs/arlog/*)
+    Push(SyncPushArgs),
+    /// Fetch, verify, decrypt, plan, and atomically import peer E2EE snapshots from Git orphan refs
+    Pull(SyncPullArgs),
+    /// Inspect local and remote refs/arlog/* synchronization status (read-only)
+    Status(SyncStatusArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SyncPushArgs {
+    /// Configured Git remote name to push to
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit push summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncPullArgs {
+    /// Configured Git remote name to pull from
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+
+    /// Pull only a specific peer machine ID instead of all peer refs
+    #[arg(long)]
+    pub machine: Option<String>,
+
+    /// Explicit workspace ULID when bootstrapping an unenrolled workspace
+    #[arg(long)]
+    pub workspace_id: Option<String>,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Fetch, verify, and plan sync actions without mutating .arlog/ or local tracking refs
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit pull summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncStatusArgs {
+    /// Configured Git remote name to inspect
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+
+    /// Explicit workspace ULID when local workspace is not yet enrolled
+    #[arg(long)]
+    pub workspace_id: Option<String>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Inspect only local registry and local tracking refs without contacting the Git remote
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Emit status report as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncExportArgs {
+    /// Destination file path for the encrypted sync bundle (<= 64 MiB)
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Emit export summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncImportArgs {
+    /// Source encrypted sync bundle file path (<= 64 MiB)
+    #[arg(long = "in")]
+    pub input: PathBuf,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Verify and plan sync actions without mutating .arlog/
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit import summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
 }
