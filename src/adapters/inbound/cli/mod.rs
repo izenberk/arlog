@@ -152,6 +152,7 @@ where
             branch_override,
             tz_flag,
             stdout,
+            stderr,
         ),
         Command::Update(update_args) => {
             return match update::handle_update(

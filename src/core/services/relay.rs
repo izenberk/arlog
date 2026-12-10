@@ -99,6 +99,130 @@ where
         Ok(meta)
     }
 
+    /// Pre-verify signed request headers (`±300s` replay window, workspace existence, role/slot
+    /// isolation, revocation, key_id, Ed25519 signature, monotonic `seq`, and projected quota)
+    /// under a shared read lock BEFORE the HTTP adapter buffers any request body bytes.
+    pub fn preverify_authenticated_head(
+        &self,
+        auth: &RelayAuthEnvelope,
+        expected_method: &str,
+        expected_path: &str,
+        target_slot_machine: Option<&str>,
+        content_length: usize,
+    ) -> Result<(), ArlogError> {
+        auth.validate()?;
+        self.verify_clock_and_route(auth, expected_method, expected_path)?;
+
+        if expected_method == "POST" {
+            if auth.actor_kind != RelayActorKind::Root {
+                return Err(ArlogError::RelayForbidden {
+                    reason: "relay admin mutations require workspace root authority".to_owned(),
+                });
+            }
+        } else if expected_method == "PUT" {
+            let target_mid = target_slot_machine.ok_or(ArlogError::InvalidInput {
+                field: "machine_id",
+                reason: "missing target slot machine_id",
+            })?;
+            validate_machine_id(target_mid)?;
+            if auth.actor_kind != RelayActorKind::Machine {
+                return Err(ArlogError::RelayForbidden {
+                    reason: "only an enrolled machine may push to a snapshot slot".to_owned(),
+                });
+            }
+            let caller_mid = auth.machine_id.as_deref().unwrap_or("");
+            if caller_mid != target_mid {
+                return Err(ArlogError::RelayForbidden {
+                    reason: format!(
+                        "machine `{caller_mid}` cannot push to slot owned by `{target_mid}`"
+                    ),
+                });
+            }
+        }
+
+        let _guard = self.op_lock.read();
+        let meta = self.authenticate_locked(auth, &auth.body_blake3_hex)?;
+
+        if expected_method == "POST" {
+            let incoming_seq = auth.seq.ok_or_else(|| ArlogError::RelayConflict {
+                reason: "admin_seq is required for root admin mutations".to_owned(),
+            })?;
+            if incoming_seq == 0 || incoming_seq <= meta.admin_seq {
+                return Err(ArlogError::RelayConflict {
+                    reason: format!(
+                        "non-monotonic admin_seq {} (must be strictly greater than stored {})",
+                        incoming_seq, meta.admin_seq
+                    ),
+                });
+            }
+        } else if expected_method == "PUT"
+            && let Some(target_mid) = target_slot_machine
+        {
+            let incoming_seq = auth.seq.ok_or_else(|| ArlogError::RelayConflict {
+                reason: "snapshot_seq is required for snapshot push".to_owned(),
+            })?;
+            let previous_slot = meta.slots.get(target_mid);
+            let stored_seq = previous_slot.map(|s| s.snapshot_seq).unwrap_or(0);
+            if incoming_seq == 0 || incoming_seq <= stored_seq {
+                return Err(ArlogError::RelayConflict {
+                    reason: format!(
+                        "non-monotonic snapshot_seq {incoming_seq} for `{target_mid}` (must be > {stored_seq})"
+                    ),
+                });
+            }
+            let incoming_bytes = content_length as u64;
+            let previous_bytes = previous_slot.map(|s| s.size_bytes).unwrap_or(0);
+            let total_used = self.store.total_stored_bytes()?;
+            let effective_base = total_used.saturating_sub(previous_bytes);
+            let projected_used = effective_base.saturating_add(incoming_bytes);
+            let quota = self.store.quota_bytes();
+            if projected_used > quota {
+                return Err(ArlogError::RelayQuotaExceeded {
+                    used_bytes: effective_base,
+                    incoming_bytes,
+                    quota_bytes: quota,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse a signed admin JSON body once and apply it atomically under root authority.
+    pub fn apply_admin_mutation_json(
+        &self,
+        auth: &RelayAuthEnvelope,
+        body_bytes: &[u8],
+    ) -> Result<(RelayWorkspaceMeta, RelayAdminMutation), ArlogError> {
+        let max_admin_bytes = usize::try_from(MAX_RELAY_META_JSON_BYTES).unwrap_or(usize::MAX);
+        if body_bytes.len() > max_admin_bytes {
+            return Err(ArlogError::PayloadLimitExceeded {
+                size_bytes: body_bytes.len(),
+                max_bytes: max_admin_bytes,
+            });
+        }
+        if auth.actor_kind != RelayActorKind::Root {
+            return Err(ArlogError::RelayForbidden {
+                reason: "relay admin mutations require workspace root authority".to_owned(),
+            });
+        }
+        let expected_path = relay_admin_path(&auth.workspace_id);
+        let body_sha = self.preverify_request_envelope(auth, "POST", &expected_path, body_bytes)?;
+
+        let _guard = self.op_lock.write();
+        let mut meta = self.authenticate_locked(auth, &body_sha)?;
+
+        let parsed_body: RelayAdminMutation =
+            serde_json::from_slice(body_bytes).map_err(|source| ArlogError::Serialization {
+                context: "parse signed relay admin mutation body",
+                source,
+            })?;
+        parsed_body.validate()?;
+
+        self.commit_admin_mutation_locked(auth, &mut meta, &parsed_body)?;
+        Ok((meta, parsed_body))
+    }
+
     /// Root-gated remote admin mutation (`EnrollMachine` or `RevokeMachine`) protected by
     /// root Ed25519 signature, `±300s` replay window, strict JSON binding to signed `body_bytes`,
     /// and strictly monotonic `admin_seq`.
@@ -138,7 +262,16 @@ where
 
         let _guard = self.op_lock.write();
         let mut meta = self.authenticate_locked(auth, &body_sha)?;
+        self.commit_admin_mutation_locked(auth, &mut meta, &parsed_body)?;
+        Ok(meta)
+    }
 
+    fn commit_admin_mutation_locked(
+        &self,
+        auth: &RelayAuthEnvelope,
+        meta: &mut RelayWorkspaceMeta,
+        mutation: &RelayAdminMutation,
+    ) -> Result<(), ArlogError> {
         let incoming_seq = auth.seq.ok_or_else(|| ArlogError::RelayConflict {
             reason: "admin_seq is required for root admin mutations".to_owned(),
         })?;
@@ -152,20 +285,21 @@ where
         }
 
         let now_rfc3339 = self.clock.utc_rfc3339();
-        match parsed_body {
+        match mutation {
             RelayAdminMutation::EnrollMachine {
                 machine_id,
                 key_id,
                 public_key,
                 label,
             } => {
-                self.verifier
-                    .verify_pubkey_and_key_id(&public_key, &key_id)?;
-                if let Some(existing) = meta.machines.get(&machine_id) {
+                self.verifier.verify_pubkey_and_key_id(public_key, key_id)?;
+                if let Some(existing) = meta.machines.get(machine_id) {
                     if existing.is_revoked() {
-                        return Err(ArlogError::MachineAlreadyRevoked { machine_id });
+                        return Err(ArlogError::MachineAlreadyRevoked {
+                            machine_id: machine_id.clone(),
+                        });
                     }
-                    if existing.public_key != public_key || existing.key_id != key_id {
+                    if existing.public_key != *public_key || existing.key_id != *key_id {
                         return Err(ArlogError::InvalidInput {
                             field: "machine_id",
                             reason: "machine_id is already enrolled with a different public key",
@@ -173,10 +307,10 @@ where
                     }
                     let mut updated = existing.clone();
                     if label.is_some() {
-                        updated.label = label;
+                        updated.label = label.clone();
                     }
                     updated.validate()?;
-                    meta.machines.insert(machine_id, updated);
+                    meta.machines.insert(machine_id.clone(), updated);
                 } else {
                     if meta.machines.len() >= MAX_RELAY_MACHINES_PER_WORKSPACE {
                         return Err(ArlogError::MachineLimitExceeded {
@@ -185,34 +319,37 @@ where
                     }
                     let entry = RelayMachineEntry {
                         machine_id: machine_id.clone(),
-                        key_id,
-                        public_key,
-                        label,
+                        key_id: key_id.clone(),
+                        public_key: public_key.clone(),
+                        label: label.clone(),
                         enrolled_at: now_rfc3339,
                         revoked_at: None,
                         revoke_reason: None,
                     };
                     entry.validate()?;
-                    meta.machines.insert(machine_id, entry);
+                    meta.machines.insert(machine_id.clone(), entry);
                 }
             }
             RelayAdminMutation::RevokeMachine { machine_id, reason } => {
-                let Some(entry) = meta.machines.get_mut(&machine_id) else {
-                    return Err(ArlogError::MachineNotFound { machine_id });
+                let Some(entry) = meta.machines.get_mut(machine_id) else {
+                    return Err(ArlogError::MachineNotFound {
+                        machine_id: machine_id.clone(),
+                    });
                 };
                 if entry.is_revoked() {
-                    return Err(ArlogError::MachineAlreadyRevoked { machine_id });
+                    return Err(ArlogError::MachineAlreadyRevoked {
+                        machine_id: machine_id.clone(),
+                    });
                 }
                 entry.revoked_at = Some(now_rfc3339);
-                entry.revoke_reason = Some(reason);
+                entry.revoke_reason = Some(reason.clone());
                 entry.validate()?;
             }
         }
 
         meta.admin_seq = incoming_seq;
         meta.validate()?;
-        self.store.save_workspace_meta(&meta)?;
-        Ok(meta)
+        self.store.save_workspace_meta(meta)
     }
 
     /// Push a verified encrypted `ARLOGBN2` snapshot to the authenticated machine's own slot.
@@ -401,15 +538,12 @@ where
         })
     }
 
-    fn preverify_request_envelope(
+    fn verify_clock_and_route(
         &self,
         auth: &RelayAuthEnvelope,
         expected_method: &str,
         expected_path: &str,
-        body_bytes: &[u8],
-    ) -> Result<String, ArlogError> {
-        auth.validate()?;
-
+    ) -> Result<(), ArlogError> {
         let now = self.clock.unix_secs();
         let skew = now.abs_diff(auth.timestamp_unix);
         if skew > MAX_RELAY_CLOCK_SKEW_SECS {
@@ -428,6 +562,18 @@ where
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn preverify_request_envelope(
+        &self,
+        auth: &RelayAuthEnvelope,
+        expected_method: &str,
+        expected_path: &str,
+        body_bytes: &[u8],
+    ) -> Result<String, ArlogError> {
+        auth.validate()?;
+        self.verify_clock_and_route(auth, expected_method, expected_path)?;
 
         let actual_body_sha = self.verifier.compute_blake3_hex(body_bytes);
         if actual_body_sha != auth.body_blake3_hex {

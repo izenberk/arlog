@@ -315,11 +315,16 @@ impl RelayStore for FileRelayStore {
             None => return Ok(None),
         };
         let meta: RelayWorkspaceMeta =
-            serde_json::from_slice(&raw).map_err(|source| ArlogError::Serialization {
-                context: "read relay workspace meta.json",
-                source,
+            serde_json::from_slice(&raw).map_err(|_| ArlogError::CorruptLedger {
+                branch: workspace_id.to_owned(),
+                seq: None,
+                reason: "corrupt relay workspace meta.json".to_owned(),
             })?;
-        meta.validate()?;
+        meta.validate().map_err(|_| ArlogError::CorruptLedger {
+            branch: workspace_id.to_owned(),
+            seq: None,
+            reason: "invalid relay workspace meta.json schema".to_owned(),
+        })?;
         if meta.workspace_id != workspace_id {
             return Err(ArlogError::CorruptLedger {
                 branch: workspace_id.to_owned(),
@@ -431,9 +436,9 @@ impl RelayStore for FileRelayStore {
         validate_workspace_id(workspace_id)?;
         validate_machine_id(machine_id)?;
         let ws_dir = self.workspace_dir(workspace_id);
-        validate_existing_safe_dir(&ws_dir, "relay workspace directory")?;
+        validate_existing_internal_dir(&ws_dir, workspace_id, Some(snapshot_seq))?;
         let snap_dir = self.snapshots_dir(workspace_id);
-        validate_existing_safe_dir(&snap_dir, "relay snapshots directory")?;
+        validate_existing_internal_dir(&snap_dir, workspace_id, Some(snapshot_seq))?;
 
         let path = self.snapshot_path(workspace_id, machine_id, snapshot_seq);
         let Some(buf) = read_regular_file_bounded_no_symlink(
@@ -486,9 +491,13 @@ fn read_regular_file_bounded_no_symlink(
         });
     }
     if lmeta.len() > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(lmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        return Err(ArlogError::CorruptLedger {
+            branch: workspace_id.to_owned(),
+            seq,
+            reason: format!(
+                "stored relay file size {} exceeds maximum bound of {max_bytes} bytes",
+                lmeta.len()
+            ),
         });
     }
 
@@ -514,9 +523,13 @@ fn read_regular_file_bounded_no_symlink(
         }
     }
     if fmeta.len() > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        return Err(ArlogError::CorruptLedger {
+            branch: workspace_id.to_owned(),
+            seq,
+            reason: format!(
+                "stored relay file size {} exceeds maximum bound of {max_bytes} bytes",
+                fmeta.len()
+            ),
         });
     }
 
@@ -525,9 +538,13 @@ fn read_regular_file_bounded_no_symlink(
         .read_to_end(&mut buf)
         .map_err(|source| ArlogError::Io { context, source })?;
     if (buf.len() as u64) > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: buf.len(),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        return Err(ArlogError::CorruptLedger {
+            branch: workspace_id.to_owned(),
+            seq,
+            reason: format!(
+                "stored relay file size {} exceeds maximum bound of {max_bytes} bytes",
+                buf.len()
+            ),
         });
     }
     Ok(Some(buf))
@@ -577,6 +594,33 @@ fn reject_symlink(path: &Path, label: &'static str) -> Result<(), ArlogError> {
             source,
         }),
     }
+}
+
+fn validate_existing_internal_dir(
+    path: &Path,
+    workspace_id: &str,
+    seq: Option<u64>,
+) -> Result<(), ArlogError> {
+    let md = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ArlogError::CorruptLedger {
+                branch: workspace_id.to_owned(),
+                seq,
+                reason: "expected relay workspace storage directory is missing".to_owned(),
+            }
+        } else {
+            ArlogError::Io {
+                context: "stat relay internal directory",
+                source: err,
+            }
+        }
+    })?;
+    if md.file_type().is_symlink() || !md.file_type().is_dir() {
+        return Err(ArlogError::KeystoreSecurityViolation {
+            reason: "relay internal storage directory must be a non-symlink directory".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_existing_safe_dir(path: &Path, label: &'static str) -> Result<(), ArlogError> {

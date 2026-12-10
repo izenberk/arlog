@@ -807,6 +807,27 @@ pub enum ServeCommand {
     Bootstrap(ServeBootstrapArgs),
     /// Inspect local relay storage telemetry and bootstrapped workspaces (read-only)
     Status(ServeStatusArgs),
+    /// Run the zero-knowledge HTTP/1.1 + SSE live sync relay server in the foreground
+    Run(ServeRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ServeRunArgs {
+    /// Relay data directory storing workspace metadata and opaque encrypted snapshots
+    #[arg(long)]
+    pub data_dir: PathBuf,
+
+    /// Socket address to bind (IP:port; default loopback 127.0.0.1:8787)
+    #[arg(long, default_value = crate::core::domain::DEFAULT_RELAY_BIND_ADDR)]
+    pub bind: String,
+
+    /// Total relay storage quota in bytes (minimum 1 MiB, default 2 GiB)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_QUOTA_BYTES)]
+    pub quota_bytes: u64,
+
+    /// Maximum request and transfer timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_TIMEOUT_SECS)]
+    pub timeout: u64,
 }
 
 #[derive(Debug, Args)]
