@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,18 @@ use crate::error::ArlogError;
 
 /// Canonical lowercase hexadecimal length of a 32-byte BLAKE3 digest.
 pub const BLAKE3_HEX_LEN: usize = 64;
+
+pub const RELAY_HEADER_PROTOCOL: &str = "X-Arlog-Protocol";
+pub const RELAY_HEADER_ACTOR: &str = "X-Arlog-Actor";
+pub const RELAY_HEADER_WORKSPACE: &str = "X-Arlog-Workspace";
+pub const RELAY_HEADER_MACHINE: &str = "X-Arlog-Machine";
+pub const RELAY_HEADER_KEY_ID: &str = "X-Arlog-Key-Id";
+pub const RELAY_HEADER_TIMESTAMP: &str = "X-Arlog-Timestamp";
+pub const RELAY_HEADER_SEQ: &str = "X-Arlog-Seq";
+pub const RELAY_HEADER_BODY_SHA: &str = "X-Arlog-Body-Sha";
+pub const RELAY_HEADER_SIGNATURE: &str = "X-Arlog-Signature";
+pub const RELAY_HEADER_SNAPSHOT_SEQ: &str = "X-Arlog-Snapshot-Seq";
+pub const RELAY_HEADER_BUNDLE_ID: &str = "X-Arlog-Bundle-Id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +56,7 @@ impl RelayActorKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayAuthEnvelope {
     pub protocol_version: u16,
     pub method: String,
@@ -58,6 +71,24 @@ pub struct RelayAuthEnvelope {
     pub seq: Option<u64>,
     pub body_blake3_hex: String,
     pub signature_b64: String,
+}
+
+impl fmt::Debug for RelayAuthEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayAuthEnvelope")
+            .field("protocol_version", &self.protocol_version)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("actor_kind", &self.actor_kind)
+            .field("workspace_id", &self.workspace_id)
+            .field("machine_id", &self.machine_id)
+            .field("key_id", &self.key_id)
+            .field("timestamp_unix", &self.timestamp_unix)
+            .field("seq", &self.seq)
+            .field("body_blake3_hex", &self.body_blake3_hex)
+            .field("signature_b64", &"[REDACTED_SIGNATURE]")
+            .finish()
+    }
 }
 
 impl RelayAuthEnvelope {
@@ -397,6 +428,50 @@ pub struct RelayStatusSnapshot {
     pub total_bytes: u64,
     pub quota_bytes: u64,
     pub workspace_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayHealthResponse {
+    pub status: String,
+    pub protocol_version: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayAdminResponse {
+    pub workspace_id: String,
+    pub admin_seq: u64,
+    pub enrolled_machines: usize,
+    pub revoked_machines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySlotsResponse {
+    pub workspace_id: String,
+    pub slots: Vec<RelaySnapshotSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayResyncEvent {
+    pub workspace_id: String,
+}
+
+/// Format flat `X-Arlog-*` HTTP headers for a signed `RelayAuthEnvelope`.
+pub fn format_relay_auth_headers(auth: &RelayAuthEnvelope) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::with_capacity(9);
+    headers.push((RELAY_HEADER_PROTOCOL, auth.protocol_version.to_string()));
+    headers.push((RELAY_HEADER_ACTOR, auth.actor_kind.as_str().to_owned()));
+    headers.push((RELAY_HEADER_WORKSPACE, auth.workspace_id.clone()));
+    if let Some(mid) = &auth.machine_id {
+        headers.push((RELAY_HEADER_MACHINE, mid.clone()));
+    }
+    headers.push((RELAY_HEADER_KEY_ID, auth.key_id.clone()));
+    headers.push((RELAY_HEADER_TIMESTAMP, auth.timestamp_unix.to_string()));
+    if let Some(seq) = auth.seq {
+        headers.push((RELAY_HEADER_SEQ, seq.to_string()));
+    }
+    headers.push((RELAY_HEADER_BODY_SHA, auth.body_blake3_hex.clone()));
+    headers.push((RELAY_HEADER_SIGNATURE, auth.signature_b64.clone()));
+    headers
 }
 
 pub fn validate_relay_quota_bytes(quota_bytes: u64) -> Result<(), ArlogError> {

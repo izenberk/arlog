@@ -8,10 +8,13 @@ use crate::adapters::outbound::crypto::{
     FileKeystore, compute_key_id, decode_ed25519_pubkey, decode_recovery_token, decode_root_token,
     encode_recovery_token, encode_root_token, resolve_keystore_dir,
 };
-use crate::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
+use crate::adapters::outbound::{
+    Blake3Hasher, FileStore, RelayClientStateStore, RelayHttpClient, SystemClock, parse_relay_url,
+};
 use crate::core::domain::{
     MAX_RECOVERY_TOKEN_BYTES, MAX_RELAY_TOKEN_BYTES, MachineRecord, MachineRegistry,
-    validate_machine_id, validate_machine_label,
+    RelayAdminMutation, validate_machine_id, validate_machine_label, validate_relay_timeout_secs,
+    validate_revoke_reason, validate_workspace_id,
 };
 use crate::core::ports::{Clock, EventSigner};
 use crate::error::ArlogError;
@@ -19,8 +22,8 @@ use crate::error::ArlogError;
 use super::EXIT_OK;
 use super::args::{
     KeyArgs, KeyCommand, KeyExportRecoveryArgs, KeyImportRecoveryArgs, KeyInitRootArgs,
-    MachineArgs, MachineCommand, MachineInitArgs, MachineListArgs, MachineRevokeArgs,
-    MachineTrustArgs,
+    MachineArgs, MachineCommand, MachineEnrollArgs, MachineInitArgs, MachineListArgs,
+    MachineRevokeArgs, MachineTrustArgs,
 };
 use super::workspace::discover_workspace_root;
 
@@ -59,8 +62,11 @@ pub(crate) fn handle_machine<WOut: Write>(
         MachineCommand::Trust(trust_args) => {
             handle_machine_trust(trust_args, &store, &clock, stdout)
         }
+        MachineCommand::Enroll(enroll_args) => {
+            handle_machine_enroll(enroll_args, &root, &store, stdout)
+        }
         MachineCommand::Revoke(revoke_args) => {
-            handle_machine_revoke(revoke_args, &store, &clock, stdout)
+            handle_machine_revoke(revoke_args, &root, &store, &clock, stdout)
         }
     }
 }
@@ -302,15 +308,285 @@ fn handle_machine_trust<WOut: Write>(
     Ok(EXIT_OK)
 }
 
+fn resolve_relay_admin_workspace_id(
+    local_reg: Option<&MachineRegistry>,
+    flag_workspace_id: Option<&str>,
+) -> Result<String, ArlogError> {
+    if let Some(ws) = flag_workspace_id {
+        validate_workspace_id(ws)?;
+    }
+    match (local_reg, flag_workspace_id) {
+        (Some(reg), Some(flag_ws)) => {
+            if reg.workspace_id != flag_ws {
+                return Err(ArlogError::InvalidInput {
+                    field: "--workspace-id",
+                    reason: "does not match enrolled local workspace_id in .arlog/machines.json",
+                });
+            }
+            Ok(reg.workspace_id.clone())
+        }
+        (Some(reg), None) => Ok(reg.workspace_id.clone()),
+        (None, Some(flag_ws)) => Ok(flag_ws.to_owned()),
+        (None, None) => Err(ArlogError::InvalidInput {
+            field: "--workspace-id",
+            reason: "workspace is not enrolled locally; pass `--workspace-id <ULID>`",
+        }),
+    }
+}
+
+fn handle_machine_enroll<WOut: Write>(
+    args: MachineEnrollArgs,
+    workspace_root: &Path,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    validate_machine_id(&args.id)?;
+    if let Some(label) = &args.name {
+        validate_machine_label(label)?;
+    }
+    if args.admin_seq == Some(0) {
+        return Err(ArlogError::InvalidInput {
+            field: "--admin-seq",
+            reason: "`--admin-seq` must be >= 1",
+        });
+    }
+    validate_relay_timeout_secs(args.timeout)?;
+    let endpoint = parse_relay_url(&args.relay)?;
+
+    let local_reg = store.load_machine_registry()?;
+    let workspace_id =
+        resolve_relay_admin_workspace_id(local_reg.as_ref(), args.workspace_id.as_deref())?;
+
+    let (public_key, key_id, label) = match args.pubkey {
+        Some(pk) => {
+            let vk = decode_ed25519_pubkey(&pk)?;
+            let kid = compute_key_id(&vk.to_bytes());
+            if let Some(reg) = &local_reg
+                && let Some(rec) = reg.machines.get(&args.id)
+            {
+                if rec.is_revoked() {
+                    return Err(ArlogError::MachineAlreadyRevoked {
+                        machine_id: args.id,
+                    });
+                }
+                if rec.public_key != pk || rec.key_id != kid {
+                    return Err(ArlogError::InvalidInput {
+                        field: "--pubkey",
+                        reason: "provided public key does not match existing entry in local .arlog/machines.json",
+                    });
+                }
+            }
+            (pk, kid, args.name)
+        }
+        None => {
+            let Some(reg) = &local_reg else {
+                return Err(ArlogError::InvalidInput {
+                    field: "--pubkey",
+                    reason: "workspace has no local .arlog/machines.json; pass `--pubkey <B64URL>`",
+                });
+            };
+            let Some(rec) = reg.machines.get(&args.id) else {
+                return Err(ArlogError::InvalidInput {
+                    field: "--pubkey",
+                    reason: "machine not found in local .arlog/machines.json; pass `--pubkey <B64URL>`",
+                });
+            };
+            if rec.is_revoked() {
+                return Err(ArlogError::MachineAlreadyRevoked {
+                    machine_id: args.id,
+                });
+            }
+            (
+                rec.public_key.clone(),
+                rec.key_id.clone(),
+                args.name.or_else(|| rec.label.clone()),
+            )
+        }
+    };
+
+    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+    let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
+    let root_signer = keystore.load_root_signer(&workspace_id, passphrase.as_ref())?;
+
+    let mutation = RelayAdminMutation::EnrollMachine {
+        machine_id: args.id.clone(),
+        key_id: key_id.clone(),
+        public_key,
+        label,
+    };
+    let relay_label = endpoint.normalized_url.clone();
+    let client = RelayHttpClient::new(endpoint, args.timeout, SystemClock::new())?;
+    let resp =
+        client.submit_admin_mutation(&root_signer, &state_store, &mutation, args.admin_seq)?;
+
+    if args.json {
+        #[derive(serde::Serialize)]
+        struct MachineEnrollReport<'a> {
+            relay: &'a str,
+            workspace_id: &'a str,
+            machine_id: &'a str,
+            key_id: &'a str,
+            admin_seq: u64,
+            enrolled_machines: usize,
+            revoked_machines: usize,
+        }
+        let report = MachineEnrollReport {
+            relay: &relay_label,
+            workspace_id: &resp.workspace_id,
+            machine_id: &args.id,
+            key_id: &key_id,
+            admin_seq: resp.admin_seq,
+            enrolled_machines: resp.enrolled_machines,
+            revoked_machines: resp.revoked_machines,
+        };
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|source| ArlogError::Serialization {
+                context: "serialize machine enroll report",
+                source,
+            })?;
+        writeln!(stdout, "{rendered}").map_err(|source| ArlogError::Io {
+            context: "write machine enroll JSON",
+            source,
+        })?;
+    } else {
+        writeln!(
+            stdout,
+            "ENROLLED machine `{}` (key_id: {key_id}) on relay {relay_label} (workspace: {}, admin_seq: {}, enrolled: {}, revoked: {})",
+            args.id,
+            resp.workspace_id,
+            resp.admin_seq,
+            resp.enrolled_machines,
+            resp.revoked_machines
+        )
+        .map_err(|source| ArlogError::Io {
+            context: "write machine enroll output",
+            source,
+        })?;
+    }
+
+    Ok(EXIT_OK)
+}
+
 fn handle_machine_revoke<WOut: Write>(
     args: MachineRevokeArgs,
+    workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
     clock: &SystemClock,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
+    validate_machine_id(&args.id)?;
+    validate_revoke_reason(&args.reason)?;
+    if args.admin_seq == Some(0) {
+        return Err(ArlogError::InvalidInput {
+            field: "--admin-seq",
+            reason: "`--admin-seq` must be >= 1",
+        });
+    }
+    validate_relay_timeout_secs(args.timeout)?;
+
     let machine_id = args.id;
     let reason = args.reason;
     let revoked_at = clock.utc_rfc3339();
+
+    if let Some(relay_url) = args.relay {
+        let endpoint = parse_relay_url(&relay_url)?;
+        let local_reg = store.load_machine_registry()?;
+        let workspace_id =
+            resolve_relay_admin_workspace_id(local_reg.as_ref(), args.workspace_id.as_deref())?;
+
+        if !args.relay_only {
+            let Some(reg) = &local_reg else {
+                return Err(ArlogError::MachineNotFound {
+                    machine_id: machine_id.clone(),
+                });
+            };
+            if !reg.machines.contains_key(&machine_id) {
+                return Err(ArlogError::MachineNotFound {
+                    machine_id: machine_id.clone(),
+                });
+            }
+        }
+
+        let passphrase = resolve_optional_passphrase(args.passphrase)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
+        let root_signer = keystore.load_root_signer(&workspace_id, passphrase.as_ref())?;
+
+        let mutation = RelayAdminMutation::RevokeMachine {
+            machine_id: machine_id.clone(),
+            reason: reason.clone(),
+        };
+        let relay_label = endpoint.normalized_url.clone();
+        let client = RelayHttpClient::new(endpoint, args.timeout, SystemClock::new())?;
+        // Revoke on the relay FIRST so compromised peers lose access & SSE streams immediately.
+        let resp =
+            client.submit_admin_mutation(&root_signer, &state_store, &mutation, args.admin_seq)?;
+
+        let local_updated = if args.relay_only {
+            false
+        } else {
+            store.update_machine_registry(|existing| {
+                let mut reg = existing.ok_or_else(|| ArlogError::MachineNotFound {
+                    machine_id: machine_id.clone(),
+                })?;
+                if let Some(entry) = reg.machines.get(&machine_id)
+                    && entry.is_revoked()
+                {
+                    return Ok((reg, false));
+                }
+                reg.revoke(&machine_id, revoked_at.clone(), reason.clone())?;
+                Ok((reg, true))
+            })?
+        };
+
+        if args.json {
+            #[derive(serde::Serialize)]
+            struct MachineRelayRevokeReport<'a> {
+                relay: &'a str,
+                workspace_id: &'a str,
+                machine_id: &'a str,
+                reason: &'a str,
+                admin_seq: u64,
+                enrolled_machines: usize,
+                revoked_machines: usize,
+                relay_only: bool,
+                local_revoked: bool,
+            }
+            let report = MachineRelayRevokeReport {
+                relay: &relay_label,
+                workspace_id: &resp.workspace_id,
+                machine_id: &machine_id,
+                reason: &reason,
+                admin_seq: resp.admin_seq,
+                enrolled_machines: resp.enrolled_machines,
+                revoked_machines: resp.revoked_machines,
+                relay_only: args.relay_only,
+                local_revoked: local_updated,
+            };
+            let rendered = serde_json::to_string_pretty(&report).map_err(|source| {
+                ArlogError::Serialization {
+                    context: "serialize machine relay revoke report",
+                    source,
+                }
+            })?;
+            writeln!(stdout, "{rendered}").map_err(|source| ArlogError::Io {
+                context: "write machine relay revoke JSON",
+                source,
+            })?;
+        } else {
+            writeln!(
+                stdout,
+                "REVOKED machine `{machine_id}` on relay {relay_label} (workspace: {}, admin_seq: {}, local_revoked: {}): {reason}",
+                resp.workspace_id, resp.admin_seq, local_updated
+            )
+            .map_err(|source| ArlogError::Io {
+                context: "write machine relay revoke output",
+                source,
+            })?;
+        }
+        return Ok(EXIT_OK);
+    }
 
     store.update_machine_registry(|existing| {
         let mut reg = existing.ok_or_else(|| ArlogError::MachineNotFound {
@@ -320,12 +596,35 @@ fn handle_machine_revoke<WOut: Write>(
         Ok((reg, ()))
     })?;
 
-    writeln!(stdout, "REVOKED machine `{machine_id}` ({reason})").map_err(|source| {
-        ArlogError::Io {
-            context: "write machine revoke output",
-            source,
+    if args.json {
+        #[derive(serde::Serialize)]
+        struct MachineLocalRevokeReport<'a> {
+            machine_id: &'a str,
+            reason: &'a str,
+            local_revoked: bool,
         }
-    })?;
+        let report = MachineLocalRevokeReport {
+            machine_id: &machine_id,
+            reason: &reason,
+            local_revoked: true,
+        };
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|source| ArlogError::Serialization {
+                context: "serialize machine revoke report",
+                source,
+            })?;
+        writeln!(stdout, "{rendered}").map_err(|source| ArlogError::Io {
+            context: "write machine revoke JSON",
+            source,
+        })?;
+    } else {
+        writeln!(stdout, "REVOKED machine `{machine_id}` ({reason})").map_err(|source| {
+            ArlogError::Io {
+                context: "write machine revoke output",
+                source,
+            }
+        })?;
+    }
     Ok(EXIT_OK)
 }
 

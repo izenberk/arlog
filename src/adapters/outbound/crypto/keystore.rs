@@ -1304,7 +1304,7 @@ fn default_machine_id() -> Result<String, ArlogError> {
     Ok(fallback)
 }
 
-fn validate_keystore_outside_workspace(
+pub(crate) fn validate_keystore_outside_workspace(
     keystore_root: &Path,
     workspace_root: &Path,
 ) -> Result<(PathBuf, PathBuf), ArlogError> {
@@ -1407,7 +1407,7 @@ fn resolve_path_os_order(path: &Path) -> Result<PathBuf, ArlogError> {
     Ok(cur)
 }
 
-fn validate_existing_dir_safe(
+pub(crate) fn validate_existing_dir_safe(
     dir: &Path,
     workspace_root_canonical: &Path,
 ) -> Result<(), ArlogError> {
@@ -1461,7 +1461,7 @@ fn validate_existing_dir_safe(
     }
 }
 
-fn ensure_owner_only_dir_safe(
+pub(crate) fn ensure_owner_only_dir_safe(
     dir: &Path,
     workspace_root_canonical: &Path,
 ) -> Result<(), ArlogError> {
@@ -1498,7 +1498,7 @@ fn ensure_owner_only_dir_safe(
     }
 }
 
-fn atomic_write_owner_only(
+pub(crate) fn atomic_write_owner_only(
     parent: &Path,
     path: &Path,
     bytes: &[u8],
@@ -1538,7 +1538,7 @@ fn atomic_write_owner_only(
     sync_dir(parent)
 }
 
-fn read_owner_only_bounded(
+pub(crate) fn read_owner_only_bounded(
     path: &Path,
     max_bytes: u64,
     context: &'static str,

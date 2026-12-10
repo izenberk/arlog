@@ -6,6 +6,7 @@ pub mod git;
 pub mod hasher;
 pub mod projector;
 pub mod redactor;
+pub mod relay;
 pub mod verifier;
 
 pub use clock::SystemClock;
@@ -23,4 +24,8 @@ pub use git::{
 pub use hasher::Blake3Hasher;
 pub use projector::{MarkdownProofMode, TextProjector};
 pub use redactor::RegexRedactor;
+pub use relay::{
+    RelayClientStateStore, RelayEndpoint, RelayHttpClient, RelaySnapshotHeaderMeta, RelaySseEvent,
+    RelaySseStream, RelaySyncTransport, parse_relay_url, redact_relay_url,
+};
 pub use verifier::OsProofVerifier;

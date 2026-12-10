@@ -1,18 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::adapters::outbound::crypto::{
-    Ed25519SignatureVerifier, FileKeystore, open_and_verify_sync_bundle,
+    Ed25519EventSigner, Ed25519SignatureVerifier, FileKeystore, open_and_verify_sync_bundle,
     parse_sync_bundle_envelope, resolve_keystore_dir, seal_sync_bundle, verify_bundle_signature,
 };
-use crate::adapters::outbound::{Blake3Hasher, FileStore, GitRefSyncTransport, SystemClock};
+use crate::adapters::outbound::{
+    Blake3Hasher, FileStore, GitRefSyncTransport, RelayClientStateStore, RelaySyncTransport,
+    SystemClock, parse_relay_url, redact_relay_url,
+};
 use crate::core::domain::{
     BranchSyncSummary, MAX_ENROLLED_MACHINES, MachineRegistry, RemoteMachineRefStatus,
     RemoteRefSyncState, RemoteRefTrustStatus, RemoteSyncRef, SyncBundleHeader, SyncHeadPointer,
-    format_machine_sync_ref, validate_machine_id, validate_workspace_id,
+    format_machine_sync_ref, validate_git_remote_name, validate_machine_id,
+    validate_relay_timeout_secs, validate_sync_timeout_secs, validate_workspace_id,
 };
 use crate::core::ports::{Clock, EventSigner, SyncTransport};
 use crate::core::services::{apply_plan_to_snapshot, plan_sync_import, verify_event_attestations};
@@ -77,10 +82,62 @@ pub(crate) fn handle_sync_push<WOut: Write>(
     clock: &SystemClock,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
-    let transport = GitRefSyncTransport::new(workspace_root, args.remote, args.timeout)?;
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
-    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
-    let signer = keystore.load_device_signer()?;
+    if let Some(relay_url) = args.relay {
+        let endpoint = parse_relay_url(&relay_url)?;
+        validate_relay_timeout_secs(args.timeout)?;
+        let passphrase = resolve_optional_passphrase(args.passphrase)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let signer = Arc::new(keystore.load_device_signer()?);
+        let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
+        let transport = RelaySyncTransport::new(
+            endpoint,
+            args.timeout,
+            Arc::clone(&signer),
+            state_store,
+            SystemClock::new(),
+        )?;
+        handle_sync_push_with_transport(
+            &transport,
+            &keystore,
+            &signer,
+            passphrase.as_ref(),
+            args.json,
+            store,
+            clock,
+            stdout,
+        )
+    } else {
+        let remote = args.remote.unwrap_or_else(|| "origin".to_owned());
+        validate_git_remote_name(&remote)?;
+        validate_sync_timeout_secs(args.timeout)?;
+        let transport = GitRefSyncTransport::new(workspace_root, remote, args.timeout)?;
+        let passphrase = resolve_optional_passphrase(args.passphrase)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let signer = keystore.load_device_signer()?;
+        handle_sync_push_with_transport(
+            &transport,
+            &keystore,
+            &signer,
+            passphrase.as_ref(),
+            args.json,
+            store,
+            clock,
+            stdout,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sync_push_with_transport<T: SyncTransport, WOut: Write>(
+    transport: &T,
+    keystore: &FileKeystore,
+    signer: &Ed25519EventSigner,
+    passphrase: Option<&zeroize::Zeroizing<String>>,
+    json_mode: bool,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    clock: &SystemClock,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
     let local_mid = signer
         .machine_id()
         .ok_or(ArlogError::MachineNotInitialized)?
@@ -112,11 +169,11 @@ pub(crate) fn handle_sync_push<WOut: Write>(
         Some(_) => {}
     }
 
-    let master_key = keystore.load_workspace_key(&payload.workspace_id, passphrase.as_ref())?;
+    let master_key = keystore.load_workspace_key(&payload.workspace_id, passphrase)?;
     let (header, wire) = seal_sync_bundle(
         &payload,
         &master_key,
-        &signer,
+        signer,
         clock.new_ulid(),
         clock.utc_rfc3339(),
     )?;
@@ -136,7 +193,7 @@ pub(crate) fn handle_sync_push<WOut: Write>(
         bytes: wire.len(),
     };
 
-    if args.json {
+    if json_mode {
         write_pretty_json(stdout, &report, "serialize sync push report")?;
     } else {
         writeln!(
@@ -182,25 +239,84 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
         validate_workspace_id(ws)?;
     }
 
-    let transport = GitRefSyncTransport::new(workspace_root, args.remote, args.timeout)?;
-    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
-    let local_machine_id = match keystore.load_device_signer() {
-        Ok(s) => s.machine_id().map(str::to_owned),
-        Err(ArlogError::MachineNotInitialized) => None,
-        Err(err) => return Err(err),
-    };
+    if let Some(relay_url) = args.relay {
+        let endpoint = parse_relay_url(&relay_url)?;
+        validate_relay_timeout_secs(args.timeout)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let signer = Arc::new(keystore.load_device_signer()?);
+        let local_machine_id = signer.machine_id().map(str::to_owned);
+        let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
+        let transport = RelaySyncTransport::new(
+            endpoint,
+            args.timeout,
+            signer,
+            state_store,
+            SystemClock::new(),
+        )?;
+        handle_sync_pull_with_transport(
+            &transport,
+            &keystore,
+            local_machine_id,
+            args.machine,
+            args.workspace_id,
+            args.passphrase,
+            args.dry_run,
+            args.json,
+            store,
+            stdout,
+            stderr,
+        )
+    } else {
+        let remote = args.remote.unwrap_or_else(|| "origin".to_owned());
+        let transport = GitRefSyncTransport::new(workspace_root, remote, args.timeout)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let local_machine_id = match keystore.load_device_signer() {
+            Ok(s) => s.machine_id().map(str::to_owned),
+            Err(ArlogError::MachineNotInitialized) => None,
+            Err(err) => return Err(err),
+        };
+        handle_sync_pull_with_transport(
+            &transport,
+            &keystore,
+            local_machine_id,
+            args.machine,
+            args.workspace_id,
+            args.passphrase,
+            args.dry_run,
+            args.json,
+            store,
+            stdout,
+            stderr,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sync_pull_with_transport<T: SyncTransport, WOut: Write, WErr: Write>(
+    transport: &T,
+    keystore: &FileKeystore,
+    local_machine_id: Option<String>,
+    machine_filter: Option<String>,
+    workspace_id_flag: Option<String>,
+    passphrase_flag: Option<String>,
+    dry_run: bool,
+    json_mode: bool,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> Result<u8, ArlogError> {
     let local_registry = store.load_machine_registry()?;
 
     let (workspace_id, remote_refs) = resolve_pull_workspace_and_refs(
-        &transport,
-        &keystore,
+        transport,
+        keystore,
         local_registry.as_ref(),
-        args.workspace_id.as_deref(),
+        workspace_id_flag.as_deref(),
     )?;
 
     let target_refs = select_target_pull_refs(
         remote_refs,
-        args.machine.as_deref(),
+        machine_filter.as_deref(),
         local_registry.is_some(),
         local_machine_id.as_deref(),
         transport.remote_name(),
@@ -210,11 +326,11 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
         let report = SyncPullReport {
             remote: transport.remote_name().to_owned(),
             workspace_id,
-            dry_run: args.dry_run,
+            dry_run,
             applied: false,
             peers: Vec::new(),
         };
-        return emit_pull_report(stdout, &report, args.json);
+        return emit_pull_report(stdout, &report, json_mode);
     }
 
     // Fail closed BEFORE fetching any remote blobs (prevents up to 4 GiB RAM/bandwidth DoS):
@@ -328,9 +444,8 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
             .then_with(|| a.remote_ref.machine_id.cmp(&b.remote_ref.machine_id))
     });
 
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase(passphrase_flag)?;
     let master_key = keystore.load_workspace_key(&workspace_id, passphrase.as_ref())?;
-    let dry_run = args.dry_run;
 
     let (plans, headers): (Vec<_>, Vec<SyncBundleHeader>) =
         store.execute_sync_import_batch(dry_run, |local| {
@@ -442,7 +557,61 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
         applied: any_applied,
         peers: peer_reports,
     };
-    emit_pull_report(stdout, &report, args.json)
+    emit_pull_report(stdout, &report, json_mode)
+}
+
+struct RelayOfflineStatusTransport {
+    remote_label: String,
+    normalized_url: String,
+    state_store: RelayClientStateStore,
+}
+
+impl SyncTransport for RelayOfflineStatusTransport {
+    fn remote_name(&self) -> &str {
+        &self.remote_label
+    }
+
+    fn remote_url_redacted(&self) -> Result<String, ArlogError> {
+        Ok(self.remote_label.clone())
+    }
+
+    fn list_remote_refs(
+        &self,
+        _workspace_id: Option<&str>,
+    ) -> Result<Vec<RemoteSyncRef>, ArlogError> {
+        Ok(Vec::new())
+    }
+
+    fn list_local_tracking_refs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BTreeMap<String, String>, ArlogError> {
+        self.state_store
+            .tracked_peers(&self.normalized_url, workspace_id)
+    }
+
+    fn push_bundle(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+        _wire: &[u8],
+    ) -> Result<RemoteSyncRef, ArlogError> {
+        Err(ArlogError::ReadOnlyMode {
+            action: "relay offline status".to_owned(),
+        })
+    }
+
+    fn fetch_bundle(&self, _remote_ref: &RemoteSyncRef) -> Result<Vec<u8>, ArlogError> {
+        Err(ArlogError::ReadOnlyMode {
+            action: "relay offline status".to_owned(),
+        })
+    }
+
+    fn record_fetched_tracking_ref(&self, _remote_ref: &RemoteSyncRef) -> Result<(), ArlogError> {
+        Err(ArlogError::ReadOnlyMode {
+            action: "relay offline status".to_owned(),
+        })
+    }
 }
 
 pub(crate) fn handle_sync_status<WOut: Write>(
@@ -455,17 +624,90 @@ pub(crate) fn handle_sync_status<WOut: Write>(
         validate_workspace_id(ws)?;
     }
 
-    let transport = GitRefSyncTransport::new(workspace_root, args.remote, args.timeout)?;
+    if let Some(relay_url) = args.relay {
+        let endpoint = parse_relay_url(&relay_url)?;
+        validate_relay_timeout_secs(args.timeout)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
+        if args.offline {
+            let local_machine_id = match keystore.load_device_signer() {
+                Ok(s) => s.machine_id().map(str::to_owned),
+                Err(ArlogError::MachineNotInitialized) => None,
+                Err(err) => return Err(err),
+            };
+            let transport = RelayOfflineStatusTransport {
+                remote_label: redact_relay_url(&endpoint.normalized_url),
+                normalized_url: endpoint.normalized_url,
+                state_store,
+            };
+            handle_sync_status_with_transport(
+                &transport,
+                &keystore,
+                local_machine_id,
+                args.workspace_id,
+                true,
+                args.json,
+                store,
+                stdout,
+            )
+        } else {
+            let signer = Arc::new(keystore.load_device_signer()?);
+            let local_machine_id = signer.machine_id().map(str::to_owned);
+            let transport = RelaySyncTransport::new(
+                endpoint,
+                args.timeout,
+                signer,
+                state_store,
+                SystemClock::new(),
+            )?;
+            handle_sync_status_with_transport(
+                &transport,
+                &keystore,
+                local_machine_id,
+                args.workspace_id,
+                false,
+                args.json,
+                store,
+                stdout,
+            )
+        }
+    } else {
+        let remote = args.remote.unwrap_or_else(|| "origin".to_owned());
+        let transport = GitRefSyncTransport::new(workspace_root, remote, args.timeout)?;
+        let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+        let local_machine_id = match keystore.load_device_signer() {
+            Ok(s) => s.machine_id().map(str::to_owned),
+            Err(ArlogError::MachineNotInitialized) => None,
+            Err(err) => return Err(err),
+        };
+        handle_sync_status_with_transport(
+            &transport,
+            &keystore,
+            local_machine_id,
+            args.workspace_id,
+            args.offline,
+            args.json,
+            store,
+            stdout,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sync_status_with_transport<T: SyncTransport, WOut: Write>(
+    transport: &T,
+    keystore: &FileKeystore,
+    local_machine_id: Option<String>,
+    workspace_id_flag: Option<String>,
+    offline: bool,
+    json_mode: bool,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
     let remote_url = transport.remote_url_redacted()?;
     let local_registry = store.load_machine_registry()?;
-    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
-    let local_machine_id = match keystore.load_device_signer() {
-        Ok(s) => s.machine_id().map(str::to_owned),
-        Err(ArlogError::MachineNotInitialized) => None,
-        Err(err) => return Err(err),
-    };
 
-    if let (Some(reg), Some(flag_ws)) = (&local_registry, args.workspace_id.as_deref())
+    if let (Some(reg), Some(flag_ws)) = (&local_registry, workspace_id_flag.as_deref())
         && reg.workspace_id != flag_ws
     {
         return Err(ArlogError::InvalidInput {
@@ -477,9 +719,9 @@ pub(crate) fn handle_sync_status<WOut: Write>(
     let mut workspace_id = local_registry
         .as_ref()
         .map(|r| r.workspace_id.clone())
-        .or(args.workspace_id);
+        .or(workspace_id_flag);
 
-    let remote_refs = if args.offline {
+    let remote_refs = if offline {
         Vec::new()
     } else {
         let listed = transport.list_remote_refs(workspace_id.as_deref())?;
@@ -561,14 +803,14 @@ pub(crate) fn handle_sync_status<WOut: Write>(
     let report = SyncStatusReport {
         remote: transport.remote_name().to_owned(),
         remote_url,
-        offline: args.offline,
+        offline,
         workspace_id,
         local_machine_id,
         local_ref,
         refs,
     };
 
-    if args.json {
+    if json_mode {
         write_pretty_json(stdout, &report, "serialize sync status report")?;
     } else {
         writeln!(
@@ -641,8 +883,8 @@ pub(crate) fn handle_sync_status<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn resolve_pull_workspace_and_refs(
-    transport: &GitRefSyncTransport,
+fn resolve_pull_workspace_and_refs<T: SyncTransport>(
+    transport: &T,
     keystore: &FileKeystore,
     local_registry: Option<&MachineRegistry>,
     flag_workspace_id: Option<&str>,

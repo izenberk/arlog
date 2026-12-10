@@ -6,12 +6,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use serde::Serialize;
 
 use crate::core::domain::{
     DEFAULT_RELAY_SSE_HEARTBEAT_SECS, DEFAULT_RELAY_TIMEOUT_SECS, MAX_RELAY_CONNS,
     MAX_RELAY_SSE_CONNS, MAX_RELAY_TIMEOUT_SECS, RELAY_ACCEPT_POLL_MS, RELAY_PROTOCOL_VERSION_V1,
-    RelayAdminMutation, RelayAuthEnvelope, RelaySnapshotSlot,
+    RelayAdminMutation, RelayAdminResponse, RelayAuthEnvelope, RelayHealthResponse,
+    RelayResyncEvent, RelaySlotsResponse,
 };
 use crate::core::ports::{Clock, RelayAuthVerifier, RelayStore};
 use crate::core::services::RelayService;
@@ -186,31 +186,6 @@ impl Drop for SseGuard {
     }
 }
 
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    protocol_version: u16,
-}
-
-#[derive(Serialize)]
-struct AdminResponse {
-    workspace_id: String,
-    admin_seq: u64,
-    enrolled_machines: usize,
-    revoked_machines: usize,
-}
-
-#[derive(Serialize)]
-struct SlotsResponse {
-    workspace_id: String,
-    slots: Vec<RelaySnapshotSlot>,
-}
-
-#[derive(Serialize)]
-struct ResyncEventPayload<'a> {
-    workspace_id: &'a str,
-}
-
 /// Zero-new-crate HTTP/1.1 + SSE zero-knowledge relay server adapter.
 pub struct RelayServer<S, V, C> {
     listener: TcpListener,
@@ -383,8 +358,8 @@ fn handle_connection<S, V, C>(
 
     match head.route {
         RelayRoute::Health => {
-            let resp = HealthResponse {
-                status: "ok",
+            let resp = RelayHealthResponse {
+                status: "ok".to_owned(),
                 protocol_version: RELAY_PROTOCOL_VERSION_V1,
             };
             let _ = write_json_response(&mut stream, 200, "OK", &resp, deadline, &stop);
@@ -438,7 +413,7 @@ fn handle_connection<S, V, C>(
                         hub.publish_revocation(&workspace_id, &machine_id);
                     }
                     let revoked_count = meta.machines.values().filter(|m| m.is_revoked()).count();
-                    let resp = AdminResponse {
+                    let resp = RelayAdminResponse {
                         workspace_id: meta.workspace_id,
                         admin_seq: meta.admin_seq,
                         enrolled_machines: meta.machines.len(),
@@ -530,7 +505,7 @@ fn handle_connection<S, V, C>(
             };
             match service.list_slots(&auth) {
                 Ok(slots) => {
-                    let resp = SlotsResponse {
+                    let resp = RelaySlotsResponse {
                         workspace_id,
                         slots,
                     };
@@ -703,8 +678,8 @@ fn handle_sse_stream<S, V, C>(
                 next_heartbeat = Instant::now().checked_add(config.sse_heartbeat);
             }
             HubWaitOutcome::Lagged => {
-                let payload = ResyncEventPayload {
-                    workspace_id: &workspace_id,
+                let payload = RelayResyncEvent {
+                    workspace_id: workspace_id.clone(),
                 };
                 let Ok(json) = serde_json::to_string(&payload) else {
                     return;

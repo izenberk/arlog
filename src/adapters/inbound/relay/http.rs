@@ -14,17 +14,14 @@ use crate::core::domain::{
 };
 use crate::error::ArlogError;
 
-pub const HEADER_PROTOCOL: &str = "X-Arlog-Protocol";
-pub const HEADER_ACTOR: &str = "X-Arlog-Actor";
-pub const HEADER_WORKSPACE: &str = "X-Arlog-Workspace";
-pub const HEADER_MACHINE: &str = "X-Arlog-Machine";
-pub const HEADER_KEY_ID: &str = "X-Arlog-Key-Id";
-pub const HEADER_TIMESTAMP: &str = "X-Arlog-Timestamp";
-pub const HEADER_SEQ: &str = "X-Arlog-Seq";
-pub const HEADER_BODY_SHA: &str = "X-Arlog-Body-Sha";
-pub const HEADER_SIGNATURE: &str = "X-Arlog-Signature";
-pub const HEADER_SNAPSHOT_SEQ: &str = "X-Arlog-Snapshot-Seq";
-pub const HEADER_BUNDLE_ID: &str = "X-Arlog-Bundle-Id";
+pub use crate::core::domain::{
+    RELAY_HEADER_ACTOR as HEADER_ACTOR, RELAY_HEADER_BODY_SHA as HEADER_BODY_SHA,
+    RELAY_HEADER_BUNDLE_ID as HEADER_BUNDLE_ID, RELAY_HEADER_KEY_ID as HEADER_KEY_ID,
+    RELAY_HEADER_MACHINE as HEADER_MACHINE, RELAY_HEADER_PROTOCOL as HEADER_PROTOCOL,
+    RELAY_HEADER_SEQ as HEADER_SEQ, RELAY_HEADER_SIGNATURE as HEADER_SIGNATURE,
+    RELAY_HEADER_SNAPSHOT_SEQ as HEADER_SNAPSHOT_SEQ, RELAY_HEADER_TIMESTAMP as HEADER_TIMESTAMP,
+    RELAY_HEADER_WORKSPACE as HEADER_WORKSPACE, format_relay_auth_headers as format_auth_headers,
+};
 
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const BODY_IO_CHUNK_BYTES: usize = 16 * 1024;
@@ -264,25 +261,6 @@ fn is_safe_logical_resource(resource: &str) -> bool {
 struct ErrorBody<'a> {
     code: &'a str,
     message: &'a str,
-}
-
-/// Format flat `X-Arlog-*` HTTP headers for a signed `RelayAuthEnvelope`.
-pub fn format_auth_headers(auth: &RelayAuthEnvelope) -> Vec<(&'static str, String)> {
-    let mut headers = Vec::with_capacity(9);
-    headers.push((HEADER_PROTOCOL, auth.protocol_version.to_string()));
-    headers.push((HEADER_ACTOR, auth.actor_kind.as_str().to_owned()));
-    headers.push((HEADER_WORKSPACE, auth.workspace_id.clone()));
-    if let Some(mid) = &auth.machine_id {
-        headers.push((HEADER_MACHINE, mid.clone()));
-    }
-    headers.push((HEADER_KEY_ID, auth.key_id.clone()));
-    headers.push((HEADER_TIMESTAMP, auth.timestamp_unix.to_string()));
-    if let Some(seq) = auth.seq {
-        headers.push((HEADER_SEQ, seq.to_string()));
-    }
-    headers.push((HEADER_BODY_SHA, auth.body_blake3_hex.clone()));
-    headers.push((HEADER_SIGNATURE, auth.signature_b64.clone()));
-    headers
 }
 
 /// Read and strictly parse the HTTP/1.1 request line, headers, route, and auth envelope

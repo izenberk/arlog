@@ -549,7 +549,9 @@ pub enum MachineCommand {
     List(MachineListArgs),
     /// Trust an external peer machine's Ed25519 public key in .arlog/machines.json
     Trust(MachineTrustArgs),
-    /// Revoke a previously enrolled machine in .arlog/machines.json
+    /// Enroll a machine public key on a remote zero-knowledge relay under workspace root authority
+    Enroll(MachineEnrollArgs),
+    /// Revoke a previously enrolled machine in .arlog/machines.json (and optionally on a relay)
     Revoke(MachineRevokeArgs),
 }
 
@@ -591,6 +593,45 @@ pub struct MachineTrustArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct MachineEnrollArgs {
+    /// Relay base URL (http://host[:port])
+    #[arg(long)]
+    pub relay: String,
+
+    /// Machine identifier to enroll on the relay
+    #[arg(long)]
+    pub id: String,
+
+    /// Peer 32-byte Ed25519 public key (43-char base64url; defaults to local .arlog/machines.json entry)
+    #[arg(long, allow_hyphen_values = true)]
+    pub pubkey: Option<String>,
+
+    /// Optional human-readable workstation label
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Explicit workspace ULID when workspace is not enrolled locally
+    #[arg(long)]
+    pub workspace_id: Option<String>,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace root key (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Optional explicit monotonic admin_seq (>= 1) override for multi-host root operators
+    #[arg(long)]
+    pub admin_seq: Option<u64>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit relay enrollment summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct MachineRevokeArgs {
     /// Machine identifier to revoke
     #[arg(long)]
@@ -599,6 +640,34 @@ pub struct MachineRevokeArgs {
     /// Non-empty audit reason for revocation
     #[arg(long)]
     pub reason: String,
+
+    /// Optional relay base URL (http://host[:port]) to revoke on remotely under root authority first
+    #[arg(long)]
+    pub relay: Option<String>,
+
+    /// Revoke on the relay only without modifying local .arlog/machines.json (requires --relay)
+    #[arg(long, requires = "relay")]
+    pub relay_only: bool,
+
+    /// Explicit workspace ULID when using --relay without local .arlog/machines.json
+    #[arg(long, requires = "relay")]
+    pub workspace_id: Option<String>,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace root key (or set ARLOG_PASSPHRASE)
+    #[arg(long, requires = "relay", allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Optional explicit monotonic admin_seq (>= 1) override for multi-host root operators
+    #[arg(long, requires = "relay")]
+    pub admin_seq: Option<u64>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit revocation summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -690,9 +759,13 @@ pub enum SyncCommand {
 
 #[derive(Debug, Args)]
 pub struct SyncPushArgs {
-    /// Configured Git remote name to push to
-    #[arg(long, default_value = "origin")]
-    pub remote: String,
+    /// Configured Git remote name to push to (defaults to `origin`; conflicts with --relay)
+    #[arg(long, conflicts_with = "relay")]
+    pub remote: Option<String>,
+
+    /// Zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
+    #[arg(long, conflicts_with = "remote")]
+    pub relay: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
     #[arg(long, allow_hyphen_values = true)]
@@ -709,9 +782,13 @@ pub struct SyncPushArgs {
 
 #[derive(Debug, Args)]
 pub struct SyncPullArgs {
-    /// Configured Git remote name to pull from
-    #[arg(long, default_value = "origin")]
-    pub remote: String,
+    /// Configured Git remote name to pull from (defaults to `origin`; conflicts with --relay)
+    #[arg(long, conflicts_with = "relay")]
+    pub remote: Option<String>,
+
+    /// Zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
+    #[arg(long, conflicts_with = "remote")]
+    pub relay: Option<String>,
 
     /// Pull only a specific peer machine ID instead of all peer refs
     #[arg(long)]
@@ -740,9 +817,13 @@ pub struct SyncPullArgs {
 
 #[derive(Debug, Args)]
 pub struct SyncStatusArgs {
-    /// Configured Git remote name to inspect
-    #[arg(long, default_value = "origin")]
-    pub remote: String,
+    /// Configured Git remote name to inspect (defaults to `origin`; conflicts with --relay)
+    #[arg(long, conflicts_with = "relay")]
+    pub remote: Option<String>,
+
+    /// Zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
+    #[arg(long, conflicts_with = "remote")]
+    pub relay: Option<String>,
 
     /// Explicit workspace ULID when local workspace is not yet enrolled
     #[arg(long)]
@@ -752,7 +833,7 @@ pub struct SyncStatusArgs {
     #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
     pub timeout: u64,
 
-    /// Inspect only local registry and local tracking refs without contacting the Git remote
+    /// Inspect only local registry and local tracking refs without contacting the remote or relay
     #[arg(long)]
     pub offline: bool,
 
