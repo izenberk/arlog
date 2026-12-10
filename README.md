@@ -4,15 +4,15 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs and `<= 2 KiB` task-scoped context packets across tools, models, sessions, and workstations).
 
-## Highlights (`v2.1.0` — Zero-Knowledge Live Sync Relay, Foreground Watcher & Cross-Machine E2EE)
+## Highlights (`v2.1.0`)
 
-- **Zero-Knowledge Live Sync Relay (`arlog serve`) & Foreground Watcher (`arlog sync watch`):** Stream near-real-time E2EE ledger updates across workstations over a trusted private network (loopback, LAN, Tailscale/WireGuard, SSH tunnel) with zero new dependencies. The relay stores only the latest opaque `ARLOGBN2` snapshot per `(workspace, machine)` with atomic versioned replacement, root-signed Ed25519 enroll/revoke (`arlog key init-root`, `arlog machine enroll/revoke --relay`), strict monotonic `snapshot_seq`/`admin_seq`, and `±300s` replay protection—never seeing plaintext events or E2EE keys. `arlog sync watch` adds `250ms` stat-only change detection (`2s` quiet / `10s` max debounce), live SSE pull + `30s` fallback polling, per-peer quarantine on untrusted/revoked/tampered snapshots, and once-at-startup passphrase unlock (`Zeroizing` cleanup), while keeping `arlog mcp` 100% local and offline.
-- **Daemonless E2EE Cross-Machine Sync (`refs/arlog/*` + Portable Bundles):** Also supports zero-server sync over Git orphan refs (`refs/arlog/<workspace_id>/machines/<machine_id>`, zero working-tree/branch pollution) or portable encrypted files (`arlog sync export/import`), `<= 64 MiB`, `<= 60s` bounded timeout.
-- **Per-Machine Ed25519 Identity & External Keystore:** Each workstation signs events and OS-verified proofs using an Ed25519 key stored strictly outside `.arlog/` and the repository (`~/.arlog/keystore`, `0600` owner-only permissions, optional Argon2id passphrase locking). `.arlog/config.json` (allowlists and proof suites) stays strictly machine-local and is never exported or overwritten by sync.
-- **Immutable Auto-Fork Divergence Reconciliation:** Linear remote updates fast-forward cleanly; concurrent offline divergence on the same branch deterministically isolates the local divergent tail onto a `<= 64 B` machine-scoped auto-fork (`<branch>--div-<machine>-<seq>`) preserving every original BLAKE3 hash and Ed25519 signature bit-for-bit, with staged atomic commit and automatic rollback.
-- **Cross-Machine Proof Attestation & Environment Fingerprints:** OS-verified proofs record a bounded `EnvFingerprint` (OS, architecture, toolchain summary `<= 512 B`). Remote attested `GREEN` proofs are accepted on matching clean Git commits while surfacing `CROSS_ENV_PROOF_MISMATCH` warnings in dashboards and audit digests (with opt-in `require_local_env_proof` in local config).
-- **Lean 2-Seat Core (Human Gatekeeper + Offline Agent Driver):** Cross-session Context Bus (`arlog_get_state(task, max_bytes)` / `arlog status --task`), single-writer claims with `actor@machine` provenance, proof-gated completion + Stale-Proof Guard, read-only audit digests (`arlog mcp --read-only`), multi-path `file_diff`, formula-safe `tail --csv`, telemetry (`arlog stats`), and slim bundled `arlog-ops` skill (`<= 8 KiB`).
-- **Pure-Rust Synchronous Single Binary:** Zero async runtime (`tokio`), zero OpenSSL, `#![forbid(unsafe_code)]`, `panic = "unwind"` + `zeroize` RAM wiping, RAII POSIX `flock`, and 100% backward compatibility with `v1.0–v1.4` unsigned ledgers.
+- **Zero-Knowledge Live Sync Relay (`arlog serve`) & Watcher (`arlog sync watch`):** Stream near-real-time E2EE ledger updates across workstations over a private network (Tailscale, WireGuard, LAN, or SSH tunnel). A single relay serves multiple projects isolated by `workspace_id`, stores only opaque `ARLOGBN2` snapshots with atomic versioned replacement, enforces root-signed Ed25519 enroll/revoke (`arlog key init-root`, `arlog machine enroll|revoke --relay`), and never sees plaintext events or E2EE keys.
+- **Foreground Watcher, Offline MCP:** `arlog sync watch` runs in a terminal/tmux pane (`250ms` stat-only polling safe on WSL2/NTFS, `2s` quiet / `10s` max debounce, live SSE pull + `30s` fallback poll, per-peer quarantine, once-at-startup passphrase unlock with `Zeroizing` cleanup), while `arlog mcp` stays **100% local and offline**.
+- **Daemonless Sync Alternatives:** Sync without any server via Git orphan refs (`refs/arlog/<workspace_id>/machines/<machine_id>`, zero branch/working-tree pollution) or portable encrypted bundle files (`arlog sync export` / `import`).
+- **Per-Machine Ed25519 Identity & External Keystore:** Each workstation signs events and proofs with its own Ed25519 key in `~/.arlog/keystore/` (`0600` permissions, strictly outside `.arlog/` and Git). `.arlog/config.json` (allowlists & proof suites) stays strictly machine-local and is never synced.
+- **Immutable Auto-Fork Reconciliation:** Linear remote updates fast-forward cleanly; concurrent offline divergence on the same branch isolates the local divergent tail onto a deterministic `<= 64 B` auto-fork (`<branch>--div-<machine>-<seq>`), preserving every BLAKE3 hash and Ed25519 signature bit-for-bit.
+- **Cross-Machine Proof Attestation:** OS-verified proofs record a bounded `EnvFingerprint` (OS, arch, toolchain `<= 512 B`). Remote attested `GREEN` proofs are accepted on matching clean commits while surfacing `CROSS_ENV_PROOF_MISMATCH` warnings (with opt-in `require_local_env_proof` in local config).
+- **Lean 2-Seat Core & Pure-Rust Single Binary:** Cross-session Context Bus (`arlog_get_state(task)`), single-writer claims (`actor@machine`), proof-gated completion + Stale-Proof Guard, read-only audit MCP mode (`arlog mcp --read-only`), zero async runtime (`tokio`), zero OpenSSL, `#![forbid(unsafe_code)]`, `panic = "unwind"` + `zeroize`, and full backward compatibility with `v1.0–v1.4` ledgers.
 
 ## Installation
 
@@ -22,8 +22,14 @@
 curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
 ```
 
-- Verifies the release archive against `SHA256SUMS.txt` before installing to `~/.local/bin/arlog`.
-- Optional overrides: `ARLOG_VERSION=v2.1.0` (pin a release tag) and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Verifies the archive against `SHA256SUMS.txt` and installs to `~/.local/bin/arlog`.
+- If `arlog` is not found in a fresh shell (e.g., on a new VPS), add `~/.local/bin` to your `PATH`:
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # or ~/.zshrc
+  ```
+- Optional overrides: `ARLOG_VERSION=v2.1.0` and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Upgrade an existing installation anytime with `arlog update` (`arlog update --check` to preview).
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
@@ -49,64 +55,23 @@ arlog skill print               # Print embedded slim SKILL.md to stdout
 arlog skill print --cli-ref     # Print companion CLI reference (references/cli.md)
 ```
 
-Pass `--force` to update existing regular `SKILL.md` and `references/cli.md` files (symlinks are always rejected).
+Pass `--force` to refresh existing regular files (symlinks are always rejected).
 
 ## Quickstart
 
-### 1. Initialize a Workspace & Set the Goal
+### 1. Initialize a Project & Set the Goal
 
 ```bash
 cd /path/to/your/project
-arlog init --preset rust        # Opt-in preset (rust | node | go | python); plain `arlog init` stays empty allowlist
+arlog init --preset rust        # Opt-in preset (rust | node | go | python); plain `arlog init` keeps an empty allowlist
 arlog goal "Implement retry backoff and prove with unit tests"
 ```
 
-`arlog init` creates `.arlog/` and safely merges an `"arlog"` entry into `.mcp.json` (preserving any existing sibling MCP servers). Pass `--mcp-bin /abs/path/to/arlog` if `arlog` is not on your global `PATH`, or `--no-mcp-json` to skip `.mcp.json`.
+`arlog init` creates `.arlog/` and safely merges an `"arlog"` entry into `.mcp.json` (preserving sibling MCP servers). Pass `--mcp-bin /abs/path/to/arlog` if `arlog` is not on your global `PATH`, or `--no-mcp-json` to skip `.mcp.json`.
 
-> **Tip:** Add `.arlog/` to your project's `.gitignore`—cross-machine sync publishes encrypted snapshots under `refs/arlog/*`, never tracked plaintext files.
+> **Tip:** Add `.arlog/` to `.gitignore`—cross-machine sync transfers encrypted snapshots via the relay or `refs/arlog/*`, never tracked plaintext files.
 
-### 2. Enable Cross-Machine Identity & E2EE Sync
-
-On **Machine A** (e.g., Desktop):
-
-```bash
-arlog machine init --id desktop --name "Main Desktop"
-arlog key export-recovery --wrap-passphrase "<strong-passphrase>"
-arlog sync push
-```
-
-On **Machine B** (e.g., Laptop, after `git clone`):
-
-```bash
-arlog init --preset rust
-arlog key import-recovery --token "arlog-rec-v2p:..." --passphrase "<strong-passphrase>"
-arlog sync pull                 # Auto-discovers workspace, decrypts, verifies & imports
-arlog machine init --id laptop --name "Travel Laptop"
-arlog sync push
-```
-
-Then trust `laptop`'s public key on Machine A (`arlog machine list` on B → `arlog machine trust --id laptop --pubkey <PUBKEY>` on A) and sync anytime with `arlog sync push` / `arlog sync pull` / `arlog sync status` (or offline files via `arlog sync export` / `arlog sync import`).
-
-#### Optional: Live Zero-Knowledge Relay (`arlog serve` + `arlog sync watch`)
-
-On a private-network host (LAN / Tailscale / WireGuard / SSH tunnel):
-
-```bash
-arlog key init-root --json                                          # On operator host: create workspace root Ed25519 authority
-arlog serve bootstrap --data-dir /var/lib/arlog-relay \
-  --workspace-id <ULID> --root-pubkey <ROOT_PUBKEY>                 # One-time bootstrap on relay host
-arlog serve run --data-dir /var/lib/arlog-relay --bind 127.0.0.1:8787
-```
-
-Enroll workstations under root authority and start the live foreground watcher on each active host:
-
-```bash
-arlog machine enroll --relay http://127.0.0.1:8787 --id desktop
-arlog machine enroll --relay http://127.0.0.1:8787 --id laptop --pubkey <LAPTOP_PUBKEY>
-arlog sync watch --relay http://127.0.0.1:8787                      # Live SSE pull + 2s/10s debounced push + 30s fallback
-```
-
-### 3. Manage Proof Allowlist & Connect AI Agents via MCP
+### 2. Connect AI Agents via MCP
 
 Proof execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`, `cmd`, `env`, `xargs`, etc.). Manage rules via CLI or `.arlog/config.json`:
 
@@ -135,6 +100,157 @@ For independent cross-model auditing (`redteam-review`), run a strictly read-onl
 arlog mcp --read-only
 ```
 
+## Cross-Machine E2EE Sync (`v2.0` & `v2.1`)
+
+### How the 3-Party Zero-Knowledge Model Works
+
+```text
+[Machine A] ◀═══ E2EE (ARLOGBN2) ═══▶ [Relay / Git Remote] ◀═══ E2EE (ARLOGBN2) ═══▶ [Machine B]
+```
+
+- **Privacy (1 shared E2EE key per project):** Machine A and Machine B share a 256-bit workspace key (transferred via `arlog key export-recovery` / `import-recovery`) to encrypt and decrypt that project's ledger.
+- **Authenticity (per-machine Ed25519 keys):** Each workstation keeps its own private signing key in `~/.arlog/keystore/device.json` (reused across all projects on that machine) and trusts peer public keys (`arlog machine trust`).
+- **Zero-Knowledge Relay:** Holds **zero secret keys**—only public keys (workspace Root pubkey + enrolled machine pubkeys) and encrypted blobs. You cannot read plaintext logs on the relay host; read them locally on any enrolled workstation (`arlog status`, `arlog tail`, `arlog report`).
+- **Multi-Project Isolation:** Each project gets its own `workspace_id` (ULID), E2EE key, and root key. A single `arlog serve` relay hosts multiple projects cleanly under `<data-dir>/workspaces/<workspace_id>/`.
+- **Tokens vs. Passphrases:** Keys are 256-bit random—a passphrase alone cannot recreate a key. `--wrap-passphrase` encrypts the exported token string itself (`arlog-rec-v2p:...` / `arlog-root-v2p:...`). You can re-export fresh tokens from your operator host anytime.
+
+### Option A: Live Zero-Knowledge Relay (`arlog serve` + `arlog sync watch`) — *Recommended*
+
+> **Transport security:** The zero-dependency relay client strictly requires `http://` (it rejects `https://`). **Never** expose `arlog serve` on a public IP (`0.0.0.0:8787`). Run it over **Tailscale / WireGuard** or an **SSH tunnel** (`ssh -N -L 8787:127.0.0.1:8787 user@vps`).
+
+#### 1. On Machine A (Operator Host) — Initialize Identity & Root Authority
+
+```bash
+cd /path/to/your/project
+arlog machine init --id desktop --name "Workstation"
+arlog key init-root --json   # Note workspace_id and root_public_key
+```
+
+#### 2. On the Relay Host (VPS / Private Server) — Bootstrap & Run
+
+Use a user-owned directory (e.g. `~/.arlog/relay`; avoid `/mnt/c/...` on WSL). Never run `arlog serve` as `root`.
+
+```bash
+arlog serve bootstrap \
+  --data-dir ~/.arlog/relay \
+  --workspace-id "<WORKSPACE_ID>" \
+  --root-pubkey "<ROOT_PUBLIC_KEY>"
+
+# Bind strictly to your private Tailscale/WireGuard IP (or 127.0.0.1 for SSH tunnel)
+arlog serve run --data-dir ~/.arlog/relay --bind <TAILSCALE_IP>:8787
+```
+
+If your VPS uses UFW, allow port `8787` **only on the Tailscale interface** (stays closed to the public internet):
+
+```bash
+sudo ufw allow in on tailscale0 to any port 8787 proto tcp
+```
+
+<details>
+<summary>Optional: Run <code>arlog serve</code> persistently via <code>systemd</code></summary>
+
+Create `/etc/systemd/system/arlog-relay.service` (replace `<USER>` and `<TAILSCALE_IP>`):
+
+```ini
+[Unit]
+Description=arlog Zero-Knowledge Live Sync Relay
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=<USER>
+ExecStart=/home/<USER>/.local/bin/arlog serve run --data-dir /home/<USER>/.arlog/relay --bind <TAILSCALE_IP>:8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now arlog-relay
+sudo systemctl status arlog-relay
+```
+
+To add a second project later: `sudo systemctl stop arlog-relay` → `arlog serve bootstrap --data-dir ~/.arlog/relay --workspace-id <WS2> --root-pubkey <PK2>` → `sudo systemctl start arlog-relay`. Inspect all hosted `workspace_ids` anytime with `arlog serve status --data-dir ~/.arlog/relay --json`.
+
+</details>
+
+#### 3. On Machine A — Enroll & Push Initial Snapshot
+
+```bash
+arlog machine enroll --relay http://<RELAY_HOST>:8787 --id desktop
+arlog sync push --relay http://<RELAY_HOST>:8787
+arlog sync status --relay http://<RELAY_HOST>:8787
+```
+
+Export the recovery token for Machine B (also export the root token if you want Machine B to self-enroll while Machine A is offline):
+
+```bash
+arlog key export-recovery --wrap-passphrase "<strong-passphrase>"
+# Optional (only if Machine A will be offline when setting up Machine B):
+arlog key export-root --wrap-passphrase "<strong-passphrase>"
+```
+
+#### 4. On Machine B (e.g., Home Laptop) — Join & Sync
+
+If Machine B does not have `~/.arlog/keystore/device.json` yet, create its device identity once in a temp directory so it does not mint a separate workspace ID inside your repo:
+
+```bash
+mkdir -p /tmp/arlog-dev-init && cd /tmp/arlog-dev-init
+arlog init --no-mcp-json
+arlog machine init --id laptop --name "Home Laptop"
+arlog machine list            # Copy the 43-char pubkey=<LAPTOP_PUBKEY>
+cd ~ && rm -rf /tmp/arlog-dev-init
+```
+
+Enroll Machine B on the relay (either from **Machine A** with `arlog machine trust --id laptop --pubkey <LAPTOP_PUBKEY>` + `arlog machine enroll --relay http://<RELAY_HOST>:8787 --id laptop --pubkey <LAPTOP_PUBKEY>`, **or** from Machine B after `arlog key import-root` with `--workspace-id <WORKSPACE_ID> --admin-seq 2`).
+
+Then on **Machine B** inside your cloned project:
+
+```bash
+cd /path/to/your/project
+arlog init --preset rust
+arlog key import-recovery --token "arlog-rec-v2p:..." --passphrase "<strong-passphrase>"
+arlog sync pull --relay http://<RELAY_HOST>:8787 --workspace-id "<WORKSPACE_ID>"
+arlog machine init --id laptop --name "Home Laptop"
+arlog sync push --relay http://<RELAY_HOST>:8787
+```
+
+*(If Machine B self-enrolled while Machine A was offline, run `arlog machine trust --id laptop --pubkey <LAPTOP_PUBKEY>` once on Machine A before Machine A's next pull.)*
+
+#### 5. Daily Live Sync
+
+Keep the foreground watcher running in a terminal tab / `tmux` pane on each active machine:
+
+```bash
+arlog sync watch --relay http://<RELAY_HOST>:8787
+```
+
+### Option B: Daemonless Git Orphan Refs (`refs/arlog/*`) or Offline Bundles
+
+No server required—sync directly over your existing Git remote:
+
+```bash
+# Machine A
+arlog machine init --id desktop --name "Main Desktop"
+arlog key export-recovery --wrap-passphrase "<strong-passphrase>"
+arlog sync push
+
+# Machine B (after git clone)
+arlog init --preset rust
+arlog key import-recovery --token "arlog-rec-v2p:..." --passphrase "<strong-passphrase>"
+arlog sync pull                 # Auto-discovers workspace, decrypts, verifies & imports
+arlog machine init --id laptop --name "Travel Laptop"
+arlog sync push
+```
+
+Trust `laptop`'s public key on Machine A (`arlog machine trust --id laptop --pubkey <PUBKEY>`) and sync anytime with `arlog sync push` / `pull` / `status` (or air-gapped files via `arlog sync export --out <FILE>` / `arlog sync import --in <FILE>`).
+
+> **Migrating from Option B (Git) to Option A (Relay) later:** Keep your existing `workspace_id`, E2EE key, and trusted machines—just run `arlog key init-root --json` on Machine A, `arlog serve bootstrap` on your relay host, and `arlog machine enroll --relay <URL> --id <ID>` for each already-trusted machine (pubkeys are read automatically from `.arlog/machines.json`). Your VPS relay carries the full continuous history going forward, while old `refs/arlog/*` on GitHub stop receiving updates (delete them anytime via `git push origin --delete refs/arlog/<WORKSPACE_ID>/machines/<MACHINE_ID>`).
+
 ## MCP Tools (11 Total; 6 Read-Only; 100% Offline)
 
 | Tool | Read-Only Mode | Purpose |
@@ -153,7 +269,7 @@ arlog mcp --read-only
 
 ## CLI Reference (Tier 2 `HumanCli` & Diagnostics)
 
-All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <OFFSET>` overrides (e.g. `--tz +07:00`, `ARLOG_TZ=+07:00`, or `"display_tz"` in `.arlog/config.json`; storage always remains canonical UTC `Z`).
+All workspace commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `--tz <OFFSET>` overrides (e.g. `--tz +07:00`, `ARLOG_TZ=+07:00`, or `"display_tz"` in `.arlog/config.json`; storage always remains canonical UTC `Z`).
 
 | Command | Example | Description |
 | :--- | :--- | :--- |
@@ -161,12 +277,12 @@ All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `
 | `machine` | `arlog machine enroll --relay <URL> --id laptop` | Manage per-machine Ed25519 identity, `.arlog/machines.json` & relay enrollment (`init`, `list`, `trust`, `enroll`, `revoke`) |
 | `key` | `arlog key init-root` / `export-recovery` | Manage workspace E2EE recovery & relay root authority tokens (`export-recovery`, `import-recovery`, `init-root`, `export-root`, `import-root`) |
 | `sync` | `arlog sync watch --relay <URL>` | Sync E2EE snapshots via Git refs, zero-knowledge relay (`push`, `pull`, `status`, `watch`), or portable bundles (`export`, `import`) |
-| `serve` | `arlog serve run --data-dir <DIR>` | Bootstrap, inspect, and run the zero-knowledge HTTP/1.1 + SSE live sync relay (`bootstrap`, `run`, `status`) |
+| `serve` | `arlog serve run --data-dir ~/.arlog/relay` | Bootstrap, inspect, and run the zero-knowledge HTTP/1.1 + SSE live sync relay (`bootstrap`, `run`, `status`) |
 | `allowlist` | `arlog allowlist add cargo --prefix test` | Atomically `list`, `add` (`--replace`, `--timeout`), or `remove` local allowlist rules |
 | `session` | `arlog session new --carry-open` | Start a fresh genesis-anchored `YYYY-MM-DD-NNN` session with `parent_session` lineage |
 | `skill` | `arlog skill install --gemini --force` | `print` or `install` the bundled `arlog-ops` skill (`--project`, `--claude`, `--codex`, `--gemini`, `--dir`, `--force`) |
 | `claim` | `arlog claim t1 --reclaim --reason "switched host"` | Claim, `--release`, or audited `--reclaim` a task on the active branch (Tier 2) |
-| `goal` | `arlog goal "Ship v2.0"` / `arlog goal --clear` | Set or clear the active branch goal |
+| `goal` | `arlog goal "Ship v2.1"` / `arlog goal --clear` | Set or clear the active branch goal |
 | `prove` | `arlog prove --task t1 --suite default` | Run allowlisted OS command or named suite (`--allow-red` exits `0` on `RED`) |
 | `status` | `arlog status [--task t1] [--handoff] [--all] [--json]` | Show Human Control Dashboard, task-scoped context packet, compact handoff, or JSON state |
 | `report` | `arlog report [--write] [--summary \| --expand-proofs]` | Render Markdown session log (alias: `md`; folds `GREEN` outputs in `<details>` by default) |
@@ -189,16 +305,22 @@ All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `
 - `2`: CLI argument, usage, or validation error (including ambiguous `approve --task`)
 - `3`: Integrity or verification failure (`verify` mismatch, corrupt ledger, halted branch, Ed25519 signature failure, E2EE decrypt/tamper failure, or `Proof(RED)` without `--allow-red`)
 
-## Storage Layout (`.arlog/` & External Keystore)
+## Storage Layout
 
 ```text
-~/.arlog/keystore/                    # External user-local keystore (0600, NEVER inside repo or .arlog/)
-├── device.json                       # Per-machine Ed25519 signing keypair
+~/.arlog/keystore/                    # External workstation keystore (0600, NEVER inside repo or .arlog/)
+├── device.json                       # Per-machine Ed25519 signing keypair (shared across projects on this PC)
 ├── relay_state.json                  # Local monotonic relay counters & tracked peer digests
-├── workspaces/<workspace-id>.json    # 256-bit workspace E2EE master key (optional Argon2id lock)
-└── roots/<workspace-id>.json         # Optional workspace root Ed25519 authority (operator host only)
+├── workspaces/<workspace-id>.json    # 256-bit per-project E2EE master key (optional Argon2id lock)
+└── roots/<workspace-id>.json         # Optional per-project root Ed25519 authority (operator host only)
 
-.arlog/
+~/.arlog/relay/                       # Zero-knowledge relay host storage (NO plaintext, NO secret keys)
+├── relay.lock                        # Single-process exclusive POSIX flock
+└── workspaces/<workspace-id>/
+    ├── meta.json                     # Root pubkey, enrolled/revoked machines, admin_seq, slot metadata
+    └── snapshots/<machine>.<seq>.arlog  # Latest opaque E2EE ARLOGBN2 snapshot per machine
+
+.arlog/                               # Per-project local execution ledger (add to .gitignore)
 ├── lock                              # POSIX flock coordination file
 ├── HEAD                              # Active session ID and default branch pointer
 ├── config.json                       # Local-only allowlist, proof_suites, redaction, bounds (NEVER synced)
@@ -214,7 +336,7 @@ All ledger commands accept global `--workspace <PATH>`, `--branch <NAME>`, and `
 
 ## Architecture & Verification
 
-`arlog` follows **Hexagonal Architecture** (`src/core/` has zero OS/filesystem/process/network dependencies, statically wired to `src/adapters/` in `src/main.rs`). See [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) and [`docs/adr/`](docs/adr/) (including [`ADR-0008`](docs/adr/0008-v2-cross-machine-architecture.md) and [`ADR-0009`](docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md)) for the architecture and ADRs.
+`arlog` follows **Hexagonal Architecture** (`src/core/` has zero OS/filesystem/process/network dependencies, statically wired to `src/adapters/` in `src/main.rs`). See [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) and [`docs/adr/`](docs/adr/) (including [`ADR-0008`](docs/adr/0008-v2-cross-machine-architecture.md) and [`ADR-0009`](docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md)) for architecture and ADRs.
 
 Run the full quality gate (formatting, strict Clippy, unit/integration/concurrency tests):
 
