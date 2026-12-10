@@ -135,6 +135,25 @@ pub const MAX_RELAY_SSE_EVENT_BYTES: usize = 16_384;
 pub const DEFAULT_RELAY_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const RELAY_CLIENT_IO_POLL_MS: u64 = 200;
 pub const MAX_RELAY_CONNECT_ADDRS: usize = 8;
+pub const DEFAULT_WATCH_SCAN_MS: u64 = 250;
+pub const MIN_WATCH_SCAN_MS: u64 = 25;
+pub const MAX_WATCH_SCAN_MS: u64 = 5_000;
+pub const DEFAULT_WATCH_DEBOUNCE_QUIET_MS: u64 = 2_000;
+pub const MIN_WATCH_DEBOUNCE_QUIET_MS: u64 = 50;
+pub const MAX_WATCH_DEBOUNCE_QUIET_MS: u64 = 30_000;
+pub const DEFAULT_WATCH_DEBOUNCE_MAX_MS: u64 = 10_000;
+pub const MAX_WATCH_DEBOUNCE_MAX_MS: u64 = 60_000;
+pub const DEFAULT_WATCH_FALLBACK_POLL_SECS: u64 = 30;
+pub const MIN_WATCH_FALLBACK_POLL_SECS: u64 = 5;
+pub const MAX_WATCH_FALLBACK_POLL_SECS: u64 = 300;
+pub const MIN_WATCH_FALLBACK_POLL_MS: u64 = 100;
+pub const DEFAULT_WATCH_RECONNECT_MIN_MS: u64 = 1_000;
+pub const MIN_WATCH_RECONNECT_MIN_MS: u64 = 50;
+pub const MAX_WATCH_RECONNECT_MIN_MS: u64 = 30_000;
+pub const DEFAULT_WATCH_RECONNECT_MAX_MS: u64 = 30_000;
+pub const MAX_WATCH_RECONNECT_MAX_MS: u64 = 300_000;
+pub const MAX_WATCH_QUEUE_EVENTS: usize = 64;
+pub const MAX_WATCH_QUARANTINED_PEERS: usize = MAX_RELAY_MACHINES_PER_WORKSPACE;
 pub const RELAY_REQ_SIG_DOMAIN: &[u8] = b"arlog-relay-req-v2.1\0";
 pub const ROOT_TOKEN_PREFIX_RAW: &str = "arlog-root-v2:";
 pub const ROOT_TOKEN_PREFIX_PASSPHRASE: &str = "arlog-root-v2p:";
@@ -146,6 +165,17 @@ pub fn validate_relay_timeout_secs(secs: u64) -> Result<(), ArlogError> {
         Err(ArlogError::InvalidInput {
             field: "timeout",
             reason: "relay timeout must be between 1 and 60 seconds",
+        })
+    }
+}
+
+pub fn validate_watch_fallback_secs(secs: u64) -> Result<(), ArlogError> {
+    if (MIN_WATCH_FALLBACK_POLL_SECS..=MAX_WATCH_FALLBACK_POLL_SECS).contains(&secs) {
+        Ok(())
+    } else {
+        Err(ArlogError::InvalidInput {
+            field: "fallback_secs",
+            reason: "watch fallback poll interval must be between 5 and 300 seconds",
         })
     }
 }

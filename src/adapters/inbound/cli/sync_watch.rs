@@ -1,0 +1,42 @@
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::adapters::outbound::crypto::resolve_keystore_dir;
+use crate::adapters::outbound::{SyncWatchConfig, SyncWatcher, parse_relay_url};
+use crate::core::domain::{validate_relay_timeout_secs, validate_watch_fallback_secs};
+use crate::error::ArlogError;
+
+use super::args::SyncWatchArgs;
+use super::machine::resolve_optional_passphrase;
+use super::{EXIT_INTEGRITY, EXIT_OK};
+
+pub(crate) fn handle_sync_watch<WOut: Write, WErr: Write>(
+    args: SyncWatchArgs,
+    workspace_root: &Path,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> Result<u8, ArlogError> {
+    let endpoint = parse_relay_url(&args.relay)?;
+    validate_relay_timeout_secs(args.timeout)?;
+    validate_watch_fallback_secs(args.fallback_secs)?;
+
+    let mut config = SyncWatchConfig::default_for_endpoint(endpoint);
+    config.request_timeout = Duration::from_secs(args.timeout);
+    config.fallback_poll = Duration::from_secs(args.fallback_secs);
+    config.validate()?;
+
+    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let keystore_dir = resolve_keystore_dir()?;
+    let watcher = SyncWatcher::open(workspace_root, keystore_dir, config, passphrase.as_ref())?;
+    drop(passphrase);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    match watcher.run(stop, args.json, stdout, stderr) {
+        Ok(_stats) => Ok(EXIT_OK),
+        Err(ArlogError::RelayForbidden { .. }) => Ok(EXIT_INTEGRITY),
+        Err(err) => Err(err),
+    }
+}

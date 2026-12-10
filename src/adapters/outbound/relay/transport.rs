@@ -63,6 +63,84 @@ impl<C: Clock> RelaySyncTransport<C> {
         self.client
             .open_event_stream_as_machine(&self.signer, workspace_id, stop)
     }
+
+    pub fn push_bundle_cancellable(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        wire: &[u8],
+        stop: Option<&AtomicBool>,
+    ) -> Result<RemoteSyncRef, ArlogError> {
+        validate_workspace_id(workspace_id)?;
+        validate_machine_id(machine_id)?;
+
+        let relay_url = &self.client.endpoint().normalized_url;
+        let local_seq =
+            self.state_store
+                .pushed_snapshot_seq(relay_url, workspace_id, machine_id)?;
+        let base_seq = if local_seq == 0 {
+            let slots =
+                self.client
+                    .list_slots_as_machine_cancellable(&self.signer, workspace_id, stop)?;
+            slots
+                .into_iter()
+                .find(|s| s.machine_id == machine_id)
+                .map(|s| s.snapshot_seq)
+                .unwrap_or(0)
+        } else {
+            local_seq
+        };
+        let next_seq = base_seq.checked_add(1).ok_or(ArlogError::InvalidInput {
+            field: "snapshot_seq",
+            reason: "local snapshot_seq counter overflow",
+        })?;
+
+        let notif = self.client.push_snapshot_as_machine_cancellable(
+            &self.signer,
+            workspace_id,
+            machine_id,
+            next_seq,
+            wire,
+            stop,
+        )?;
+        self.state_store.record_pushed_snapshot(
+            relay_url,
+            workspace_id,
+            machine_id,
+            notif.snapshot_seq,
+            &notif.blake3_hex,
+        )?;
+
+        let ref_name = format_machine_sync_ref(workspace_id, machine_id)?;
+        Ok(RemoteSyncRef {
+            workspace_id: workspace_id.to_owned(),
+            machine_id: machine_id.to_owned(),
+            ref_name,
+            commit_oid: notif.blake3_hex,
+        })
+    }
+
+    pub fn fetch_bundle_cancellable(
+        &self,
+        remote_ref: &RemoteSyncRef,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, ArlogError> {
+        let (meta, bytes) = self.client.pull_snapshot_as_machine_cancellable(
+            &self.signer,
+            &remote_ref.workspace_id,
+            &remote_ref.machine_id,
+            stop,
+        )?;
+        if meta.blake3_hex != remote_ref.commit_oid {
+            return Err(ArlogError::RelayConflict {
+                reason: format!(
+                    "snapshot slot for `{}` updated concurrently during fetch (expected {}, got {}); retry pull",
+                    remote_ref.machine_id, remote_ref.commit_oid, meta.blake3_hex
+                ),
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 impl<C: Clock> SyncTransport for RelaySyncTransport<C> {
@@ -112,70 +190,11 @@ impl<C: Clock> SyncTransport for RelaySyncTransport<C> {
         machine_id: &str,
         wire: &[u8],
     ) -> Result<RemoteSyncRef, ArlogError> {
-        validate_workspace_id(workspace_id)?;
-        validate_machine_id(machine_id)?;
-
-        let relay_url = &self.client.endpoint().normalized_url;
-        let local_seq =
-            self.state_store
-                .pushed_snapshot_seq(relay_url, workspace_id, machine_id)?;
-        let base_seq = if local_seq == 0 {
-            // Cold-start seeding: inspect server slot once when local counter is absent.
-            let slots = self
-                .client
-                .list_slots_as_machine(&self.signer, workspace_id)?;
-            slots
-                .into_iter()
-                .find(|s| s.machine_id == machine_id)
-                .map(|s| s.snapshot_seq)
-                .unwrap_or(0)
-        } else {
-            local_seq
-        };
-        let next_seq = base_seq.checked_add(1).ok_or(ArlogError::InvalidInput {
-            field: "snapshot_seq",
-            reason: "local snapshot_seq counter overflow",
-        })?;
-
-        let notif = self.client.push_snapshot_as_machine(
-            &self.signer,
-            workspace_id,
-            machine_id,
-            next_seq,
-            wire,
-        )?;
-        self.state_store.record_pushed_snapshot(
-            relay_url,
-            workspace_id,
-            machine_id,
-            notif.snapshot_seq,
-            &notif.blake3_hex,
-        )?;
-
-        let ref_name = format_machine_sync_ref(workspace_id, machine_id)?;
-        Ok(RemoteSyncRef {
-            workspace_id: workspace_id.to_owned(),
-            machine_id: machine_id.to_owned(),
-            ref_name,
-            commit_oid: notif.blake3_hex,
-        })
+        self.push_bundle_cancellable(workspace_id, machine_id, wire, None)
     }
 
     fn fetch_bundle(&self, remote_ref: &RemoteSyncRef) -> Result<Vec<u8>, ArlogError> {
-        let (meta, bytes) = self.client.pull_snapshot_as_machine(
-            &self.signer,
-            &remote_ref.workspace_id,
-            &remote_ref.machine_id,
-        )?;
-        if meta.blake3_hex != remote_ref.commit_oid {
-            return Err(ArlogError::RelayConflict {
-                reason: format!(
-                    "snapshot slot for `{}` updated concurrently during fetch (expected {}, got {}); retry pull",
-                    remote_ref.machine_id, remote_ref.commit_oid, meta.blake3_hex
-                ),
-            });
-        }
-        Ok(bytes)
+        self.fetch_bundle_cancellable(remote_ref, None)
     }
 
     fn record_fetched_tracking_ref(&self, remote_ref: &RemoteSyncRef) -> Result<(), ArlogError> {

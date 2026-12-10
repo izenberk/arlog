@@ -455,6 +455,111 @@ pub struct RelayResyncEvent {
     pub workspace_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineReason {
+    PeerRevoked,
+    PeerUntrusted,
+    BundleInvalid,
+    SignatureInvalid,
+    DecryptFailed,
+    ChainInvalid,
+    SyncConflict,
+}
+
+impl QuarantineReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PeerRevoked => "peer_revoked",
+            Self::PeerUntrusted => "peer_untrusted",
+            Self::BundleInvalid => "bundle_invalid",
+            Self::SignatureInvalid => "signature_invalid",
+            Self::DecryptFailed => "decrypt_failed",
+            Self::ChainInvalid => "chain_invalid",
+            Self::SyncConflict => "sync_conflict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedPeer {
+    pub machine_id: String,
+    pub blake3_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_seq: Option<u64>,
+    pub reason: QuarantineReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WatchEventRecord {
+    Started {
+        ts: String,
+        remote: String,
+        workspace_id: String,
+        machine_id: String,
+        fallback_poll_secs: u64,
+    },
+    SseConnected {
+        ts: String,
+        remote: String,
+    },
+    SseDisconnected {
+        ts: String,
+        remote: String,
+        reason: String,
+        retry_in_ms: u64,
+    },
+    Pushed {
+        ts: String,
+        remote: String,
+        machine_id: String,
+        bundle_id: String,
+        commit_oid: String,
+        bytes: usize,
+        sessions: usize,
+        branches: usize,
+        events: usize,
+    },
+    Pulled {
+        ts: String,
+        remote: String,
+        peer_machine_id: String,
+        bundle_id: String,
+        commit_oid: String,
+        applied: bool,
+        auto_forked: bool,
+        machines_changed: usize,
+    },
+    PeerQuarantined {
+        ts: String,
+        peer: QuarantinedPeer,
+    },
+    PeerCleared {
+        ts: String,
+        machine_id: String,
+        reason: String,
+    },
+    TransientError {
+        ts: String,
+        context: String,
+        detail: String,
+    },
+    FatalRevoked {
+        ts: String,
+        remote: String,
+        detail: String,
+    },
+    Stopped {
+        ts: String,
+        pushes: u64,
+        pulls_applied: u64,
+        peers_quarantined: u64,
+        sse_reconnects: u64,
+    },
+}
+
 /// Format flat `X-Arlog-*` HTTP headers for a signed `RelayAuthEnvelope`.
 pub fn format_relay_auth_headers(auth: &RelayAuthEnvelope) -> Vec<(&'static str, String)> {
     let mut headers = Vec::with_capacity(9);

@@ -7,6 +7,7 @@ pub mod skill;
 mod stats;
 mod sync;
 mod sync_remote;
+mod sync_watch;
 pub mod update;
 pub mod workspace;
 

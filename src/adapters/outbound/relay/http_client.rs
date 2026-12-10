@@ -37,6 +37,7 @@ const BODY_IO_CHUNK_BYTES: usize = 16 * 1024;
 const HEADER_READ_CHUNK_BYTES: usize = 2_048;
 const MAX_SANITIZED_ERROR_MSG_BYTES: usize = 256;
 const ERROR_BODY_READ_TIMEOUT_CAP: Duration = Duration::from_secs(2);
+const STOPPABLE_CONNECT_TIMEOUT_MS: u64 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySnapshotHeaderMeta {
@@ -197,6 +198,15 @@ impl<C: Clock> RelayHttpClient<C> {
         signer: &Ed25519EventSigner,
         workspace_id: &str,
     ) -> Result<Vec<RelaySnapshotSlot>, ArlogError> {
+        self.list_slots_as_machine_cancellable(signer, workspace_id, None)
+    }
+
+    pub fn list_slots_as_machine_cancellable(
+        &self,
+        signer: &Ed25519EventSigner,
+        workspace_id: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Vec<RelaySnapshotSlot>, ArlogError> {
         validate_workspace_id(workspace_id)?;
         let path = relay_slots_path(workspace_id);
         let auth = sign_relay_request_machine(
@@ -208,13 +218,14 @@ impl<C: Clock> RelayHttpClient<C> {
             None,
             &[],
         )?;
-        let (_, resp_body) = self.execute_rpc(
+        let (_, resp_body) = self.execute_rpc_with_stop(
             "GET",
             &path,
             Some(&auth),
             None,
             &[],
             MAX_RELAY_RPC_JSON_RESPONSE_BYTES,
+            stop,
         )?;
         let resp: RelaySlotsResponse =
             serde_json::from_slice(&resp_body).map_err(|source| ArlogError::Serialization {
@@ -267,6 +278,25 @@ impl<C: Clock> RelayHttpClient<C> {
         snapshot_seq: u64,
         wire: &[u8],
     ) -> Result<RelayNotification, ArlogError> {
+        self.push_snapshot_as_machine_cancellable(
+            signer,
+            workspace_id,
+            machine_id,
+            snapshot_seq,
+            wire,
+            None,
+        )
+    }
+
+    pub fn push_snapshot_as_machine_cancellable(
+        &self,
+        signer: &Ed25519EventSigner,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        wire: &[u8],
+        stop: Option<&AtomicBool>,
+    ) -> Result<RelayNotification, ArlogError> {
         validate_workspace_id(workspace_id)?;
         validate_machine_id(machine_id)?;
         if snapshot_seq == 0 {
@@ -299,13 +329,14 @@ impl<C: Clock> RelayHttpClient<C> {
         )?;
         let expected_sha = auth.body_blake3_hex.clone();
 
-        let (_, resp_body) = self.execute_rpc(
+        let (_, resp_body) = self.execute_rpc_with_stop(
             "PUT",
             &path,
             Some(&auth),
             Some("application/octet-stream"),
             wire,
             MAX_RELAY_RPC_JSON_RESPONSE_BYTES,
+            stop,
         )?;
         let notif: RelayNotification =
             serde_json::from_slice(&resp_body).map_err(|source| ArlogError::Serialization {
@@ -336,6 +367,16 @@ impl<C: Clock> RelayHttpClient<C> {
         workspace_id: &str,
         target_machine_id: &str,
     ) -> Result<(RelaySnapshotHeaderMeta, Vec<u8>), ArlogError> {
+        self.pull_snapshot_as_machine_cancellable(signer, workspace_id, target_machine_id, None)
+    }
+
+    pub fn pull_snapshot_as_machine_cancellable(
+        &self,
+        signer: &Ed25519EventSigner,
+        workspace_id: &str,
+        target_machine_id: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(RelaySnapshotHeaderMeta, Vec<u8>), ArlogError> {
         validate_workspace_id(workspace_id)?;
         validate_machine_id(target_machine_id)?;
         let path = relay_snapshot_path(workspace_id, target_machine_id);
@@ -348,13 +389,14 @@ impl<C: Clock> RelayHttpClient<C> {
             None,
             &[],
         )?;
-        let (headers, body) = self.execute_rpc(
+        let (headers, body) = self.execute_rpc_with_stop(
             "GET",
             &path,
             Some(&auth),
             None,
             &[],
             MAX_RELAY_SNAPSHOT_BYTES,
+            stop,
         )?;
         if body.is_empty() {
             return Err(ArlogError::SyncBundleInvalid {
@@ -510,8 +552,30 @@ impl<C: Clock> RelayHttpClient<C> {
         body: &[u8],
         max_response_bytes: usize,
     ) -> Result<(BTreeMap<String, String>, Vec<u8>), ArlogError> {
+        self.execute_rpc_with_stop(
+            method,
+            path,
+            auth,
+            content_type,
+            body,
+            max_response_bytes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_rpc_with_stop(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&RelayAuthEnvelope>,
+        content_type: Option<&str>,
+        body: &[u8],
+        max_response_bytes: usize,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(BTreeMap<String, String>, Vec<u8>), ArlogError> {
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
-        let mut stream = self.connect_bounded(deadline, None)?;
+        let mut stream = self.connect_bounded(deadline, stop)?;
         self.write_request(
             &mut stream,
             method,
@@ -520,10 +584,10 @@ impl<C: Clock> RelayHttpClient<C> {
             content_type,
             body,
             deadline,
-            None,
+            stop,
         )?;
 
-        let head = self.read_response_head(&mut stream, deadline, None)?;
+        let head = self.read_response_head(&mut stream, deadline, stop)?;
         if (300..=399).contains(&head.status) {
             return Err(ArlogError::SyncTransportFailed {
                 remote: self.endpoint.normalized_url.clone(),
@@ -546,7 +610,7 @@ impl<C: Clock> RelayHttpClient<C> {
                 &head.headers,
                 head.leftover,
                 deadline,
-                None,
+                stop,
             )?;
             return Err(self.map_http_error(head.status, &err_body, body.len()));
         }
@@ -561,7 +625,7 @@ impl<C: Clock> RelayHttpClient<C> {
         validate_protocol_header(&head.headers, &self.endpoint.normalized_url)?;
 
         let resp_body =
-            self.read_body_bounded(&mut stream, content_length, head.leftover, deadline, None)?;
+            self.read_body_bounded(&mut stream, content_length, head.leftover, deadline, stop)?;
         Ok((head.headers, resp_body))
     }
 
@@ -596,7 +660,11 @@ impl<C: Clock> RelayHttpClient<C> {
             });
         }
 
-        let per_attempt_cap = Duration::from_secs(DEFAULT_RELAY_CONNECT_TIMEOUT_SECS);
+        let per_attempt_cap = if stop.is_some() {
+            Duration::from_millis(STOPPABLE_CONNECT_TIMEOUT_MS)
+        } else {
+            Duration::from_secs(DEFAULT_RELAY_CONNECT_TIMEOUT_SECS)
+        };
         let mut last_err: Option<io::Error> = None;
         for addr in addrs {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {

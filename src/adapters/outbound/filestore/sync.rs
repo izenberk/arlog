@@ -185,6 +185,32 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         self.export_sync_payload_inner(Some(&verify_cb))
     }
 
+    /// Captures a fully verified (full-chain anchors + Ed25519 attestations + monotonic
+    /// attestation) read-only `SyncBundlePayload` under shared workspace lock, and runs
+    /// `post_lock_fn(&arlog_dir)` before releasing the lock.
+    pub fn export_sync_payload_verified_with_post_lock<V, P, Q>(
+        &self,
+        sig_verifier: &V,
+        post_lock_fn: P,
+    ) -> Result<(SyncBundlePayload, Q), ArlogError>
+    where
+        V: SignatureVerifier,
+        P: FnOnce(&Path) -> Result<Q, ArlogError>,
+    {
+        let verify_cb = |bname: &str,
+                         full_chain: &[crate::core::domain::Event],
+                         machines: &crate::core::domain::MachineRegistry|
+         -> Result<(), ArlogError> {
+            sig_verifier.verify_registry_keys(machines)?;
+            let _ = verify_event_attestations(bname, full_chain, Some(machines), sig_verifier)?;
+            Ok(())
+        };
+        let (_guard, head, _config) = self.lock_and_load_workspace(false)?;
+        let payload = self.export_sync_payload_locked(&head, Some(&verify_cb))?;
+        let post = post_lock_fn(&self.arlog_dir)?;
+        Ok((payload, post))
+    }
+
     fn export_sync_payload_inner<F>(
         &self,
         attestation_check: Option<&F>,
@@ -198,10 +224,26 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             + ?Sized,
     {
         let (_guard, head, _config) = self.lock_and_load_workspace(false)?;
+        self.export_sync_payload_locked(&head, attestation_check)
+    }
+
+    fn export_sync_payload_locked<F>(
+        &self,
+        head: &HeadPointer,
+        attestation_check: Option<&F>,
+    ) -> Result<SyncBundlePayload, ArlogError>
+    where
+        F: Fn(
+                &str,
+                &[crate::core::domain::Event],
+                &crate::core::domain::MachineRegistry,
+            ) -> Result<(), ArlogError>
+            + ?Sized,
+    {
         let Some(machines) = self.read_machine_registry_unlocked()? else {
             return Err(ArlogError::MachineNotInitialized);
         };
-        let local = self.snapshot_local_unlocked(&head, Some(machines.clone()))?;
+        let local = self.snapshot_local_unlocked(head, Some(machines.clone()))?;
 
         let mut sessions = BTreeMap::new();
         for (sid, branch_map) in local.sessions {
@@ -242,8 +284,8 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             schema_version: SCHEMA_VERSION_V1,
             workspace_id: machines.workspace_id.clone(),
             head: SyncHeadPointer {
-                session_id: head.session_id,
-                default_branch: head.default_branch,
+                session_id: head.session_id.clone(),
+                default_branch: head.default_branch.clone(),
             },
             machines,
             sessions,
@@ -264,17 +306,33 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     where
         F: FnOnce(&LocalWorkspaceSnapshot) -> Result<(SyncPlan, R), ArlogError>,
     {
+        let (plan, extra, ()) =
+            self.execute_sync_import_with_post_lock(dry_run, plan_fn, |_| Ok(()))?;
+        Ok((plan, extra))
+    }
+
+    /// Variant of `execute_sync_import` that also runs `post_lock_fn(&arlog_dir)` before
+    /// releasing the workspace lock (used by `SyncWatcher` for race-free echo suppression).
+    pub fn execute_sync_import_with_post_lock<F, P, R, Q>(
+        &self,
+        dry_run: bool,
+        plan_fn: F,
+        post_lock_fn: P,
+    ) -> Result<(SyncPlan, R, Q), ArlogError>
+    where
+        F: FnOnce(&LocalWorkspaceSnapshot) -> Result<(SyncPlan, R), ArlogError>,
+        P: FnOnce(&Path) -> Result<Q, ArlogError>,
+    {
         let (_guard, head, config) = self.lock_and_load_workspace(!dry_run)?;
         let machines = self.read_machine_registry_unlocked()?;
         let local = self.snapshot_local_unlocked(&head, machines)?;
 
         let (plan, extra) = plan_fn(&local)?;
-        if dry_run || !plan.has_changes() {
-            return Ok((plan, extra));
+        if !dry_run && plan.has_changes() {
+            self.commit_sync_plans_unlocked(&[&plan], config.log_rotation_bytes)?;
         }
-
-        self.commit_sync_plans_unlocked(&[&plan], config.log_rotation_bytes)?;
-        Ok((plan, extra))
+        let post = post_lock_fn(&self.arlog_dir)?;
+        Ok((plan, extra, post))
     }
 
     /// Acquires the workspace lock (`exclusive` unless `dry_run`), snapshots local ledger state,

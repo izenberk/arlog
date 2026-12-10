@@ -36,6 +36,8 @@ struct RelayWorkspaceClientState {
     pushed_seq: BTreeMap<String, u64>,
     #[serde(default)]
     tracked_peers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pushed_logical: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +82,7 @@ impl RelayClientStateFile {
             }
             if entry.pushed_seq.len() > MAX_RELAY_MACHINES_PER_WORKSPACE
                 || entry.tracked_peers.len() > MAX_RELAY_MACHINES_PER_WORKSPACE
+                || entry.pushed_logical.len() > MAX_RELAY_MACHINES_PER_WORKSPACE
             {
                 return Err(ArlogError::MachineLimitExceeded {
                     max: MAX_RELAY_MACHINES_PER_WORKSPACE,
@@ -91,6 +94,10 @@ impl RelayClientStateFile {
             for (mid, sha) in &entry.tracked_peers {
                 validate_machine_id(mid)?;
                 validate_blake3_hex("tracked_peer_blake3", sha)?;
+            }
+            for (mid, sha) in &entry.pushed_logical {
+                validate_machine_id(mid)?;
+                validate_blake3_hex("pushed_logical_blake3", sha)?;
             }
         }
         Ok(())
@@ -383,6 +390,50 @@ impl RelayClientStateStore {
         })
     }
 
+    pub fn pushed_logical_digest(
+        &self,
+        relay_url: &str,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> Result<Option<String>, ArlogError> {
+        let endpoint = parse_relay_url(relay_url)?;
+        validate_workspace_id(workspace_id)?;
+        validate_machine_id(machine_id)?;
+        let state = self.load_shared_locked()?;
+        let key = state_entry_key(&endpoint.normalized_url, workspace_id);
+        Ok(state
+            .entries
+            .get(&key)
+            .and_then(|e| e.pushed_logical.get(machine_id).cloned()))
+    }
+
+    pub fn record_pushed_logical_digest(
+        &self,
+        relay_url: &str,
+        workspace_id: &str,
+        machine_id: &str,
+        logical_blake3_hex: &str,
+    ) -> Result<(), ArlogError> {
+        let endpoint = parse_relay_url(relay_url)?;
+        validate_workspace_id(workspace_id)?;
+        validate_machine_id(machine_id)?;
+        validate_blake3_hex("pushed_logical_blake3", logical_blake3_hex)?;
+        self.mutate_locked(|state| {
+            let entry = get_or_insert_entry(state, &endpoint.normalized_url, workspace_id)?;
+            if !entry.pushed_logical.contains_key(machine_id)
+                && entry.pushed_logical.len() >= MAX_RELAY_MACHINES_PER_WORKSPACE
+            {
+                return Err(ArlogError::MachineLimitExceeded {
+                    max: MAX_RELAY_MACHINES_PER_WORKSPACE,
+                });
+            }
+            entry
+                .pushed_logical
+                .insert(machine_id.to_owned(), logical_blake3_hex.to_owned());
+            Ok(())
+        })
+    }
+
     fn load_shared_locked(&self) -> Result<RelayClientStateFile, ArlogError> {
         validate_existing_dir_safe(&self.keystore_root, &self.workspace_root_canonical)?;
         match fs::symlink_metadata(&self.keystore_root) {
@@ -485,6 +536,7 @@ fn get_or_insert_entry<'a>(
                 admin_seq: 0,
                 pushed_seq: BTreeMap::new(),
                 tracked_peers: BTreeMap::new(),
+                pushed_logical: BTreeMap::new(),
             },
         );
     }

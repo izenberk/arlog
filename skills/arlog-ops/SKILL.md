@@ -7,36 +7,22 @@ description: >
   cross-machine attestation, and read-only audits. Silent no-op when inactive.
 ---
 
-# arlog Operations Adapter (v2.0 — Slim MCP Core + Sync)
+# arlog Operations Adapter (v2.1 — Slim MCP Core + Relay Sync)
 
-Operate on an `arlog` ledger within Tier-1 (`AgentRecorded`) vs. Tier-2
-(`HumanCli`) boundaries. Full CLI reference: `references/cli.md`
-(`arlog skill print --cli-ref`).
+Operate within Tier-1 (`AgentRecorded`) vs. Tier-2 (`HumanCli`) boundaries.
+Full CLI reference: `references/cli.md` (`arlog skill print --cli-ref`).
 
 ## 1. Pre-Flight & Authority Rules
 
-1. **Silent No-Op:** Proceed only if `arlog_*` MCP tools or `.arlog/HEAD`
-   exist (up to 64 ancestors); otherwise emit nothing.
+1. **Silent No-Op:** Proceed only if `arlog_*` MCP tools or `.arlog/HEAD` exist (up to 64 ancestors); else emit nothing.
 2. **Never auto-init:** Never run `arlog init` without human approval.
-3. **Tier-1 Offline Only:** MCP is 100% local/offline. Never run Tier-2 CLI
-   commands (`goal`, `decide`, `approve`, `revoke`, `fork`, `unhalt`,
-   `allowlist`, `session new`, `claim`, `machine`, `key`, `sync`) unless
-   directed; escalate via `arlog_request_human` or print the command.
-4. **Halt & Integrity:** If `halted: true`, `arlog_verify_chain` fails, or
-   `UNTRUSTED_MACHINE_SIGNATURE` appears, stop mutations and ask a human to run
-   `arlog verify` / `arlog unhalt --reason "<reason>"`.
+3. **Tier-1 Offline Only:** MCP is 100% local/offline. Never run Tier-2 CLI (`goal`, `decide`, `approve`, `revoke`, `fork`, `unhalt`, `allowlist`, `session new`, `claim`, `machine`, `key`, `sync`, `serve`) unless directed; escalate via `arlog_request_human` or print the command.
+4. **Halt & Integrity:** If `halted: true`, `arlog_verify_chain` fails, or `UNTRUSTED_MACHINE_SIGNATURE` appears, stop mutations and ask a human to run `arlog verify` / `arlog unhalt --reason "<reason>"`.
 
 ## 2. Session Start & Single-Writer Claims
 
-- **Task-scoped handoff:** Call `arlog_get_state(task: "<id>")` (`512..=8,192`
-  B, default `2,048` B) for goal, claim (`actor@machine_id`), `spec_path`,
-  `context_files`, `depends_on`, gates/alerts, and latest proof/rationale. Use
-  `tail_limit: 5` (no `task`) + `arlog_verify_chain` for branch overviews.
-- **Single-writer claims:** Max **1 active mutating claim** per branch via
-  `state_update` (`claim: { action: "claim" }`). Claims carry machine
-  provenance across synced hosts; conflicts fail closed with
-  `TASK_CLAIM_VIOLATION`. `COMPLETED`/`CANCELLED` auto-releases claims; forced
-  takeover requires `claim: { action: "reclaim", reason: "<text>" }`.
+- **Task-scoped handoff:** Call `arlog_get_state(task: "<id>")` (`512..=8,192` B, default `2,048` B) for goal, claim (`actor@machine_id`), `spec_path`, `context_files`, `depends_on`, gates/alerts, and latest proof/rationale. Use `tail_limit: 5` (no `task`) + `arlog_verify_chain` for branch overviews.
+- **Single-writer claims:** Max **1 active mutating claim** per branch via `state_update` (`claim: { action: "claim" }`). Claims carry machine provenance across synced hosts; conflicts fail closed (`TASK_CLAIM_VIOLATION`). `COMPLETED`/`CANCELLED` auto-releases; forced takeover needs `claim: { action: "reclaim", reason: "<text>" }`.
 
 ## 3. Signal-to-Noise Lifecycle Logging
 
@@ -52,18 +38,10 @@ Operate on an `arlog` ledger within Tier-1 (`AgentRecorded`) vs. Tier-2
 
 ## 4. Verification Gate, Stale-Proof Guard & Cross-Machine Proofs
 
-- Never mark `COMPLETED` without OS-verified `GREEN` proof(s)
-  (`verified_by_os: true`) cited by seq (`proof`/`proof_set`) or Tier-2
-  `human_waiver`.
-- **Stale-Proof Guard:** Finish **all** edits before final proofs. Post-proof
-  file/HEAD changes, mid-run mutation, or digest truncation fail closed with
-  `STALE_PROOF` unless waived (`arlog decide --task <T> --waive-proof ...`).
-- **Cross-Machine Proofs:** Attested remote `GREEN` proofs on matching clean
-  `HEAD` are accepted by default (unless `require_local_env_proof` is set),
-  flagging `CROSS_ENV_PROOF_MISMATCH` on OS/arch/toolchain drift.
-- Proof execution is **deny-by-default** and forbids shell wrappers (`sh`,
-  `bash`, `cmd`, `pwsh`, `env`, `xargs`). Escalate denials to
-  `arlog allowlist add <PROGRAM> --prefix <P>`.
+- Never mark `COMPLETED` without OS-verified `GREEN` proof(s) (`verified_by_os: true`) cited by seq (`proof`/`proof_set`) or Tier-2 `human_waiver`.
+- **Stale-Proof Guard:** Finish **all** edits before final proofs; post-proof edits, mid-run mutation, or digest truncation fail closed (`STALE_PROOF`) unless waived (`arlog decide --task <T> --waive-proof ...`).
+- **Cross-Machine Proofs:** Attested remote `GREEN` proofs on matching clean `HEAD` are accepted by default (unless `require_local_env_proof` is set), flagging `CROSS_ENV_PROOF_MISMATCH` on env drift.
+- Execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`, `cmd`, `pwsh`, `env`, `xargs`); escalate to `arlog allowlist add <PROGRAM> --prefix <P>`.
 
 ## 5. MCP Tools Summary (11 Total; 6 Read-Only; Offline)
 
@@ -87,5 +65,5 @@ All tools use `deny_unknown_fields`; errors return `{ code, message, remediation
 ## 6. Common Human Escalation Commands (`references/cli.md`)
 
 - Admin: `arlog allowlist add <P> --prefix <A>`, `arlog session new [--carry-open]`, `arlog claim <T> (--release|--reclaim --reason "<R>")`
-- Sync & keys: `arlog machine init`, `arlog key export-recovery`, `arlog sync push`, `arlog sync pull`, `arlog sync status`
+- Sync & relay: `arlog machine init`, `arlog machine enroll --relay <U> --id <M>`, `arlog key init-root`, `arlog sync push`, `arlog sync pull`, `arlog sync watch --relay <U>`, `arlog serve run`
 - Gates / diagnostics: `arlog approve --task <T>`, `arlog decide ...`, `arlog unhalt --reason "<R>"`, `arlog stats`, `arlog tail --csv`, `arlog skill print --cli-ref`

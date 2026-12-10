@@ -74,7 +74,7 @@ pub enum Command {
     Machine(MachineArgs),
     /// Export or import workspace E2EE recovery tokens (Tier 2 HumanCli)
     Key(KeyArgs),
-    /// Synchronize end-to-end encrypted ledgers via Git orphan refs or portable bundle files (Tier 2 HumanCli)
+    /// Synchronize end-to-end encrypted ledgers via Git orphan refs, zero-knowledge relay, or portable bundle files (Tier 2 HumanCli)
     Sync(SyncArgs),
     /// Manage and run the zero-knowledge live sync relay server (Tier 2 HumanCli)
     Serve(ServeArgs),
@@ -755,6 +755,8 @@ pub enum SyncCommand {
     Pull(SyncPullArgs),
     /// Inspect local and remote refs/arlog/* synchronization status (read-only)
     Status(SyncStatusArgs),
+    /// Run the foreground live sync watcher against a zero-knowledge relay (SSE + debounced push + fallback poll)
+    Watch(SyncWatchArgs),
 }
 
 #[derive(Debug, Args)]
@@ -838,6 +840,29 @@ pub struct SyncStatusArgs {
     pub offline: bool,
 
     /// Emit status report as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncWatchArgs {
+    /// Zero-knowledge relay base URL (`http://host[:port]`)
+    #[arg(long)]
+    pub relay: String,
+
+    /// Optional passphrase to unlock a passphrase-protected workspace key once at startup (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Maximum transport timeout in seconds (1..=60)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Periodic fallback slot poll interval in seconds (5..=300; default 30)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_WATCH_FALLBACK_POLL_SECS)]
+    pub fallback_secs: u64,
+
+    /// Emit live watcher events as newline-delimited JSON (NDJSON)
     #[arg(long)]
     pub json: bool,
 }

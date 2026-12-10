@@ -26,6 +26,7 @@ pub use projector::{MarkdownProofMode, TextProjector};
 pub use redactor::RegexRedactor;
 pub use relay::{
     RelayClientStateStore, RelayEndpoint, RelayHttpClient, RelaySnapshotHeaderMeta, RelaySseEvent,
-    RelaySseStream, RelaySyncTransport, parse_relay_url, redact_relay_url,
+    RelaySseStream, RelaySyncTransport, SyncWatchConfig, SyncWatcher, WatchStats,
+    WorkspaceFingerprint, compute_workspace_fingerprint, parse_relay_url, redact_relay_url,
 };
 pub use verifier::OsProofVerifier;

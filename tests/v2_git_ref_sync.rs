@@ -864,7 +864,7 @@ fn o6_v2_0_release_version_and_skill_budgets() {
         .output()
         .expect("arlog --version");
     let ver = assert_ok(&out, "arlog --version");
-    assert_eq!(ver.trim(), "arlog 2.0.0");
+    assert_eq!(ver.trim(), format!("arlog {}", env!("CARGO_PKG_VERSION")));
 
     assert!(EMBEDDED_ARLOG_OPS_SKILL.len() <= MAX_EMBEDDED_CORE_SKILL_BYTES);
     assert!(EMBEDDED_ARLOG_CLI_REF.len() <= MAX_EMBEDDED_CLI_REF_BYTES);

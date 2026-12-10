@@ -9,6 +9,7 @@ use crate::adapters::outbound::crypto::{
     Ed25519EventSigner, Ed25519SignatureVerifier, FileKeystore, open_and_verify_sync_bundle,
     parse_sync_bundle_envelope, resolve_keystore_dir, seal_sync_bundle, verify_bundle_signature,
 };
+use crate::adapters::outbound::relay::logical_digest_from_payload;
 use crate::adapters::outbound::{
     Blake3Hasher, FileStore, GitRefSyncTransport, RelayClientStateStore, RelaySyncTransport,
     SystemClock, parse_relay_url, redact_relay_url,
@@ -88,16 +89,18 @@ pub(crate) fn handle_sync_push<WOut: Write>(
         let passphrase = resolve_optional_passphrase(args.passphrase)?;
         let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
         let signer = Arc::new(keystore.load_device_signer()?);
+        let normalized_url = endpoint.normalized_url.clone();
         let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
         let transport = RelaySyncTransport::new(
             endpoint,
             args.timeout,
             Arc::clone(&signer),
-            state_store,
+            state_store.clone(),
             SystemClock::new(),
         )?;
         handle_sync_push_with_transport(
             &transport,
+            Some((&state_store, normalized_url.as_str())),
             &keystore,
             &signer,
             passphrase.as_ref(),
@@ -116,6 +119,7 @@ pub(crate) fn handle_sync_push<WOut: Write>(
         let signer = keystore.load_device_signer()?;
         handle_sync_push_with_transport(
             &transport,
+            None,
             &keystore,
             &signer,
             passphrase.as_ref(),
@@ -130,6 +134,7 @@ pub(crate) fn handle_sync_push<WOut: Write>(
 #[allow(clippy::too_many_arguments)]
 fn handle_sync_push_with_transport<T: SyncTransport, WOut: Write>(
     transport: &T,
+    relay_state_ctx: Option<(&RelayClientStateStore, &str)>,
     keystore: &FileKeystore,
     signer: &Ed25519EventSigner,
     passphrase: Option<&zeroize::Zeroizing<String>>,
@@ -179,6 +184,17 @@ fn handle_sync_push_with_transport<T: SyncTransport, WOut: Write>(
     )?;
 
     let pushed = transport.push_bundle(&payload.workspace_id, &local_mid, &wire)?;
+    if let Some((state_store, relay_url)) = relay_state_ctx
+        && let Ok(logical) = logical_digest_from_payload(&payload)
+    {
+        let logical_hex = blake3::Hash::from(logical).to_hex().to_string();
+        let _ = state_store.record_pushed_logical_digest(
+            relay_url,
+            &payload.workspace_id,
+            &local_mid,
+            &logical_hex,
+        );
+    }
     let report = SyncPushReport {
         remote: transport.remote_name().to_owned(),
         remote_ref: pushed.ref_name,

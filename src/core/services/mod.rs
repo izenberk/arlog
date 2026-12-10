@@ -9,6 +9,7 @@ pub mod relay;
 pub mod replay;
 pub mod session;
 pub mod sync_planner;
+pub mod watch;
 
 pub use command::CommandService;
 pub use diagnostics::{
@@ -33,6 +34,7 @@ pub use session::{RolloverPlan, plan_session_rollover, plan_session_rollover_wit
 pub use sync_planner::{
     apply_plan_to_snapshot, derive_autofork_branch_name, plan_sync_import, rebuild_session_state,
 };
+pub use watch::{BackoffPolicy, DebouncePolicy, WatchState};
 
 /// Canonically redacts `EnvFingerprint::toolchain` via `Redactor` and re-clamps bounds so
 /// proof capture, local-env checks, audit digest, and projections always produce identical values.
