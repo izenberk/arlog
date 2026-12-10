@@ -5,7 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::core::domain::{
     AttestationStatus, BranchMeta, EnvFingerprint, Event, EventAttestation, EventDetail,
-    GitStateBinding, MachineRegistry, ProofExecutionResult, RemoteSyncRef, SessionState,
+    GitStateBinding, MachineRegistry, ProofExecutionResult, RelayWorkspaceMeta, RemoteSyncRef,
+    SessionState,
 };
 use crate::error::ArlogError;
 
@@ -691,5 +692,266 @@ impl<T: SignatureVerifier + ?Sized> SignatureVerifier for Arc<T> {
 
     fn verify_registry_keys(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
         (**self).verify_registry_keys(registry)
+    }
+}
+
+pub trait RelayAuthVerifier {
+    fn derive_key_id(&self, public_key_b64: &str) -> Result<String, ArlogError>;
+
+    fn verify_pubkey_and_key_id(
+        &self,
+        public_key_b64: &str,
+        expected_key_id: &str,
+    ) -> Result<(), ArlogError>;
+
+    fn verify_ed25519_request(
+        &self,
+        public_key_b64: &str,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> Result<(), ArlogError>;
+
+    fn compute_blake3_hex(&self, data: &[u8]) -> String;
+
+    /// Zero-knowledge validation of a raw `ARLOGBN2` bundle wire slice: parses header,
+    /// verifies workspace/machine/key_id match, and verifies the outer Ed25519 signature
+    /// without ever decrypting ciphertext. Returns `(bundle_id, created_at)`.
+    fn verify_bundle_envelope_for_slot(
+        &self,
+        wire: &[u8],
+        expected_workspace_id: &str,
+        expected_machine_id: &str,
+        expected_key_id: &str,
+        expected_public_key_b64: &str,
+    ) -> Result<(String, String), ArlogError>;
+}
+
+impl<T: RelayAuthVerifier + ?Sized> RelayAuthVerifier for &T {
+    fn derive_key_id(&self, public_key_b64: &str) -> Result<String, ArlogError> {
+        (**self).derive_key_id(public_key_b64)
+    }
+
+    fn verify_pubkey_and_key_id(
+        &self,
+        public_key_b64: &str,
+        expected_key_id: &str,
+    ) -> Result<(), ArlogError> {
+        (**self).verify_pubkey_and_key_id(public_key_b64, expected_key_id)
+    }
+
+    fn verify_ed25519_request(
+        &self,
+        public_key_b64: &str,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> Result<(), ArlogError> {
+        (**self).verify_ed25519_request(public_key_b64, message, signature_b64)
+    }
+
+    fn compute_blake3_hex(&self, data: &[u8]) -> String {
+        (**self).compute_blake3_hex(data)
+    }
+
+    fn verify_bundle_envelope_for_slot(
+        &self,
+        wire: &[u8],
+        expected_workspace_id: &str,
+        expected_machine_id: &str,
+        expected_key_id: &str,
+        expected_public_key_b64: &str,
+    ) -> Result<(String, String), ArlogError> {
+        (**self).verify_bundle_envelope_for_slot(
+            wire,
+            expected_workspace_id,
+            expected_machine_id,
+            expected_key_id,
+            expected_public_key_b64,
+        )
+    }
+}
+
+impl<T: RelayAuthVerifier + ?Sized> RelayAuthVerifier for Arc<T> {
+    fn derive_key_id(&self, public_key_b64: &str) -> Result<String, ArlogError> {
+        (**self).derive_key_id(public_key_b64)
+    }
+
+    fn verify_pubkey_and_key_id(
+        &self,
+        public_key_b64: &str,
+        expected_key_id: &str,
+    ) -> Result<(), ArlogError> {
+        (**self).verify_pubkey_and_key_id(public_key_b64, expected_key_id)
+    }
+
+    fn verify_ed25519_request(
+        &self,
+        public_key_b64: &str,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> Result<(), ArlogError> {
+        (**self).verify_ed25519_request(public_key_b64, message, signature_b64)
+    }
+
+    fn compute_blake3_hex(&self, data: &[u8]) -> String {
+        (**self).compute_blake3_hex(data)
+    }
+
+    fn verify_bundle_envelope_for_slot(
+        &self,
+        wire: &[u8],
+        expected_workspace_id: &str,
+        expected_machine_id: &str,
+        expected_key_id: &str,
+        expected_public_key_b64: &str,
+    ) -> Result<(String, String), ArlogError> {
+        (**self).verify_bundle_envelope_for_slot(
+            wire,
+            expected_workspace_id,
+            expected_machine_id,
+            expected_key_id,
+            expected_public_key_b64,
+        )
+    }
+}
+
+pub trait RelayStore {
+    fn quota_bytes(&self) -> u64;
+
+    fn total_stored_bytes(&self) -> Result<u64, ArlogError>;
+
+    fn list_workspaces(&self) -> Result<Vec<String>, ArlogError>;
+
+    fn load_workspace(&self, workspace_id: &str) -> Result<Option<RelayWorkspaceMeta>, ArlogError>;
+
+    fn create_workspace(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError>;
+
+    fn save_workspace_meta(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError>;
+
+    fn commit_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        previous_seq: Option<u64>,
+        wire: &[u8],
+        updated_meta: &RelayWorkspaceMeta,
+    ) -> Result<(), ArlogError>;
+
+    fn read_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        expected_blake3: &str,
+    ) -> Result<Vec<u8>, ArlogError>;
+}
+
+impl<T: RelayStore + ?Sized> RelayStore for &T {
+    fn quota_bytes(&self) -> u64 {
+        (**self).quota_bytes()
+    }
+
+    fn total_stored_bytes(&self) -> Result<u64, ArlogError> {
+        (**self).total_stored_bytes()
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<String>, ArlogError> {
+        (**self).list_workspaces()
+    }
+
+    fn load_workspace(&self, workspace_id: &str) -> Result<Option<RelayWorkspaceMeta>, ArlogError> {
+        (**self).load_workspace(workspace_id)
+    }
+
+    fn create_workspace(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError> {
+        (**self).create_workspace(meta)
+    }
+
+    fn save_workspace_meta(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError> {
+        (**self).save_workspace_meta(meta)
+    }
+
+    fn commit_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        previous_seq: Option<u64>,
+        wire: &[u8],
+        updated_meta: &RelayWorkspaceMeta,
+    ) -> Result<(), ArlogError> {
+        (**self).commit_snapshot(
+            workspace_id,
+            machine_id,
+            snapshot_seq,
+            previous_seq,
+            wire,
+            updated_meta,
+        )
+    }
+
+    fn read_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        expected_blake3: &str,
+    ) -> Result<Vec<u8>, ArlogError> {
+        (**self).read_snapshot(workspace_id, machine_id, snapshot_seq, expected_blake3)
+    }
+}
+
+impl<T: RelayStore + ?Sized> RelayStore for Arc<T> {
+    fn quota_bytes(&self) -> u64 {
+        (**self).quota_bytes()
+    }
+
+    fn total_stored_bytes(&self) -> Result<u64, ArlogError> {
+        (**self).total_stored_bytes()
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<String>, ArlogError> {
+        (**self).list_workspaces()
+    }
+
+    fn load_workspace(&self, workspace_id: &str) -> Result<Option<RelayWorkspaceMeta>, ArlogError> {
+        (**self).load_workspace(workspace_id)
+    }
+
+    fn create_workspace(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError> {
+        (**self).create_workspace(meta)
+    }
+
+    fn save_workspace_meta(&self, meta: &RelayWorkspaceMeta) -> Result<(), ArlogError> {
+        (**self).save_workspace_meta(meta)
+    }
+
+    fn commit_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        previous_seq: Option<u64>,
+        wire: &[u8],
+        updated_meta: &RelayWorkspaceMeta,
+    ) -> Result<(), ArlogError> {
+        (**self).commit_snapshot(
+            workspace_id,
+            machine_id,
+            snapshot_seq,
+            previous_seq,
+            wire,
+            updated_meta,
+        )
+    }
+
+    fn read_snapshot(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        snapshot_seq: u64,
+        expected_blake3: &str,
+    ) -> Result<Vec<u8>, ArlogError> {
+        (**self).read_snapshot(workspace_id, machine_id, snapshot_seq, expected_blake3)
     }
 }

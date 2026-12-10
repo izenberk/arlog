@@ -76,6 +76,8 @@ pub enum Command {
     Key(KeyArgs),
     /// Synchronize end-to-end encrypted ledgers via Git orphan refs or portable bundle files (Tier 2 HumanCli)
     Sync(SyncArgs),
+    /// Manage and run the zero-knowledge live sync relay server (Tier 2 HumanCli)
+    Serve(ServeArgs),
     /// Print or install the bundled arlog-ops agent skill
     Skill(SkillArgs),
     /// Check for or install a checksum-verified release of arlog (Tier 2 HumanCli)
@@ -611,6 +613,23 @@ pub enum KeyCommand {
     ExportRecovery(KeyExportRecoveryArgs),
     /// Import a workspace E2EE recovery token into the local external keystore
     ImportRecovery(KeyImportRecoveryArgs),
+    /// Initialize (or inspect) the dedicated workspace root Ed25519 authority keypair for relay admin
+    InitRoot(KeyInitRootArgs),
+    /// Export a checksummed workspace root authority token (`arlog-root-v2:` or `arlog-root-v2p:`)
+    ExportRoot(KeyExportRecoveryArgs),
+    /// Import a workspace root authority token into the local external keystore
+    ImportRoot(KeyImportRecoveryArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct KeyInitRootArgs {
+    /// Optional passphrase to encrypt the workspace root key at rest (or set ARLOG_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true)]
+    pub passphrase: Option<String>,
+
+    /// Emit root authority metadata as pretty JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -772,6 +791,58 @@ pub struct SyncImportArgs {
     pub dry_run: bool,
 
     /// Emit import summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    #[command(subcommand)]
+    pub command: ServeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServeCommand {
+    /// One-time local bootstrap of a workspace and its root Ed25519 public key on this relay host
+    Bootstrap(ServeBootstrapArgs),
+    /// Inspect local relay storage telemetry and bootstrapped workspaces (read-only)
+    Status(ServeStatusArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ServeBootstrapArgs {
+    /// Relay data directory storing workspace metadata and opaque encrypted snapshots
+    #[arg(long)]
+    pub data_dir: PathBuf,
+
+    /// Workspace ULID (26-character Crockford uppercase ULID) to bootstrap
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Canonical 43-character base64url Ed25519 public key of the workspace root authority
+    #[arg(long, allow_hyphen_values = true)]
+    pub root_pubkey: String,
+
+    /// Total relay storage quota in bytes (minimum 1 MiB, default 2 GiB)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_QUOTA_BYTES)]
+    pub quota_bytes: u64,
+
+    /// Emit bootstrap metadata as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeStatusArgs {
+    /// Relay data directory to inspect
+    #[arg(long)]
+    pub data_dir: PathBuf,
+
+    /// Total relay storage quota in bytes (minimum 1 MiB, default 2 GiB)
+    #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_QUOTA_BYTES)]
+    pub quota_bytes: u64,
+
+    /// Emit relay status as pretty JSON
     #[arg(long)]
     pub json: bool,
 }

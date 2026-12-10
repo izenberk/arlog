@@ -106,6 +106,22 @@ pub const SYNC_BUNDLE_KDF_SALT_BYTES: usize = 16;
 pub const SYNC_BUNDLE_NONCE_BYTES: usize = 24;
 pub const ATTESTATION_ALG_ED25519: &str = "ed25519";
 
+pub const RELAY_PROTOCOL_VERSION_V1: u16 = 1;
+pub const MAX_RELAY_WORKSPACES: usize = 64;
+pub const MAX_RELAY_MACHINES_PER_WORKSPACE: usize = MAX_ENROLLED_MACHINES;
+pub const MAX_RELAY_CONNS: usize = 32;
+pub const MAX_RELAY_SNAPSHOT_BYTES: usize = MAX_SYNC_BUNDLE_BYTES;
+pub const DEFAULT_RELAY_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MIN_RELAY_QUOTA_BYTES: u64 = 1024 * 1024;
+pub const MAX_RELAY_CLOCK_SKEW_SECS: u64 = 300;
+pub const MAX_RELAY_META_JSON_BYTES: u64 = 262_144;
+pub const MAX_RELAY_METHOD_BYTES: usize = 16;
+pub const MAX_RELAY_PATH_BYTES: usize = 256;
+pub const MAX_RELAY_TOKEN_BYTES: usize = 512;
+pub const RELAY_REQ_SIG_DOMAIN: &[u8] = b"arlog-relay-req-v2.1\0";
+pub const ROOT_TOKEN_PREFIX_RAW: &str = "arlog-root-v2:";
+pub const ROOT_TOKEN_PREFIX_PASSPHRASE: &str = "arlog-root-v2p:";
+
 pub fn validate_env_token(
     field: &'static str,
     value: &str,

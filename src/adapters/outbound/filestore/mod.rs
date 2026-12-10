@@ -1,8 +1,11 @@
 pub mod io;
 pub mod lock;
 pub mod recovery;
+pub mod relay_store;
 pub mod segments;
 pub mod sync;
+
+pub use relay_store::FileRelayStore;
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};

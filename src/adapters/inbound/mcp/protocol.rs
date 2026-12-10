@@ -144,6 +144,13 @@ pub enum McpToolErrorCode {
     SyncConflict,
     SyncTransportFailed,
     SyncTimeout,
+    RelayUnauthorized,
+    RelayForbidden,
+    RelayConflict,
+    RelayReplayRejected,
+    RelayQuotaExceeded,
+    RelayWorkspaceLimitExceeded,
+    RelayNotFound,
 }
 
 impl McpToolErrorCode {
@@ -192,6 +199,13 @@ impl McpToolErrorCode {
             ArlogError::SyncConflict { .. } => Self::SyncConflict,
             ArlogError::SyncTransportFailed { .. } => Self::SyncTransportFailed,
             ArlogError::SyncTimeout { .. } => Self::SyncTimeout,
+            ArlogError::RelayUnauthorized { .. } => Self::RelayUnauthorized,
+            ArlogError::RelayForbidden { .. } => Self::RelayForbidden,
+            ArlogError::RelayConflict { .. } => Self::RelayConflict,
+            ArlogError::RelayReplayRejected { .. } => Self::RelayReplayRejected,
+            ArlogError::RelayQuotaExceeded { .. } => Self::RelayQuotaExceeded,
+            ArlogError::RelayWorkspaceLimitExceeded { .. } => Self::RelayWorkspaceLimitExceeded,
+            ArlogError::RelayNotFound { .. } => Self::RelayNotFound,
         }
     }
 }
@@ -505,8 +519,15 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         | ArlogError::SyncCryptoError { .. }
         | ArlogError::SyncConflict { .. }
         | ArlogError::SyncTransportFailed { .. }
-        | ArlogError::SyncTimeout { .. } => {
-            "Sync operations are Tier-2 CLI only. Ask a human operator to inspect remote/bundle sync status via `arlog sync status` or `arlog sync pull --dry-run`."
+        | ArlogError::SyncTimeout { .. }
+        | ArlogError::RelayUnauthorized { .. }
+        | ArlogError::RelayForbidden { .. }
+        | ArlogError::RelayConflict { .. }
+        | ArlogError::RelayReplayRejected { .. }
+        | ArlogError::RelayQuotaExceeded { .. }
+        | ArlogError::RelayWorkspaceLimitExceeded { .. }
+        | ArlogError::RelayNotFound { .. } => {
+            "Sync and relay operations are Tier-2 CLI only. Ask a human operator to inspect sync or relay status via CLI."
         }
     }
 }

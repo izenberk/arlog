@@ -1,6 +1,7 @@
 pub mod attestation;
 pub mod bundle;
 pub mod keystore;
+pub mod relay_auth;
 
 pub use attestation::{
     BlockedSignerReason, EVENT_SIG_DOMAIN_V2, Ed25519EventSigner, Ed25519SignatureVerifier,
@@ -14,5 +15,10 @@ pub use bundle::{
 };
 pub use keystore::{
     DeviceKeyFile, FileKeystore, KEYSTORE_ENV_VAR, RECOVERY_PREFIX_PASSPHRASE, RECOVERY_PREFIX_RAW,
-    WorkspaceKeyProtection, decode_recovery_token, encode_recovery_token, resolve_keystore_dir,
+    WorkspaceKeyProtection, decode_recovery_token, decode_root_token, encode_recovery_token,
+    encode_root_token, resolve_keystore_dir,
+};
+pub use relay_auth::{
+    Ed25519RelayAuthVerifier, Ed25519RootSigner, sign_relay_request_machine,
+    sign_relay_request_root,
 };

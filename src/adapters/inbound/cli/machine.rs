@@ -5,21 +5,22 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use crate::adapters::outbound::crypto::{
-    FileKeystore, compute_key_id, decode_ed25519_pubkey, decode_recovery_token,
-    encode_recovery_token, resolve_keystore_dir,
+    FileKeystore, compute_key_id, decode_ed25519_pubkey, decode_recovery_token, decode_root_token,
+    encode_recovery_token, encode_root_token, resolve_keystore_dir,
 };
 use crate::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
 use crate::core::domain::{
-    MAX_RECOVERY_TOKEN_BYTES, MachineRecord, MachineRegistry, validate_machine_id,
-    validate_machine_label,
+    MAX_RECOVERY_TOKEN_BYTES, MAX_RELAY_TOKEN_BYTES, MachineRecord, MachineRegistry,
+    validate_machine_id, validate_machine_label,
 };
 use crate::core::ports::{Clock, EventSigner};
 use crate::error::ArlogError;
 
 use super::EXIT_OK;
 use super::args::{
-    KeyArgs, KeyCommand, KeyExportRecoveryArgs, KeyImportRecoveryArgs, MachineArgs, MachineCommand,
-    MachineInitArgs, MachineListArgs, MachineRevokeArgs, MachineTrustArgs,
+    KeyArgs, KeyCommand, KeyExportRecoveryArgs, KeyImportRecoveryArgs, KeyInitRootArgs,
+    MachineArgs, MachineCommand, MachineInitArgs, MachineListArgs, MachineRevokeArgs,
+    MachineTrustArgs,
 };
 use super::workspace::discover_workspace_root;
 
@@ -94,6 +95,13 @@ pub(crate) fn handle_key<WOut: Write>(
         }
         KeyCommand::ImportRecovery(import_args) => {
             handle_key_import_recovery(import_args, &root, &store, stdout)
+        }
+        KeyCommand::InitRoot(init_args) => handle_key_init_root(init_args, &root, &store, stdout),
+        KeyCommand::ExportRoot(export_args) => {
+            handle_key_export_root(export_args, &root, &store, stdout)
+        }
+        KeyCommand::ImportRoot(import_args) => {
+            handle_key_import_root(import_args, &root, &store, stdout)
         }
     }
 }
@@ -448,6 +456,190 @@ fn handle_key_import_recovery<WOut: Write>(
         source,
     })?;
     Ok(EXIT_OK)
+}
+
+fn handle_key_init_root<WOut: Write>(
+    args: KeyInitRootArgs,
+    workspace_root: &Path,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let Some(reg) = store.load_machine_registry()? else {
+        return Err(ArlogError::MachineNotInitialized);
+    };
+    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+    let (signer, created) =
+        keystore.init_or_load_root_key(&reg.workspace_id, passphrase.as_ref())?;
+    let pubkey = signer.public_key_b64();
+    if args.json {
+        #[derive(serde::Serialize)]
+        struct InitRootReport<'a> {
+            workspace_id: &'a str,
+            root_key_id: &'a str,
+            root_public_key: &'a str,
+            created: bool,
+        }
+        let report = InitRootReport {
+            workspace_id: signer.workspace_id(),
+            root_key_id: signer.key_id(),
+            root_public_key: &pubkey,
+            created,
+        };
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|source| ArlogError::Serialization {
+                context: "serialize root key init report",
+                source,
+            })?;
+        writeln!(stdout, "{rendered}").map_err(|source| ArlogError::Io {
+            context: "write root key init JSON",
+            source,
+        })?;
+    } else {
+        let verb = if created { "INITIALIZED" } else { "LOADED" };
+        writeln!(
+            stdout,
+            "{verb} workspace root authority for `{}` (root_key_id: {}, root_public_key: {pubkey})",
+            signer.workspace_id(),
+            signer.key_id()
+        )
+        .map_err(|source| ArlogError::Io {
+            context: "write root key init output",
+            source,
+        })?;
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_key_export_root<WOut: Write>(
+    args: KeyExportRecoveryArgs,
+    workspace_root: &Path,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let Some(reg) = store.load_machine_registry()? else {
+        return Err(ArlogError::MachineNotInitialized);
+    };
+    let unlock_pass = resolve_optional_passphrase(args.passphrase)?;
+    let wrap_pass = args.wrap_passphrase.map(Zeroizing::new);
+    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+    let seed = keystore.load_root_seed(&reg.workspace_id, unlock_pass.as_ref())?;
+    let token = encode_root_token(&reg.workspace_id, &seed, wrap_pass.as_ref())?;
+    writeln!(stdout, "{}", token.as_str()).map_err(|source| ArlogError::Io {
+        context: "write root token output",
+        source,
+    })?;
+    Ok(EXIT_OK)
+}
+
+fn handle_key_import_root<WOut: Write>(
+    args: KeyImportRecoveryArgs,
+    workspace_root: &Path,
+    store: &FileStore<Blake3Hasher, SystemClock>,
+    stdout: &mut WOut,
+) -> Result<u8, ArlogError> {
+    let token_raw = read_token_arg(args.token, args.token_file, MAX_RELAY_TOKEN_BYTES)?;
+    let token_pass = resolve_optional_passphrase(args.passphrase)?;
+    let lock_pass = args.lock_passphrase.map(Zeroizing::new);
+    let (workspace_id, seed) = decode_root_token(&token_raw, token_pass.as_ref())?;
+
+    if let Some(reg) = store.load_machine_registry()?
+        && reg.workspace_id != workspace_id
+    {
+        return Err(ArlogError::InvalidRecoveryToken {
+            reason: "root token workspace_id does not match this workspace's .arlog/machines.json",
+        });
+    }
+
+    let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
+    keystore.store_root_seed(&workspace_id, &seed, lock_pass.as_ref())?;
+    writeln!(
+        stdout,
+        "IMPORTED workspace root authority for `{workspace_id}` into {}",
+        keystore.root().display()
+    )
+    .map_err(|source| ArlogError::Io {
+        context: "write root import output",
+        source,
+    })?;
+    Ok(EXIT_OK)
+}
+
+fn read_token_arg(
+    token: Option<String>,
+    token_file: Option<std::path::PathBuf>,
+    max_bytes: usize,
+) -> Result<Zeroizing<String>, ArlogError> {
+    match (token, token_file) {
+        (Some(t), None) => Ok(Zeroizing::new(t)),
+        (None, Some(path)) => {
+            let lmeta = fs::symlink_metadata(&path).map_err(|source| ArlogError::Io {
+                context: "stat token file",
+                source,
+            })?;
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                return Err(ArlogError::InvalidRecoveryToken {
+                    reason: "token file must be a regular non-symlink file",
+                });
+            }
+            if lmeta.len() > max_bytes as u64 {
+                return Err(ArlogError::InvalidRecoveryToken {
+                    reason: "token file exceeds 512 bytes",
+                });
+            }
+            let file = File::open(&path).map_err(|source| ArlogError::Io {
+                context: "open token file",
+                source,
+            })?;
+            let fmeta = file.metadata().map_err(|source| ArlogError::Io {
+                context: "stat opened token file",
+                source,
+            })?;
+            if !fmeta.is_file() {
+                return Err(ArlogError::InvalidRecoveryToken {
+                    reason: "token file must be a regular file",
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+                    return Err(ArlogError::InvalidRecoveryToken {
+                        reason: "token file changed concurrently during open",
+                    });
+                }
+            }
+            if fmeta.len() > max_bytes as u64 {
+                return Err(ArlogError::InvalidRecoveryToken {
+                    reason: "token file exceeds 512 bytes",
+                });
+            }
+            let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
+                usize::try_from(fmeta.len()).unwrap_or(0),
+            ));
+            file.take((max_bytes as u64).saturating_add(1))
+                .read_to_end(&mut raw_bytes)
+                .map_err(|source| ArlogError::Io {
+                    context: "read token file",
+                    source,
+                })?;
+            if raw_bytes.len() > max_bytes {
+                return Err(ArlogError::InvalidRecoveryToken {
+                    reason: "token file exceeds 512 bytes",
+                });
+            }
+            let content = std::str::from_utf8(&raw_bytes)
+                .map_err(|_| ArlogError::InvalidRecoveryToken {
+                    reason: "token file is not valid UTF-8",
+                })?
+                .to_owned();
+            Ok(Zeroizing::new(content))
+        }
+        _ => Err(ArlogError::InvalidInput {
+            field: "token",
+            reason: "provide exactly one of --token or --token-file",
+        }),
+    }
 }
 
 pub(crate) fn resolve_optional_passphrase(

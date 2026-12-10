@@ -2,6 +2,7 @@ mod allowlist;
 pub mod args;
 mod handlers;
 mod machine;
+mod relay;
 pub mod skill;
 mod stats;
 mod sync;
@@ -145,6 +146,13 @@ where
             stdout,
             stderr,
         ),
+        Command::Serve(serve_args) => relay::handle_serve(
+            serve_args,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+        ),
         Command::Update(update_args) => {
             return match update::handle_update(
                 update_args,
@@ -189,6 +197,7 @@ where
                 | Command::Machine(_)
                 | Command::Key(_)
                 | Command::Sync(_)
+                | Command::Serve(_)
                 | Command::Skill(_)
                 | Command::Update(_) => {
                     unreachable!()

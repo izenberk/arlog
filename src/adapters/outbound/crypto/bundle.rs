@@ -320,37 +320,45 @@ pub fn verify_bundle_signature(
             reason: "bundle sender machine has been revoked in .arlog/machines.json".to_owned(),
         });
     }
-    let vk = decode_ed25519_pubkey(&record.public_key).map_err(|err| {
+    verify_bundle_signature_with_pubkey(parsed, &record.public_key, &record.key_id)
+}
+
+pub fn verify_bundle_signature_with_pubkey(
+    parsed: &ParsedSyncBundle<'_>,
+    public_key_b64: &str,
+    expected_key_id: &str,
+) -> Result<(), ArlogError> {
+    let sender_id = &parsed.header.sender_machine_id;
+    let vk = decode_ed25519_pubkey(public_key_b64).map_err(|err| {
         ArlogError::SignatureVerificationFailed {
             seq: None,
             machine_id: sender_id.clone(),
-            reason: format!("invalid sender public key in registry: {err}"),
+            reason: format!("invalid sender public key: {err}"),
         }
     })?;
     let derived_key_id = compute_key_id(&vk.to_bytes());
-    if derived_key_id != record.key_id {
+    if derived_key_id != expected_key_id {
         return Err(ArlogError::SignatureVerificationFailed {
             seq: None,
             machine_id: sender_id.clone(),
             reason: format!(
-                "registry key_id `{}` does not match public_key fingerprint `{derived_key_id}`",
-                record.key_id
+                "expected key_id `{expected_key_id}` does not match public_key fingerprint `{derived_key_id}`"
             ),
         });
     }
-    if record.key_id != parsed.header.sender_key_id {
+    if expected_key_id != parsed.header.sender_key_id {
         return Err(ArlogError::SignatureVerificationFailed {
             seq: None,
             machine_id: sender_id.clone(),
             reason: format!(
-                "bundle sender_key_id `{}` does not match trusted registry key_id `{}`",
-                parsed.header.sender_key_id, record.key_id
+                "bundle sender_key_id `{}` does not match expected key_id `{expected_key_id}`",
+                parsed.header.sender_key_id
             ),
         });
     }
 
     let sig_msg = bundle_sig_message(parsed.aad, parsed.ciphertext);
-    verify_ed25519_bytes(&record.public_key, &sig_msg, &parsed.signature).map_err(|reason| {
+    verify_ed25519_bytes(public_key_b64, &sig_msg, &parsed.signature).map_err(|reason| {
         ArlogError::SignatureVerificationFailed {
             seq: None,
             machine_id: sender_id.clone(),

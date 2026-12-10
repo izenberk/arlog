@@ -5,5 +5,6 @@ pub use inbound::{CommandPort, QueryPort};
 pub use outbound::{
     Clock, EnvironmentProvider, EventSigner, Hasher, LedgerStore, LedgerWriteTx,
     NoopEnvironmentProvider, NoopEventSigner, NoopSignatureVerifier, NoopWorkspaceStateProvider,
-    Projector, ProofRunner, Redactor, SignatureVerifier, SyncTransport, WorkspaceStateProvider,
+    Projector, ProofRunner, Redactor, RelayAuthVerifier, RelayStore, SignatureVerifier,
+    SyncTransport, WorkspaceStateProvider,
 };

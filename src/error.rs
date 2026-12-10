@@ -192,4 +192,31 @@ pub enum ArlogError {
 
     #[error("sync transport for remote `{remote}` exceeded timeout of {timeout_secs}s")]
     SyncTimeout { remote: String, timeout_secs: u64 },
+
+    #[error("relay authentication failed: {reason}")]
+    RelayUnauthorized { reason: String },
+
+    #[error("relay access forbidden: {reason}")]
+    RelayForbidden { reason: String },
+
+    #[error("relay conflict: {reason}")]
+    RelayConflict { reason: String },
+
+    #[error("relay replay protection rejected request: {reason}")]
+    RelayReplayRejected { reason: String },
+
+    #[error(
+        "relay storage quota exceeded (used {used_bytes} + incoming {incoming_bytes} > quota {quota_bytes} bytes)"
+    )]
+    RelayQuotaExceeded {
+        used_bytes: u64,
+        incoming_bytes: u64,
+        quota_bytes: u64,
+    },
+
+    #[error("relay workspace limit exceeded (maximum {max} workspaces per relay)")]
+    RelayWorkspaceLimitExceeded { max: usize },
+
+    #[error("relay resource not found: {resource}")]
+    RelayNotFound { resource: String },
 }

@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 pub mod command;
 pub mod diagnostics;
 pub mod query;
+pub mod relay;
 pub mod replay;
 pub mod session;
 pub mod sync_planner;
@@ -20,6 +21,10 @@ pub use diagnostics::{
     parse_proof_stage_filter,
 };
 pub use query::QueryService;
+pub use relay::{
+    RELAY_ADMIN_ROUTE_SUFFIX, RELAY_EVENTS_ROUTE_SUFFIX, RELAY_SLOTS_ROUTE_SUFFIX, RelayService,
+    relay_admin_path, relay_events_path, relay_slots_path, relay_snapshot_path,
+};
 pub use replay::{
     AttestationVerificationSummary, replay_state_until, verify_event_attestations,
     verify_event_chain,

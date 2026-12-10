@@ -16,13 +16,15 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::adapters::outbound::filestore::ARLOG_DIR_NAME;
 use crate::adapters::outbound::filestore::io::sync_dir;
 use crate::core::domain::{
-    ED25519_PUBKEY_BYTES, MAX_KEYSTORE_FILE_BYTES, MAX_RECOVERY_TOKEN_BYTES, WORKSPACE_KEY_BYTES,
-    validate_key_id, validate_machine_id, validate_workspace_id,
+    ED25519_PUBKEY_BYTES, MAX_KEYSTORE_FILE_BYTES, MAX_RECOVERY_TOKEN_BYTES, MAX_RELAY_TOKEN_BYTES,
+    ROOT_TOKEN_PREFIX_PASSPHRASE, ROOT_TOKEN_PREFIX_RAW, WORKSPACE_KEY_BYTES, validate_key_id,
+    validate_machine_id, validate_workspace_id,
 };
 use crate::core::ports::EventSigner;
 use crate::error::ArlogError;
 
 use super::attestation::{Ed25519EventSigner, compute_key_id};
+use super::relay_auth::Ed25519RootSigner;
 
 pub const KEYSTORE_ENV_VAR: &str = "ARLOG_KEYSTORE_DIR";
 pub const RECOVERY_PREFIX_RAW: &str = "arlog-rec-v2:";
@@ -30,6 +32,7 @@ pub const RECOVERY_PREFIX_PASSPHRASE: &str = "arlog-rec-v2p:";
 
 const DEVICE_KEY_FILE: &str = "device.json";
 const WORKSPACES_DIR: &str = "workspaces";
+const ROOTS_DIR: &str = "roots";
 const KEYSTORE_FORMAT_V1: u16 = 1;
 const KDF_SALT_BYTES: usize = 16;
 const XCHACHA_NONCE_BYTES: usize = 24;
@@ -46,8 +49,11 @@ const WRAPPED_RECOVERY_PAYLOAD_BYTES: usize = WORKSPACE_ID_LEN
     + RECOVERY_CHECKSUM_BYTES; // 118
 
 const WORKSPACE_KEY_AAD_PREFIX: &[u8] = b"arlog-wskey-v1\0";
+const ROOT_KEY_AAD_PREFIX: &[u8] = b"arlog-rootkey-v1\0";
 const RECOVERY_WRAPPED_AAD_PREFIX: &[u8] = b"arlog-rec-v2p\0";
 const RECOVERY_CHECKSUM_DOMAIN: &[u8] = b"arlog-rec-chk-v2\0";
+const ROOT_WRAPPED_AAD_PREFIX: &[u8] = b"arlog-root-v2p\0";
+const ROOT_CHECKSUM_DOMAIN: &[u8] = b"arlog-root-chk-v2\0";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceKeyFile {
@@ -83,10 +89,15 @@ pub enum WorkspaceKeyProtection {
     Argon2idXchacha20poly1305,
 }
 
+const KEY_KIND_WORKSPACE_E2EE: &str = "workspace_e2ee";
+const KEY_KIND_ROOT_ED25519: &str = "root_ed25519";
+
 #[derive(Clone, Serialize, Deserialize)]
 struct WorkspaceKeyFile {
     format_version: u16,
     workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_kind: Option<String>,
     protection: WorkspaceKeyProtection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     salt_b64: Option<String>,
@@ -161,10 +172,12 @@ impl FileKeystore {
     ) -> Result<Self, ArlogError> {
         let (canonical_ks, canonical_ws) =
             validate_keystore_outside_workspace(&keystore_root, workspace_root)?;
-        // Also pre-validate `workspaces/` subdir if it already exists (blocks symlinked subdirs).
+        // Also pre-validate `workspaces/` and `roots/` subdirs if they already exist (blocks symlinked subdirs).
         let ws_subdir = canonical_ks.join(WORKSPACES_DIR);
+        let roots_subdir = canonical_ks.join(ROOTS_DIR);
         validate_existing_dir_safe(&canonical_ks, &canonical_ws)?;
         validate_existing_dir_safe(&ws_subdir, &canonical_ws)?;
+        validate_existing_dir_safe(&roots_subdir, &canonical_ws)?;
         Ok(Self {
             root: canonical_ks,
             workspace_root_canonical: canonical_ws,
@@ -183,8 +196,16 @@ impl FileKeystore {
         self.root.join(WORKSPACES_DIR)
     }
 
+    fn roots_dir(&self) -> PathBuf {
+        self.root.join(ROOTS_DIR)
+    }
+
     fn workspace_key_path(&self, workspace_id: &str) -> PathBuf {
         self.workspaces_dir().join(format!("{workspace_id}.json"))
+    }
+
+    fn root_key_path(&self, workspace_id: &str) -> PathBuf {
+        self.roots_dir().join(format!("{workspace_id}.json"))
     }
 
     fn ensure_root_dirs(&self) -> Result<(), ArlogError> {
@@ -193,9 +214,16 @@ impl FileKeystore {
         Ok(())
     }
 
+    fn ensure_root_authority_dirs(&self) -> Result<(), ArlogError> {
+        ensure_owner_only_dir_safe(&self.root, &self.workspace_root_canonical)?;
+        ensure_owner_only_dir_safe(&self.roots_dir(), &self.workspace_root_canonical)?;
+        Ok(())
+    }
+
     fn verify_dirs_before_read(&self) -> Result<(), ArlogError> {
         validate_existing_dir_safe(&self.root, &self.workspace_root_canonical)?;
         validate_existing_dir_safe(&self.workspaces_dir(), &self.workspace_root_canonical)?;
+        validate_existing_dir_safe(&self.roots_dir(), &self.workspace_root_canonical)?;
         Ok(())
     }
 
@@ -348,6 +376,7 @@ impl FileKeystore {
             None => WorkspaceKeyFile {
                 format_version: KEYSTORE_FORMAT_V1,
                 workspace_id: workspace_id.to_owned(),
+                key_kind: Some(KEY_KIND_WORKSPACE_E2EE.to_owned()),
                 protection: WorkspaceKeyProtection::Raw,
                 salt_b64: None,
                 nonce_b64: None,
@@ -370,6 +399,7 @@ impl FileKeystore {
                 WorkspaceKeyFile {
                     format_version: KEYSTORE_FORMAT_V1,
                     workspace_id: workspace_id.to_owned(),
+                    key_kind: Some(KEY_KIND_WORKSPACE_E2EE.to_owned()),
                     protection: WorkspaceKeyProtection::Argon2idXchacha20poly1305,
                     salt_b64: Some(URL_SAFE_NO_PAD.encode(salt)),
                     nonce_b64: Some(URL_SAFE_NO_PAD.encode(nonce)),
@@ -436,6 +466,15 @@ impl FileKeystore {
                 reason: "workspace_id mismatch inside keystore file".to_owned(),
             });
         }
+        if !matches!(
+            parsed.key_kind.as_deref(),
+            None | Some(KEY_KIND_WORKSPACE_E2EE)
+        ) {
+            return Err(ArlogError::KeystoreCryptoError {
+                context: "verify workspace key kind",
+                reason: "keystore file is not a workspace E2EE key".to_owned(),
+            });
+        }
         match parsed.protection {
             WorkspaceKeyProtection::Raw => {
                 let decoded =
@@ -497,6 +536,225 @@ impl FileKeystore {
                 Ok(Zeroizing::new(arr))
             }
         }
+    }
+
+    pub fn has_root_key(&self, workspace_id: &str) -> bool {
+        if validate_workspace_id(workspace_id).is_err() || self.verify_dirs_before_read().is_err() {
+            return false;
+        }
+        fs::symlink_metadata(self.root_key_path(workspace_id))
+            .is_ok_and(|m| m.file_type().is_file())
+    }
+
+    /// Initialize a dedicated workspace root Ed25519 keypair in `roots/<workspace_id>.json`
+    /// if absent, or load the existing one. Returns `(Ed25519RootSigner, created_new)`.
+    pub fn init_or_load_root_key(
+        &self,
+        workspace_id: &str,
+        passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<(Ed25519RootSigner, bool), ArlogError> {
+        validate_workspace_id(workspace_id)?;
+        let path = self.root_key_path(workspace_id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let signer = self.load_root_signer(workspace_id, passphrase)?;
+                return Ok((signer, false));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ArlogError::Io {
+                    context: "stat workspace root key file",
+                    source,
+                });
+            }
+        }
+        let mut seed = Zeroizing::new([0u8; ED25519_PUBKEY_BYTES]);
+        fill_random(seed.as_mut())?;
+        self.store_root_seed(workspace_id, &seed, passphrase)?;
+        let signer = Ed25519RootSigner::from_seed(workspace_id.to_owned(), seed)?;
+        Ok((signer, true))
+    }
+
+    pub fn store_root_seed(
+        &self,
+        workspace_id: &str,
+        root_seed: &Zeroizing<[u8; ED25519_PUBKEY_BYTES]>,
+        passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<(), ArlogError> {
+        validate_workspace_id(workspace_id)?;
+        let record = match passphrase {
+            None => WorkspaceKeyFile {
+                format_version: KEYSTORE_FORMAT_V1,
+                workspace_id: workspace_id.to_owned(),
+                key_kind: Some(KEY_KIND_ROOT_ED25519.to_owned()),
+                protection: WorkspaceKeyProtection::Raw,
+                salt_b64: None,
+                nonce_b64: None,
+                key_b64: URL_SAFE_NO_PAD.encode(root_seed.as_slice()),
+            },
+            Some(pass) => {
+                if pass.is_empty() {
+                    return Err(ArlogError::InvalidInput {
+                        field: "passphrase",
+                        reason: "passphrase must not be empty",
+                    });
+                }
+                let mut salt = [0u8; KDF_SALT_BYTES];
+                let mut nonce = [0u8; XCHACHA_NONCE_BYTES];
+                fill_random(&mut salt)?;
+                fill_random(&mut nonce)?;
+                let kek = derive_argon2id_key(pass.as_bytes(), &salt)?;
+                let aad = build_aad(ROOT_KEY_AAD_PREFIX, workspace_id);
+                let ct = xchacha_encrypt(&kek, &nonce, root_seed.as_slice(), &aad)?;
+                WorkspaceKeyFile {
+                    format_version: KEYSTORE_FORMAT_V1,
+                    workspace_id: workspace_id.to_owned(),
+                    key_kind: Some(KEY_KIND_ROOT_ED25519.to_owned()),
+                    protection: WorkspaceKeyProtection::Argon2idXchacha20poly1305,
+                    salt_b64: Some(URL_SAFE_NO_PAD.encode(salt)),
+                    nonce_b64: Some(URL_SAFE_NO_PAD.encode(nonce)),
+                    key_b64: URL_SAFE_NO_PAD.encode(&ct),
+                }
+            }
+        };
+        let serialized = Zeroizing::new(serde_json::to_vec_pretty(&record).map_err(|source| {
+            ArlogError::Serialization {
+                context: "serialize workspace root key file",
+                source,
+            }
+        })?);
+        drop(record);
+        self.ensure_root_authority_dirs()?;
+        atomic_write_owner_only(
+            &self.roots_dir(),
+            &self.root_key_path(workspace_id),
+            &serialized,
+            "write workspace root key",
+        )
+    }
+
+    pub fn load_root_seed(
+        &self,
+        workspace_id: &str,
+        passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<Zeroizing<[u8; ED25519_PUBKEY_BYTES]>, ArlogError> {
+        validate_workspace_id(workspace_id)?;
+        self.verify_dirs_before_read()?;
+        let path = self.root_key_path(workspace_id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ArlogError::KeystoreCryptoError {
+                    context: "load workspace root key",
+                    reason: format!(
+                        "no workspace root key found for `{workspace_id}` (run `arlog key init-root` or `arlog key import-root`)"
+                    ),
+                });
+            }
+            Err(source) => {
+                return Err(ArlogError::Io {
+                    context: "stat workspace root key file",
+                    source,
+                });
+            }
+        }
+        let raw =
+            read_owner_only_bounded(&path, MAX_KEYSTORE_FILE_BYTES, "read workspace root key")?;
+        let parsed: WorkspaceKeyFile =
+            serde_json::from_slice(&raw).map_err(|source| ArlogError::Serialization {
+                context: "parse workspace root key file",
+                source,
+            })?;
+        if parsed.format_version != KEYSTORE_FORMAT_V1 {
+            return Err(ArlogError::UnsupportedSchemaVersion {
+                found: parsed.format_version,
+                expected: KEYSTORE_FORMAT_V1,
+            });
+        }
+        if parsed.workspace_id != workspace_id {
+            return Err(ArlogError::KeystoreCryptoError {
+                context: "verify workspace root key metadata",
+                reason: "workspace_id mismatch inside root keystore file".to_owned(),
+            });
+        }
+        if parsed.key_kind.as_deref() != Some(KEY_KIND_ROOT_ED25519) {
+            return Err(ArlogError::KeystoreCryptoError {
+                context: "verify workspace root key kind",
+                reason: "keystore file is not a workspace root Ed25519 key".to_owned(),
+            });
+        }
+        match parsed.protection {
+            WorkspaceKeyProtection::Raw => {
+                let decoded =
+                    Zeroizing::new(URL_SAFE_NO_PAD.decode(parsed.key_b64.as_bytes()).map_err(
+                        |_| ArlogError::KeystoreCryptoError {
+                            context: "decode raw workspace root key",
+                            reason: "invalid base64url encoding".to_owned(),
+                        },
+                    )?);
+                let arr: [u8; ED25519_PUBKEY_BYTES] =
+                    decoded
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| ArlogError::KeystoreCryptoError {
+                            context: "decode raw workspace root key",
+                            reason: "expected exactly 32 seed bytes".to_owned(),
+                        })?;
+                Ok(Zeroizing::new(arr))
+            }
+            WorkspaceKeyProtection::Argon2idXchacha20poly1305 => {
+                let pass = passphrase.ok_or_else(|| ArlogError::KeystoreCryptoError {
+                    context: "unlock passphrase-protected workspace root key",
+                    reason: "workspace root key is passphrase-protected; provide passphrase"
+                        .to_owned(),
+                })?;
+                let salt_b64 =
+                    parsed
+                        .salt_b64
+                        .as_deref()
+                        .ok_or_else(|| ArlogError::KeystoreCryptoError {
+                            context: "parse workspace root key salt",
+                            reason: "missing salt_b64".to_owned(),
+                        })?;
+                let nonce_b64 =
+                    parsed
+                        .nonce_b64
+                        .as_deref()
+                        .ok_or_else(|| ArlogError::KeystoreCryptoError {
+                            context: "parse workspace root key nonce",
+                            reason: "missing nonce_b64".to_owned(),
+                        })?;
+                let salt = decode_fixed::<KDF_SALT_BYTES>(salt_b64, "workspace root key salt")?;
+                let nonce =
+                    decode_fixed::<XCHACHA_NONCE_BYTES>(nonce_b64, "workspace root key nonce")?;
+                let ct = URL_SAFE_NO_PAD
+                    .decode(parsed.key_b64.as_bytes())
+                    .map_err(|_| ArlogError::KeystoreCryptoError {
+                        context: "decode encrypted workspace root key",
+                        reason: "invalid base64url ciphertext".to_owned(),
+                    })?;
+                let kek = derive_argon2id_key(pass.as_bytes(), &salt)?;
+                let aad = build_aad(ROOT_KEY_AAD_PREFIX, workspace_id);
+                let pt = xchacha_decrypt(&kek, &nonce, &ct, &aad)?;
+                let arr: [u8; ED25519_PUBKEY_BYTES] =
+                    pt.as_slice()
+                        .try_into()
+                        .map_err(|_| ArlogError::KeystoreCryptoError {
+                            context: "decrypt workspace root key",
+                            reason: "decrypted root seed must be exactly 32 bytes".to_owned(),
+                        })?;
+                Ok(Zeroizing::new(arr))
+            }
+        }
+    }
+
+    pub fn load_root_signer(
+        &self,
+        workspace_id: &str,
+        passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<Ed25519RootSigner, ArlogError> {
+        let seed = self.load_root_seed(workspace_id, passphrase)?;
+        Ed25519RootSigner::from_seed(workspace_id.to_owned(), seed)
     }
 }
 
@@ -698,12 +956,213 @@ pub fn decode_recovery_token(
 }
 
 fn recovery_checksum(body: &[u8]) -> [u8; RECOVERY_CHECKSUM_BYTES] {
+    token_checksum(RECOVERY_CHECKSUM_DOMAIN, body)
+}
+
+fn token_checksum(domain: &[u8], body: &[u8]) -> [u8; RECOVERY_CHECKSUM_BYTES] {
     let mut h = blake3::Hasher::new();
-    h.update(RECOVERY_CHECKSUM_DOMAIN);
+    h.update(domain);
     h.update(body);
     let digest = h.finalize();
     let b = digest.as_bytes();
     [b[0], b[1], b[2], b[3]]
+}
+
+pub fn encode_root_token(
+    workspace_id: &str,
+    root_seed: &Zeroizing<[u8; ED25519_PUBKEY_BYTES]>,
+    passphrase: Option<&Zeroizing<String>>,
+) -> Result<Zeroizing<String>, ArlogError> {
+    validate_workspace_id(workspace_id)?;
+    match passphrase {
+        None => {
+            let mut raw = Zeroizing::new(Vec::with_capacity(RAW_RECOVERY_PAYLOAD_BYTES));
+            raw.extend_from_slice(workspace_id.as_bytes());
+            raw.extend_from_slice(root_seed.as_slice());
+            let chk = token_checksum(ROOT_CHECKSUM_DOMAIN, &raw);
+            raw.extend_from_slice(&chk);
+            let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_slice()));
+            let mut out = Zeroizing::new(String::with_capacity(
+                ROOT_TOKEN_PREFIX_RAW.len().saturating_add(encoded.len()),
+            ));
+            out.push_str(ROOT_TOKEN_PREFIX_RAW);
+            out.push_str(encoded.as_str());
+            Ok(out)
+        }
+        Some(pass) => {
+            if pass.is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "passphrase",
+                    reason: "passphrase must not be empty",
+                });
+            }
+            let mut salt = [0u8; KDF_SALT_BYTES];
+            let mut nonce = [0u8; XCHACHA_NONCE_BYTES];
+            fill_random(&mut salt)?;
+            fill_random(&mut nonce)?;
+            let kek = derive_argon2id_key(pass.as_bytes(), &salt)?;
+            let aad = build_aad(ROOT_WRAPPED_AAD_PREFIX, workspace_id);
+            let ct = xchacha_encrypt(&kek, &nonce, root_seed.as_slice(), &aad)?;
+            let mut raw = Zeroizing::new(Vec::with_capacity(WRAPPED_RECOVERY_PAYLOAD_BYTES));
+            raw.extend_from_slice(workspace_id.as_bytes());
+            raw.extend_from_slice(&salt);
+            raw.extend_from_slice(&nonce);
+            raw.extend_from_slice(&ct);
+            let chk = token_checksum(ROOT_CHECKSUM_DOMAIN, &raw);
+            raw.extend_from_slice(&chk);
+            let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_slice()));
+            let mut out = Zeroizing::new(String::with_capacity(
+                ROOT_TOKEN_PREFIX_PASSPHRASE
+                    .len()
+                    .saturating_add(encoded.len()),
+            ));
+            out.push_str(ROOT_TOKEN_PREFIX_PASSPHRASE);
+            out.push_str(encoded.as_str());
+            Ok(out)
+        }
+    }
+}
+
+pub fn decode_root_token(
+    token: &str,
+    passphrase: Option<&Zeroizing<String>>,
+) -> Result<(String, Zeroizing<[u8; ED25519_PUBKEY_BYTES]>), ArlogError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RELAY_TOKEN_BYTES {
+        return Err(ArlogError::InvalidRecoveryToken {
+            reason: "root token is empty or exceeds 512 bytes",
+        });
+    }
+    if let Some(b64) = trimmed.strip_prefix(ROOT_TOKEN_PREFIX_RAW) {
+        let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(b64.as_bytes()).map_err(|_| {
+            ArlogError::InvalidRecoveryToken {
+                reason: "invalid base64url encoding in root token",
+            }
+        })?);
+        if raw.len() != RAW_RECOVERY_PAYLOAD_BYTES {
+            return Err(ArlogError::InvalidRecoveryToken {
+                reason: "unexpected raw root token length",
+            });
+        }
+        let body = raw
+            .get(..RAW_RECOVERY_PAYLOAD_BYTES - RECOVERY_CHECKSUM_BYTES)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "truncated root token payload",
+            })?;
+        let expected_chk = raw
+            .get(RAW_RECOVERY_PAYLOAD_BYTES - RECOVERY_CHECKSUM_BYTES..)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing root token checksum",
+            })?;
+        if token_checksum(ROOT_CHECKSUM_DOMAIN, body).as_slice() != expected_chk {
+            return Err(ArlogError::InvalidRecoveryToken {
+                reason: "root token checksum mismatch (possible typo or corruption)",
+            });
+        }
+        let ws_bytes = body
+            .get(..WORKSPACE_ID_LEN)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing workspace_id in root token",
+            })?;
+        let workspace_id = std::str::from_utf8(ws_bytes)
+            .map_err(|_| ArlogError::InvalidRecoveryToken {
+                reason: "workspace_id in root token is not valid UTF-8",
+            })?
+            .to_owned();
+        validate_workspace_id(&workspace_id).map_err(|_| ArlogError::InvalidRecoveryToken {
+            reason: "embedded workspace_id is not a valid ULID",
+        })?;
+        let seed_slice = body
+            .get(WORKSPACE_ID_LEN..WORKSPACE_ID_LEN + ED25519_PUBKEY_BYTES)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing root seed bytes",
+            })?;
+        let seed: [u8; ED25519_PUBKEY_BYTES] =
+            seed_slice
+                .try_into()
+                .map_err(|_| ArlogError::InvalidRecoveryToken {
+                    reason: "invalid root seed byte length",
+                })?;
+        return Ok((workspace_id, Zeroizing::new(seed)));
+    }
+
+    if let Some(b64) = trimmed.strip_prefix(ROOT_TOKEN_PREFIX_PASSPHRASE) {
+        let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(b64.as_bytes()).map_err(|_| {
+            ArlogError::InvalidRecoveryToken {
+                reason: "invalid base64url encoding in root token",
+            }
+        })?);
+        if raw.len() != WRAPPED_RECOVERY_PAYLOAD_BYTES {
+            return Err(ArlogError::InvalidRecoveryToken {
+                reason: "unexpected passphrase-wrapped root token length",
+            });
+        }
+        let body = raw
+            .get(..WRAPPED_RECOVERY_PAYLOAD_BYTES - RECOVERY_CHECKSUM_BYTES)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "truncated root token payload",
+            })?;
+        let expected_chk = raw
+            .get(WRAPPED_RECOVERY_PAYLOAD_BYTES - RECOVERY_CHECKSUM_BYTES..)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing root token checksum",
+            })?;
+        if token_checksum(ROOT_CHECKSUM_DOMAIN, body).as_slice() != expected_chk {
+            return Err(ArlogError::InvalidRecoveryToken {
+                reason: "root token checksum mismatch (possible typo or corruption)",
+            });
+        }
+        let pass = passphrase.ok_or_else(|| ArlogError::KeystoreCryptoError {
+            context: "decrypt root token",
+            reason: "passphrase-protected root token requires --passphrase".to_owned(),
+        })?;
+        let ws_bytes = body
+            .get(..WORKSPACE_ID_LEN)
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing workspace_id in root token",
+            })?;
+        let workspace_id = std::str::from_utf8(ws_bytes)
+            .map_err(|_| ArlogError::InvalidRecoveryToken {
+                reason: "workspace_id in root token is not valid UTF-8",
+            })?
+            .to_owned();
+        validate_workspace_id(&workspace_id).map_err(|_| ArlogError::InvalidRecoveryToken {
+            reason: "embedded workspace_id is not a valid ULID",
+        })?;
+        let salt: [u8; KDF_SALT_BYTES] = body
+            .get(WORKSPACE_ID_LEN..WORKSPACE_ID_LEN + KDF_SALT_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing KDF salt in root token",
+            })?;
+        let nonce_start = WORKSPACE_ID_LEN + KDF_SALT_BYTES;
+        let nonce: [u8; XCHACHA_NONCE_BYTES] = body
+            .get(nonce_start..nonce_start + XCHACHA_NONCE_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(ArlogError::InvalidRecoveryToken {
+                reason: "missing AEAD nonce in root token",
+            })?;
+        let ct = body.get(nonce_start + XCHACHA_NONCE_BYTES..).ok_or(
+            ArlogError::InvalidRecoveryToken {
+                reason: "missing AEAD ciphertext in root token",
+            },
+        )?;
+        let kek = derive_argon2id_key(pass.as_bytes(), &salt)?;
+        let aad = build_aad(ROOT_WRAPPED_AAD_PREFIX, &workspace_id);
+        let pt = xchacha_decrypt(&kek, &nonce, ct, &aad)?;
+        let seed: [u8; ED25519_PUBKEY_BYTES] =
+            pt.as_slice()
+                .try_into()
+                .map_err(|_| ArlogError::KeystoreCryptoError {
+                    context: "decrypt root token",
+                    reason: "decrypted root seed length mismatch".to_owned(),
+                })?;
+        return Ok((workspace_id, Zeroizing::new(seed)));
+    }
+
+    Err(ArlogError::InvalidRecoveryToken {
+        reason: "root token must start with `arlog-root-v2:` or `arlog-root-v2p:`",
+    })
 }
 
 fn derive_argon2id_key(

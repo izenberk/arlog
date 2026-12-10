@@ -10,11 +10,13 @@ pub mod verifier;
 
 pub use clock::SystemClock;
 pub use crypto::{
-    Ed25519EventSigner, Ed25519SignatureVerifier, FileKeystore, OptionalEventSigner,
-    decode_recovery_token, encode_recovery_token, resolve_keystore_dir,
+    Ed25519EventSigner, Ed25519RelayAuthVerifier, Ed25519RootSigner, Ed25519SignatureVerifier,
+    FileKeystore, OptionalEventSigner, decode_recovery_token, decode_root_token,
+    encode_recovery_token, encode_root_token, resolve_keystore_dir, sign_relay_request_machine,
+    sign_relay_request_root,
 };
 pub use env::OsEnvironmentProvider;
-pub use filestore::{FileStore, HeadPointer};
+pub use filestore::{FileRelayStore, FileStore, HeadPointer};
 pub use git::{
     GitRefSyncTransport, GitWorkspaceStateProvider, redact_credentials_in_text, redact_remote_url,
 };
