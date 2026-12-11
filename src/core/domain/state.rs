@@ -17,6 +17,9 @@ use crate::core::domain::event::{
     A2HIntent, AuthorityTier, CompletionEvidence, EnvFingerprint, Event, GitStateBinding,
     ProofStage, SecurityViolation, TaskStatus, UntrackedPolicy,
 };
+use crate::core::domain::policy::{
+    ProofEnvPolicy, RequiredCompletionSuite, allowlist_permits_command,
+};
 use crate::error::ArlogError;
 
 fn is_false(v: &bool) -> bool {
@@ -185,6 +188,11 @@ pub struct TaskDependencyStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionGateSummary {
+    pub required_suite: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskContextPacket {
     pub schema_version: u16,
     pub session_id: String,
@@ -198,6 +206,8 @@ pub struct TaskContextPacket {
     pub halt_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_gate: Option<CompletionGateSummary>,
     pub task: String,
     pub record: TaskRecord,
     pub dependencies: Vec<TaskDependencyStatus>,
@@ -447,6 +457,10 @@ pub struct Config {
     pub git_untracked_policy: Option<UntrackedPolicy>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_local_env_proof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_completion_suite: Option<String>,
+    #[serde(default, skip_serializing_if = "ProofEnvPolicy::is_default")]
+    pub proof_env: ProofEnvPolicy,
 }
 
 impl Default for Config {
@@ -462,6 +476,8 @@ impl Default for Config {
             display_tz: None,
             git_untracked_policy: None,
             require_local_env_proof: false,
+            required_completion_suite: None,
+            proof_env: ProofEnvPolicy::default(),
         }
     }
 }
@@ -469,6 +485,18 @@ impl Default for Config {
 impl Config {
     pub fn effective_git_untracked_policy(&self) -> UntrackedPolicy {
         self.git_untracked_policy.unwrap_or_default()
+    }
+
+    pub fn resolved_required_completion_suite(&self) -> Option<RequiredCompletionSuite> {
+        let name = self.required_completion_suite.as_ref()?;
+        let steps = self.proof_suites.get(name)?;
+        if steps.is_empty() {
+            return None;
+        }
+        Some(RequiredCompletionSuite {
+            name: name.clone(),
+            steps: steps.clone(),
+        })
     }
 
     pub fn validate(&self) -> Result<(), ArlogError> {
@@ -528,6 +556,37 @@ impl Config {
         if let Some(tz) = &self.display_tz {
             parse_tz_offset_secs(tz)?;
         }
+        self.proof_env.validate()?;
+        if let Some(suite_name) = &self.required_completion_suite {
+            validate_identifier("required_completion_suite", suite_name)?;
+            if suite_name.chars().any(char::is_whitespace) {
+                return Err(ArlogError::InvalidInput {
+                    field: "required_completion_suite",
+                    reason: "suite name must not contain whitespace",
+                });
+            }
+            let Some(steps) = self.proof_suites.get(suite_name) else {
+                return Err(ArlogError::InvalidInput {
+                    field: "required_completion_suite",
+                    reason: "must reference an existing suite declared in proof_suites",
+                });
+            };
+            if steps.is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "required_completion_suite",
+                    reason: "referenced suite in proof_suites must contain at least one step",
+                });
+            }
+            for step in steps {
+                let arg_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+                if !allowlist_permits_command(&self.allowlist, &step.program, &arg_refs) {
+                    return Err(ArlogError::InvalidInput {
+                        field: "required_completion_suite",
+                        reason: "required completion suite contains a step not permitted by allowlist",
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -573,6 +632,22 @@ fn validate_allowlist_rule(rule: &AllowlistRule) -> Result<(), ArlogError> {
             return Err(ArlogError::InvalidInput {
                 field: "allowlist",
                 reason: "arg prefix must be non-empty, <= 128 bytes, without control characters",
+            });
+        }
+        let mut has_token = false;
+        for token in prefix.split_whitespace() {
+            has_token = true;
+            if token == "*" {
+                return Err(ArlogError::InvalidInput {
+                    field: "allowlist",
+                    reason: "wildcard '*' is forbidden in allowed_arg_prefixes",
+                });
+            }
+        }
+        if !has_token {
+            return Err(ArlogError::InvalidInput {
+                field: "allowlist",
+                reason: "arg prefix must contain at least one non-whitespace token",
             });
         }
     }
@@ -655,7 +730,7 @@ fn validate_proof_suite(suite_name: &str, steps: &[ProofSuiteStep]) -> Result<()
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProofExecutionResult {
     pub exit_code: i32,
     pub output_snippet: String,
@@ -664,6 +739,8 @@ pub struct ProofExecutionResult {
     pub duration_ms: u64,
     pub output_bytes: u64,
     pub output_blake3: Option<String>,
+    pub env_scrubbed: Option<bool>,
+    pub env_passed_keys: Vec<String>,
 }
 
 #[derive(Clone)]

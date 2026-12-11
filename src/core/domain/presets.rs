@@ -35,6 +35,11 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 ],
                 timeout_secs: Some(300),
             });
+            cfg.proof_env.passthrough = vec![
+                "CARGO_TARGET_DIR".to_owned(),
+                "RUSTUP_TOOLCHAIN".to_owned(),
+                "SCCACHE_DIR".to_owned(),
+            ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![
@@ -84,6 +89,12 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 ],
                 timeout_secs: Some(300),
             });
+            cfg.proof_env.passthrough = vec![
+                "NODE_ENV".to_owned(),
+                "NPM_CONFIG_CACHE".to_owned(),
+                "NVM_DIR".to_owned(),
+                "PNPM_HOME".to_owned(),
+            ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {
@@ -99,6 +110,12 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 allowed_arg_prefixes: vec!["test".to_owned(), "vet".to_owned(), "build".to_owned()],
                 timeout_secs: Some(300),
             });
+            cfg.proof_env.passthrough = vec![
+                "GOCACHE".to_owned(),
+                "GONOSUMDB".to_owned(),
+                "GOPROXY".to_owned(),
+                "GOROOT".to_owned(),
+            ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![
@@ -126,6 +143,11 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 allowed_arg_prefixes: vec!["check".to_owned(), "format".to_owned()],
                 timeout_secs: Some(120),
             });
+            cfg.proof_env.passthrough = vec![
+                "PIP_CACHE_DIR".to_owned(),
+                "PYTHONPATH".to_owned(),
+                "UV_CACHE_DIR".to_owned(),
+            ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {
@@ -136,6 +158,7 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
             );
         }
     }
+    cfg.required_completion_suite = Some("default".to_owned());
     cfg
 }
 

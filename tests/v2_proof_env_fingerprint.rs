@@ -71,6 +71,8 @@ impl ProofRunner for AlwaysGreenRunner {
             duration_ms: 12,
             output_bytes: 34,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         })
     }
 }
@@ -192,6 +194,9 @@ fn o1_v1_proof_hash_continuity_and_env_fingerprint_bounds() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     };
     legacy_proof.hash = hasher.compute_event_hash(&legacy_proof).unwrap();
@@ -721,6 +726,9 @@ fn o4_remote_proof_fail_closed_on_dirty_mismatch_forgery_revocation_unattested()
                         output_blake3: None,
                         git_state: Some(clean_git(&sha1)),
                         env_fingerprint: Some(linux_env.clone()),
+                        env_scrubbed: None,
+                        env_passed_keys: Vec::new(),
+                        cmd_blake3: None,
                     },
                 };
                 ev.hash = Blake3Hasher.compute_event_hash(&ev)?;
@@ -1095,6 +1103,9 @@ fn o7_projections_render_proof_env_mismatch_and_respect_budgets() {
             output_blake3: None,
             git_state: Some(clean_git(&"5".repeat(40))),
             env_fingerprint: Some(mac_env.clone()),
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     };
     let mut state = SessionState::new_root("2026-12-09-001", "main");
@@ -1535,6 +1546,9 @@ fn redteam_high3_env_toolchain_redacted_and_clamped_consistently() {
             arch: "x86_64".to_owned(),
             toolchain: Some(format!("{}X", "a".repeat(250))),
         }),
+        env_scrubbed: None,
+        env_passed_keys: Vec::new(),
+        cmd_blake3: None,
     };
     redactor.sanitize_payload(&mut detail);
     assert!(detail.validate().is_ok());

@@ -175,7 +175,9 @@ where
         {
             Ok(rt) => match other {
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
-                Command::Prove(a) => handlers::handle_prove(a, &rt, branch_override, stdout),
+                Command::Prove(a) => {
+                    handlers::handle_prove(a, &rt, branch_override, stdout, stderr)
+                }
                 Command::Status(a) => handlers::handle_status(a, &rt, branch_override, stdout),
                 Command::Report(a) => handlers::handle_report(a, &rt, branch_override, stdout),
                 Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),

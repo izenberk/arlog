@@ -116,6 +116,7 @@ pub enum McpToolErrorCode {
     UnauthorizedTaskMutation,
     MissingVerificationProof,
     InvalidCompletionEvidence,
+    RequiredSuiteIncomplete,
     StaleProof,
     WorkspaceStateUnavailable,
     TaskBlockedByHumanGate,
@@ -171,6 +172,7 @@ impl McpToolErrorCode {
             ArlogError::UnauthorizedTaskMutation { .. } => Self::UnauthorizedTaskMutation,
             ArlogError::MissingVerificationProof { .. } => Self::MissingVerificationProof,
             ArlogError::InvalidCompletionEvidence { .. } => Self::InvalidCompletionEvidence,
+            ArlogError::RequiredSuiteIncomplete { .. } => Self::RequiredSuiteIncomplete,
             ArlogError::StaleProof { .. } => Self::StaleProof,
             ArlogError::WorkspaceStateUnavailable { .. } => Self::WorkspaceStateUnavailable,
             ArlogError::TaskBlockedByHumanGate { .. } => Self::TaskBlockedByHumanGate,
@@ -459,6 +461,9 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         ArlogError::InvalidCompletionEvidence { .. } => {
             "Reference the latest OS-verified GREEN proof seq(s) for this task (or an active Tier-2 HumanCli proof waiver) and retry."
         }
+        ArlogError::RequiredSuiteIncomplete { .. } => {
+            "Run the configured required suite via arlog_run_proof_suite (or individual steps on the same workspace state) and cite all GREEN proof seqs, or request a Tier-2 waiver via `arlog decide --task <T> --waive-proof ...`."
+        }
         ArlogError::StaleProof { .. } => {
             "Workspace git state changed or proof was mutated/truncated. Stabilize the working tree and re-run arlog_run_proof, or request a Tier-2 waiver via `arlog decide --waive-proof`."
         }
@@ -537,11 +542,34 @@ pub fn tool_err_response(id: JsonRpcId, err: &ArlogError) -> Value {
     let clean_msg = sanitize_single_line(&err.to_string(), MAX_TOOL_ERROR_MSG_BYTES);
     let clean_remediation =
         sanitize_single_line(remediation_for_error(err), MAX_MCP_REMEDIATION_BYTES);
-    let payload = json!({
+    let mut payload = json!({
         "code": code,
         "message": clean_msg,
         "remediation": clean_remediation,
     });
+    if let ArlogError::RequiredSuiteIncomplete {
+        required_suite,
+        missing_steps,
+        ..
+    } = err
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "required_suite".to_owned(),
+            Value::String(sanitize_single_line(required_suite, 128)),
+        );
+        let sanitized_steps: Vec<Value> = missing_steps
+            .iter()
+            .take(crate::core::domain::MAX_REQUIRED_SUITE_MISSING_REPORTED)
+            .map(|s| {
+                Value::String(sanitize_single_line(
+                    s,
+                    crate::core::domain::MAX_MISSING_STEP_DISPLAY_BYTES,
+                ))
+            })
+            .collect();
+        obj.insert("missing_steps".to_owned(), Value::Array(sanitized_steps));
+    }
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
         "{\"code\":\"SERIALIZATION\",\"message\":\"failed to serialize tool error\"}".to_owned()
     });

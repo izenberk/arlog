@@ -5,7 +5,8 @@ mod process;
 use std::path::{Path, PathBuf};
 
 use crate::core::domain::{
-    AllowlistRule, MAX_PROOF_TIMEOUT_SECS, ProofExecutionResult, validate_green_output_max_bytes,
+    AllowlistRule, MAX_PROOF_TIMEOUT_SECS, ProofEnvPolicy, ProofExecutionResult, SAFE_ENV_BASELINE,
+    validate_green_output_max_bytes,
 };
 use crate::core::ports::{ProofRunner, Redactor};
 use crate::error::ArlogError;
@@ -21,35 +22,13 @@ pub const POLL_INTERVAL_MS: u64 = 10;
 pub const CAPTURE_READ_CHUNK_BYTES: usize = 4_096;
 pub const CAPTURE_OVERLAP_BYTES: usize = 512;
 
-pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "TERM",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "NO_COLOR",
-    "CI",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "GOPATH",
-    "GOMODCACHE",
-    "VIRTUAL_ENV",
-    "NODE_PATH",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-];
+pub const SAFE_ENV_ALLOWLIST: &[&str] = SAFE_ENV_BASELINE;
 
 pub struct OsProofVerifier<R> {
     workspace_root: PathBuf,
     allowlist: Vec<AllowlistRule>,
     green_output_max_bytes: Option<usize>,
+    proof_env: ProofEnvPolicy,
     redactor: R,
 }
 
@@ -71,6 +50,7 @@ impl<R: Redactor> OsProofVerifier<R> {
             workspace_root,
             allowlist,
             green_output_max_bytes: None,
+            proof_env: ProofEnvPolicy::default(),
             redactor,
         })
     }
@@ -84,6 +64,16 @@ impl<R: Redactor> OsProofVerifier<R> {
         }
         self.green_output_max_bytes = max_bytes;
         Ok(self)
+    }
+
+    pub fn with_proof_env(mut self, policy: ProofEnvPolicy) -> Result<Self, ArlogError> {
+        policy.validate()?;
+        self.proof_env = policy;
+        Ok(self)
+    }
+
+    pub fn proof_env(&self) -> &ProofEnvPolicy {
+        &self.proof_env
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -148,6 +138,7 @@ impl<R: Redactor> ProofRunner for OsProofVerifier<R> {
                 effective_timeout_secs,
                 max_output_bytes,
                 green_output_max_bytes: self.green_output_max_bytes,
+                proof_env: &self.proof_env,
             },
             &self.redactor,
         )

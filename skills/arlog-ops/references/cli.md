@@ -1,4 +1,4 @@
-# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.1)
+# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.2)
 
 Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 `arlog skill print --cli-ref`.
@@ -39,6 +39,7 @@ tools for those.
 ## Tier-2 `HumanCli` & Admin Commands (Human-Initiated)
 
 - `arlog init [--no-mcp-json] [--mcp-bin <BIN>] [--preset <rust|node|go|python>]`
+  - Presets populate narrow `allowlist`, `proof_suites.default`, `required_completion_suite: "default"`, and stack `proof_env.passthrough` extras in machine-local `.arlog/config.json`.
 - `arlog allowlist list [--json]`
 - `arlog allowlist add <PROGRAM> (--prefix <P>... | --allow-any-args) [--timeout <SECS>] [--replace]`
 - `arlog allowlist remove <PROGRAM>`
@@ -107,6 +108,6 @@ Keys live strictly outside `.arlog/` and the repository (`$ARLOG_KEYSTORE_DIR` o
 ## Exit Codes
 
 - `0`: Success (`Proof(GREEN)`, `prove --allow-red` on `RED`, clean pipe/EOF).
-- `1`: Runtime, I/O, lock timeout, allowlist denial, stale proof, claim violation, workspace git unavailable, sync transport/timeout, or domain error.
+- `1`: Runtime, I/O, lock timeout, allowlist denial, stale proof, required suite incomplete (`REQUIRED_SUITE_INCOMPLETE`), claim violation, workspace git unavailable, sync transport/timeout, or domain error.
 - `2`: CLI usage, validation error, or ambiguous `approve --task`.
 - `3`: Integrity failure (`verify` mismatch, corrupt ledger, halted branch, signature verification failure, sync crypto/tamper failure) or `Proof(RED)` without `--allow-red`.

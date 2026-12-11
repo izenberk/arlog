@@ -9,7 +9,7 @@ use crate::core::domain::{
     DEFAULT_PROOF_DETAIL_MAX_BYTES, DEFAULT_TASK_HANDOFF_BYTES, EventDetail, HumanDecisionInput,
     HumanRequestInput, MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES,
     MAX_TASK_HANDOFF_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS, MIN_PROOF_DETAIL_MAX_BYTES,
-    MIN_TASK_HANDOFF_BYTES, TaskClaimAction, TaskStatus,
+    MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage, TaskClaimAction, TaskStatus,
 };
 use crate::core::ports::{CommandPort, QueryPort};
 use crate::core::services::{AuditDigestRequest, ProofDetailRequest};
@@ -714,7 +714,34 @@ fn handle_run_proof(
         .command
         .run_proof(branch, &args.task, &args.program, &arg_refs)
     {
-        Ok(event) => encode_json_result(&event, "serialize proof event"),
+        Ok(event) => {
+            let show_hint = matches!(
+                &event.detail,
+                EventDetail::Proof {
+                    stage: ProofStage::Red,
+                    env_scrubbed: Some(true),
+                    ..
+                }
+            );
+            if show_hint {
+                match serde_json::to_value(&event) {
+                    Ok(Value::Object(mut map)) => {
+                        map.insert(
+                            "hint".to_owned(),
+                            Value::String(PROOF_ENV_SCRUB_RED_HINT.to_owned()),
+                        );
+                        encode_json_result(&Value::Object(map), "serialize proof event")
+                    }
+                    Ok(other) => encode_json_result(&other, "serialize proof event"),
+                    Err(source) => ToolDispatchOutcome::ToolError(ArlogError::Serialization {
+                        context: "serialize proof event",
+                        source,
+                    }),
+                }
+            } else {
+                encode_json_result(&event, "serialize proof event")
+            }
+        }
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
 }
@@ -737,20 +764,35 @@ fn handle_run_proof_suite(
     match rt.command.run_proof_suite(branch, &args.task, steps) {
         Ok(result) => {
             let proof_seqs: Vec<u64> = result.events.iter().map(|ev| ev.seq).collect();
-            encode_json_result(
-                &json!({
-                    "branch": branch,
-                    "task": args.task,
-                    "suite": args.suite,
-                    "passed": result.passed,
-                    "completed_steps": result.events.len(),
-                    "total_steps": result.total_steps,
-                    "failed_step": result.failed_step,
-                    "proof_seqs": proof_seqs,
-                    "events": result.events,
-                }),
-                "serialize proof suite result",
-            )
+            let show_hint = !result.passed
+                && result.events.iter().any(|ev| {
+                    matches!(
+                        &ev.detail,
+                        EventDetail::Proof {
+                            stage: ProofStage::Red,
+                            env_scrubbed: Some(true),
+                            ..
+                        }
+                    )
+                });
+            let mut body = json!({
+                "branch": branch,
+                "task": args.task,
+                "suite": args.suite,
+                "passed": result.passed,
+                "completed_steps": result.events.len(),
+                "total_steps": result.total_steps,
+                "failed_step": result.failed_step,
+                "proof_seqs": proof_seqs,
+                "events": result.events,
+            });
+            if show_hint && let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "hint".to_owned(),
+                    Value::String(PROOF_ENV_SCRUB_RED_HINT.to_owned()),
+                );
+            }
+            encode_json_result(&body, "serialize proof suite result")
         }
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -935,11 +977,12 @@ fn handle_get_audit_digest(
         Err(err) => return ToolDispatchOutcome::ToolError(err),
     };
     let local_env = rt.local_env();
-    match rt.query.get_audit_digest_with_context(
+    match rt.query.get_audit_digest_with_full_context(
         branch,
         registry.as_ref(),
         &crate::adapters::outbound::Ed25519SignatureVerifier,
         local_env.as_ref(),
+        rt.required_completion_suite(),
         &req,
     ) {
         Ok(output) => ToolDispatchOutcome::Ok(output.serialized_json),

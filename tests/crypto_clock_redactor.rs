@@ -317,6 +317,9 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         output_blake3: None,
         git_state: None,
         env_fingerprint: None,
+        env_scrubbed: None,
+        env_passed_keys: Vec::new(),
+        cmd_blake3: None,
     };
     redactor.sanitize_payload(&mut proof);
     assert_eq!(
@@ -333,6 +336,9 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         }
     );
 

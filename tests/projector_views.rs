@@ -256,6 +256,9 @@ fn o3_halted_branch_banner_survives_saturation() {
                     output_blake3: None,
                     git_state: None,
                     env_fingerprint: None,
+                    env_scrubbed: None,
+                    env_passed_keys: Vec::new(),
+                    cmd_blake3: None,
                 },
             )
         })
@@ -318,6 +321,9 @@ fn o4_anti_spoofing_sanitization_all_views() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
 
@@ -419,6 +425,9 @@ fn o5_dynamic_markdown_fencing_and_all_nine_variants() {
                 output_blake3: None,
                 git_state: None,
                 env_fingerprint: None,
+                env_scrubbed: None,
+                env_passed_keys: Vec::new(),
+                cmd_blake3: None,
             },
         ),
         make_event(
@@ -584,6 +593,9 @@ fn o6_compact_handoff_hard_budget_priority_and_utf8_truncation() {
                     output_blake3: None,
                     git_state: None,
                     env_fingerprint: None,
+                    env_scrubbed: None,
+                    env_passed_keys: Vec::new(),
+                    cmd_blake3: None,
                 },
             )
         })
@@ -855,6 +867,9 @@ fn rt_high2_c1_string_controls_and_8bit_st_do_not_blind_or_leak() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
 
@@ -1347,6 +1362,9 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 output_blake3: None,
                 git_state: None,
                 env_fingerprint: None,
+                env_scrubbed: None,
+                env_passed_keys: Vec::new(),
+                cmd_blake3: None,
             },
         ),
         make_event(
@@ -1365,6 +1383,9 @@ fn o4_projector_report_modes_and_proof_set_views() {
                 output_blake3: Some(fake_digest.clone()),
                 git_state: None,
                 env_fingerprint: None,
+                env_scrubbed: None,
+                env_passed_keys: Vec::new(),
+                cmd_blake3: None,
             },
         ),
         make_event(

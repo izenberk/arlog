@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use crate::core::domain::{
-    AuthorityTier, EnvFingerprint, Event, MAX_HANDOFF_BUDGET_BYTES, MachineRegistry,
-    PendingHumanGate, RecordedDecision, SaeRateWindow, SecurityViolation, SessionState,
-    TaskContextPacket, TaskDependencyStatus, validate_branch_name, validate_identifier,
-    validate_task_handoff_budget,
+    AuthorityTier, CompletionGateSummary, EnvFingerprint, Event, MAX_HANDOFF_BUDGET_BYTES,
+    MachineRegistry, PendingHumanGate, RecordedDecision, RequiredCompletionSuite, SaeRateWindow,
+    SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus, validate_branch_name,
+    validate_identifier, validate_task_handoff_budget,
 };
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort, SignatureVerifier};
 use crate::error::ArlogError;
@@ -12,8 +12,8 @@ use crate::error::ArlogError;
 use super::diagnostics::{
     AuditDigestOutput, AuditDigestRequest, EventFilter, LedgerStats, ProofDetail,
     ProofDetailRequest, build_audit_digest, build_audit_digest_with_attestation,
-    build_audit_digest_with_context, compute_ledger_stats, extract_proof_detail,
-    filter_recent_events,
+    build_audit_digest_with_context, build_audit_digest_with_full_context, compute_ledger_stats,
+    extract_proof_detail, filter_recent_events,
 };
 use super::replay::{
     AttestationVerificationSummary, replay_state_until, verify_event_attestations,
@@ -27,6 +27,7 @@ pub struct QueryService<S, H, P> {
     store: S,
     hasher: H,
     projector: P,
+    required_completion_suite: Option<String>,
 }
 
 impl<S, H, P> QueryService<S, H, P>
@@ -40,7 +41,13 @@ where
             store,
             hasher,
             projector,
+            required_completion_suite: None,
         }
+    }
+
+    pub fn with_required_completion_suite(mut self, suite: Option<String>) -> Self {
+        self.required_completion_suite = suite;
+        self
     }
 
     pub fn get_filtered_events(
@@ -138,6 +145,30 @@ where
             registry,
             sig_verifier,
             local_env,
+            req,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_audit_digest_with_full_context<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+        local_env: Option<&EnvFingerprint>,
+        required_suite: Option<&RequiredCompletionSuite>,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        build_audit_digest_with_full_context(
+            &state,
+            &events,
+            &self.hasher,
+            registry,
+            sig_verifier,
+            local_env,
+            required_suite,
             req,
         )
     }
@@ -243,6 +274,11 @@ where
             halted: state.halted,
             halt_reason: state.halt_reason,
             current_goal: state.current_goal,
+            completion_gate: self.required_completion_suite.as_ref().map(|name| {
+                CompletionGateSummary {
+                    required_suite: name.clone(),
+                }
+            }),
             task: task.to_owned(),
             record,
             dependencies,

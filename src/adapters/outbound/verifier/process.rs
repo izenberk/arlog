@@ -8,15 +8,12 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::core::domain::ProofExecutionResult;
+use crate::core::domain::{ProofEnvPolicy, ProofExecutionResult};
 use crate::core::ports::Redactor;
 use crate::error::ArlogError;
 
 use super::capture::BoundedCapture;
-use super::{
-    CAPTURE_READ_CHUNK_BYTES, POLL_INTERVAL_MS, POST_EXIT_DRAIN_MS, SAFE_ENV_ALLOWLIST,
-    TIMEOUT_GRACE_MS,
-};
+use super::{CAPTURE_READ_CHUNK_BYTES, POLL_INTERVAL_MS, POST_EXIT_DRAIN_MS, TIMEOUT_GRACE_MS};
 
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -162,6 +159,7 @@ pub(crate) struct SandboxExecSpec<'a> {
     pub effective_timeout_secs: u64,
     pub max_output_bytes: usize,
     pub green_output_max_bytes: Option<usize>,
+    pub proof_env: &'a ProofEnvPolicy,
 }
 
 pub(crate) fn run_sandboxed<R: Redactor>(
@@ -178,21 +176,23 @@ pub(crate) fn run_sandboxed<R: Redactor>(
         source,
     })?;
 
+    let resolved_env = spec.proof_env.resolve_allowed_env(
+        std::env::vars_os().filter_map(|(k, v)| k.into_string().ok().map(|key| (key, v))),
+        cfg!(windows),
+    );
+    let env_scrubbed = Some(resolved_env.env_scrubbed);
+    let env_passed_keys = resolved_env.passed_keys;
+
     // Scope `Command` so parent write pipe handles drop immediately after `spawn()`.
     let child = {
         let mut cmd = Command::new(spec.program);
         cmd.args(spec.args)
             .current_dir(spec.workspace_root)
             .env_clear()
+            .envs(resolved_env.pairs)
             .stdin(Stdio::null())
             .stdout(Stdio::from(pipe_writer))
             .stderr(Stdio::from(stderr_writer));
-
-        for key in SAFE_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
 
         #[cfg(unix)]
         {
@@ -281,6 +281,8 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                     duration_ms,
                     output_bytes,
                     output_blake3,
+                    env_scrubbed,
+                    env_passed_keys,
                 });
             }
             Ok(false) => {
@@ -294,6 +296,8 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                         spec.max_output_bytes,
                         started,
                         redactor,
+                        env_scrubbed,
+                        env_passed_keys,
                     );
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -312,6 +316,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_timeout<R: Redactor>(
     guard: &mut ProcessGroupGuard,
     flood_flag: &AtomicBool,
@@ -320,6 +325,8 @@ fn handle_timeout<R: Redactor>(
     max_output_bytes: usize,
     started: Instant,
     redactor: &R,
+    env_scrubbed: Option<bool>,
+    env_passed_keys: Vec<String>,
 ) -> Result<ProofExecutionResult, ArlogError> {
     guard.kill_group_term();
     let grace_deadline = Instant::now() + Duration::from_millis(TIMEOUT_GRACE_MS);
@@ -366,6 +373,8 @@ fn handle_timeout<R: Redactor>(
         duration_ms,
         output_bytes,
         output_blake3,
+        env_scrubbed,
+        env_passed_keys,
     })
 }
 

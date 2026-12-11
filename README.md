@@ -4,8 +4,10 @@
 
 `arlog` records AI agent rationale, file diffs, human approvals, and OS-verified runtime proofs in a tamper-evident `.arlog/` ledger—bridging **Developer Blindness** (seeing what agents actually proved vs. merely claimed) and **Agent Blindness** (compact `<= 16 KiB` YAML handoffs and `<= 2 KiB` task-scoped context packets across tools, models, sessions, and workstations).
 
-## Highlights (`v2.1.0`)
+## Highlights (`v2.2.0`)
 
+- **Configurable Proof Environment Scrubbing (`proof_env`, `v2.2.0`):** Child proof processes and toolchain probes run under a machine-local `.arlog/config.json` `proof_env` policy (`mode: "scrub"` default or `"inherit"` escape hatch, `passthrough`, `extra_deny` with exact/prefix/suffix `*` wildcards) with a non-bypassable Hard Deny floor (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `ARLOG_PASSPHRASE`, etc.). Proof events record `env_scrubbed` and sorted `env_passed_keys` (key names only—never values), `RED` scrubbed proofs surface actionable passthrough hints, and `inherit` proofs raise `PROOF_ENV_UNSCRUBBED` in `arlog_get_audit_digest`.
+- **Required Suite Completion Gate (`required_completion_suite`, `v2.2.0`):** Machine-local `.arlog/config.json` gate preventing cherry-picked or partial fail-fast proof submissions at `COMPLETED` time by verifying canonical `(program, args)` BLAKE3 coverage (`cmd_blake3`) across every required suite step on the current workspace state. Exposes `completion_gate.required_suite` in `arlog_get_state`, rejects incomplete completions with `REQUIRED_SUITE_INCOMPLETE` (superseded by Tier-2 human waivers), keeps `arlog verify`/`replay` 100% deterministic, and flags missing coverage on legacy/cross-machine tasks as `MISSING_REQUIRED_SUITE_PROOF` in `arlog_get_audit_digest`.
 - **Zero-Knowledge Live Sync Relay (`arlog serve`) & Watcher (`arlog sync watch`):** Stream near-real-time E2EE ledger updates across workstations over a private network (Tailscale, WireGuard, LAN, or SSH tunnel). A single relay serves multiple projects isolated by `workspace_id`, stores only opaque `ARLOGBN2` snapshots with atomic versioned replacement, enforces root-signed Ed25519 enroll/revoke (`arlog key init-root`, `arlog machine enroll|revoke --relay`), and never sees plaintext events or E2EE keys.
 - **Foreground Watcher, Offline MCP:** `arlog sync watch` runs in a terminal/tmux pane (`250ms` stat-only polling safe on WSL2/NTFS, `2s` quiet / `10s` max debounce, live SSE pull + `30s` fallback poll, per-peer quarantine, once-at-startup passphrase unlock with `Zeroizing` cleanup), while `arlog mcp` stays **100% local and offline**.
 - **Daemonless Sync Alternatives:** Sync without any server via Git orphan refs (`refs/arlog/<workspace_id>/machines/<machine_id>`, zero branch/working-tree pollution) or portable encrypted bundle files (`arlog sync export` / `import`).
@@ -28,14 +30,14 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # or ~/.zshrc
   ```
-- Optional overrides: `ARLOG_VERSION=v2.1.0` and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Optional overrides: `ARLOG_VERSION=v2.2.0` and `ARLOG_INSTALL_DIR=/usr/local/bin`.
 - Upgrade an existing installation anytime with `arlog update` (`arlog update --check` to preview).
 
 ### Via Cargo (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v2.1.0
+cargo install --git https://github.com/izenberk/arlog --tag v2.2.0
 
 # Or build from a local clone
 cargo build --release --locked
@@ -80,6 +82,21 @@ arlog allowlist list
 arlog allowlist add cargo --prefix fmt --prefix clippy --prefix test --timeout 300
 arlog allowlist remove cargo
 ```
+
+Machine-local proof security settings in `.arlog/config.json` (never synced; initialized automatically by `arlog init --preset <rust|node|go|python>`):
+
+```json
+{
+  "required_completion_suite": "default",
+  "proof_env": {
+    "mode": "scrub",
+    "passthrough": ["CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN", "SCCACHE_DIR"],
+    "extra_deny": ["AWS_*", "*_SECRET"]
+  }
+}
+```
+
+> **Migration note (`v2.2.0`):** `proof_env.mode` defaults to `"scrub"` (preserving the built-in 25-var Safe Baseline + stack preset extras while enforcing the non-bypassable Hard Deny floor). If a legacy repo relies on unlisted shell variables during tests, add their variable names to `proof_env.passthrough` (or set `"mode": "inherit"` as a temporary escape hatch). Existing `v1.0–v2.1` configs without `required_completion_suite` keep it unset (`null`).
 
 MCP clients (Claude Code, Cursor, Codex, Antigravity, etc.) read `.mcp.json` and launch `arlog mcp` (100% local/offline; zero access to keys or network sync):
 

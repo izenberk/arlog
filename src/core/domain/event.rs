@@ -11,6 +11,7 @@ use crate::core::domain::bounds::{
     validate_key_id, validate_machine_id, validate_model_id,
 };
 use crate::core::domain::machine::is_canonical_b64url_64;
+use crate::core::domain::policy::validate_env_passed_keys;
 use crate::error::ArlogError;
 
 fn is_false(v: &bool) -> bool {
@@ -217,6 +218,12 @@ pub enum EventDetail {
         git_state: Option<GitStateBinding>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_fingerprint: Option<EnvFingerprint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_scrubbed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env_passed_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmd_blake3: Option<String>,
     },
     StateUpdate {
         task: String,
@@ -573,6 +580,9 @@ impl EventDetail {
                 output_blake3,
                 git_state,
                 env_fingerprint,
+                env_scrubbed,
+                env_passed_keys,
+                cmd_blake3,
                 ..
             } => {
                 validate_identifier("task", task)?;
@@ -590,12 +600,21 @@ impl EventDetail {
                         reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
                     });
                 }
+                if let Some(hex) = cmd_blake3
+                    && (hex.len() != 64 || !is_lowercase_hex(hex))
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "cmd_blake3",
+                        reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
+                    });
+                }
                 if let Some(binding) = git_state {
                     binding.validate()?;
                 }
                 if let Some(fp) = env_fingerprint {
                     fp.validate()?;
                 }
+                validate_env_passed_keys(*env_scrubbed, env_passed_keys)?;
                 Ok(())
             }
             Self::StateUpdate {
@@ -824,6 +843,8 @@ impl EventDetail {
                 cmd,
                 output_snippet,
                 env_fingerprint,
+                env_passed_keys,
+                cmd_blake3,
                 ..
             } => {
                 task.zeroize();
@@ -831,6 +852,12 @@ impl EventDetail {
                 output_snippet.zeroize();
                 if let Some(fp) = env_fingerprint {
                     fp.zeroize_sensitive();
+                }
+                for key in env_passed_keys {
+                    key.zeroize();
+                }
+                if let Some(hash) = cmd_blake3 {
+                    hash.zeroize();
                 }
             }
             Self::StateUpdate {

@@ -26,11 +26,12 @@ pub(crate) fn render_compact_handoff(
     delta: &[Event],
     display_tz_offset_secs: i32,
     local_env: Option<&EnvFingerprint>,
+    required_completion_suite: Option<&str>,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
     // Tier 0: Mandatory Header (never evicted, strictly bounded < 2.5 KB)
-    append_header(&mut out, state);
+    append_header(&mut out, state, required_completion_suite);
 
     // Tier 1: Pending Human Gates (blocking first, formatted lazily)
     let gates = sorted_pending_gates(state);
@@ -159,7 +160,7 @@ pub(crate) fn render_compact_handoff(
     out
 }
 
-fn append_header(out: &mut String, state: &SessionState) {
+fn append_header(out: &mut String, state: &SessionState, required_completion_suite: Option<&str>) {
     let session = yaml_quote(&sanitize_single_line(
         &state.session_id,
         MAX_IDENTIFIER_DISPLAY_BYTES,
@@ -220,6 +221,12 @@ fn append_header(out: &mut String, state: &SessionState) {
         None => {
             let _ = writeln!(out, "goal: null");
         }
+    }
+
+    if let Some(suite) = required_completion_suite {
+        let safe_suite = yaml_quote(&sanitize_single_line(suite, MAX_IDENTIFIER_DISPLAY_BYTES));
+        let _ = writeln!(out, "completion_gate:");
+        let _ = writeln!(out, "  required_suite: {safe_suite}");
     }
 }
 
@@ -708,6 +715,7 @@ fn format_delta_event(
             output_blake3: _,
             git_state,
             env_fingerprint,
+            ..
         } => {
             // Raw output_snippet is strictly omitted in compact handoff (90% token saving).
             let _ = writeln!(

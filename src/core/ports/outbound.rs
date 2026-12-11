@@ -95,6 +95,10 @@ pub trait Hasher {
     fn compute_event_hash(&self, event: &Event) -> Result<String, ArlogError>;
 
     fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError>;
+
+    fn compute_bytes_hash(&self, _data: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 pub trait Projector {
@@ -499,6 +503,10 @@ impl<T: Hasher + ?Sized> Hasher for &T {
     fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError> {
         (**self).verify_event_hash(event)
     }
+
+    fn compute_bytes_hash(&self, data: &[u8]) -> Option<String> {
+        (**self).compute_bytes_hash(data)
+    }
 }
 
 impl<T: Hasher + ?Sized> Hasher for Arc<T> {
@@ -508,6 +516,10 @@ impl<T: Hasher + ?Sized> Hasher for Arc<T> {
 
     fn verify_event_hash(&self, event: &Event) -> Result<bool, ArlogError> {
         (**self).verify_event_hash(event)
+    }
+
+    fn compute_bytes_hash(&self, data: &[u8]) -> Option<String> {
+        (**self).compute_bytes_hash(data)
     }
 }
 

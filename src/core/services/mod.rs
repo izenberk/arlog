@@ -17,9 +17,9 @@ pub use diagnostics::{
     AuditTaskSummary, EventFilter, EventKind, EventTypeStat, HandoffBudgetStat, LedgerStats,
     ProofDetail, ProofDetailRequest, ProofStats, RiskFlagCode, RiskSeverity, SessionMdStat,
     TAIL_CSV_HEADER, TaskStats, build_audit_digest, build_audit_digest_with_attestation,
-    build_audit_digest_with_context, compute_ledger_stats, event_task_name, extract_proof_detail,
-    filter_recent_events, format_csv_field, format_event_csv_row, neutralize_spreadsheet_cell,
-    parse_proof_stage_filter,
+    build_audit_digest_with_context, build_audit_digest_with_full_context, compute_ledger_stats,
+    event_task_name, extract_proof_detail, filter_recent_events, format_csv_field,
+    format_event_csv_row, neutralize_spreadsheet_cell, parse_proof_stage_filter,
 };
 pub use query::QueryService;
 pub use relay::{

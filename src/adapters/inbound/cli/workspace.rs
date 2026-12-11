@@ -19,7 +19,7 @@ use crate::adapters::outbound::{
 };
 use crate::core::domain::{
     Config, EnvFingerprint, MAX_MACHINES_JSON_BYTES, MachineRegistry, ProofSuiteStep,
-    parse_tz_offset_secs, validate_identifier,
+    RequiredCompletionSuite, parse_tz_offset_secs, validate_identifier,
 };
 use crate::core::ports::{EnvironmentProvider, EventSigner, LedgerStore};
 use crate::core::services::{CommandService, QueryService, sanitize_env_fingerprint};
@@ -53,6 +53,7 @@ pub struct WorkspaceRuntime {
     pub query: ConcreteQueryService,
     pub projector: TextProjector,
     proof_suites: BTreeMap<String, Vec<ProofSuiteStep>>,
+    required_completion_suite: Option<RequiredCompletionSuite>,
     signer: Arc<OptionalEventSigner>,
     redactor: Arc<RegexRedactor>,
     env_provider: Arc<OsEnvironmentProvider>,
@@ -89,8 +90,11 @@ impl WorkspaceRuntime {
         let (machines_digest, signer) = load_signer_for_workspace(&root, store.arlog_dir())?;
         let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
+        let required_completion_suite = config.resolved_required_completion_suite();
+        let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
-        let env_provider = Arc::new(OsEnvironmentProvider::new(&root));
+        let env_provider =
+            Arc::new(OsEnvironmentProvider::new(&root).with_proof_env(config.proof_env.clone())?);
         let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
         let command = build_command_service(
             &root,
@@ -102,8 +106,11 @@ impl WorkspaceRuntime {
             Arc::clone(&signer),
             Arc::clone(&env_provider),
         )?;
-        let projector = TextProjector::with_tz_offset_secs(effective_tz).with_local_env(local_env);
-        let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector.clone());
+        let projector = TextProjector::with_tz_offset_secs(effective_tz)
+            .with_local_env(local_env)
+            .with_required_completion_suite(required_suite_name.clone());
+        let query = QueryService::new(Arc::clone(&store), Arc::clone(&hasher), projector.clone())
+            .with_required_completion_suite(required_suite_name);
 
         Ok(Self {
             root,
@@ -112,6 +119,7 @@ impl WorkspaceRuntime {
             query,
             projector,
             proof_suites,
+            required_completion_suite,
             signer,
             redactor,
             env_provider,
@@ -177,8 +185,12 @@ impl WorkspaceRuntime {
         let effective_tz =
             resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
+        let required_completion_suite = config.resolved_required_completion_suite();
+        let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
-        let env_provider = Arc::new(OsEnvironmentProvider::new(&self.root));
+        let env_provider = Arc::new(
+            OsEnvironmentProvider::new(&self.root).with_proof_env(config.proof_env.clone())?,
+        );
         let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
         self.command = build_command_service(
             &self.root,
@@ -194,15 +206,23 @@ impl WorkspaceRuntime {
         self.redactor = redactor;
         self.env_provider = env_provider;
         self.proof_suites = proof_suites;
-        self.projector = TextProjector::with_tz_offset_secs(effective_tz).with_local_env(local_env);
+        self.required_completion_suite = required_completion_suite;
+        self.projector = TextProjector::with_tz_offset_secs(effective_tz)
+            .with_local_env(local_env)
+            .with_required_completion_suite(required_suite_name.clone());
         self.query = QueryService::new(
             Arc::clone(&self.store),
             Arc::clone(&self.hasher),
             self.projector.clone(),
-        );
+        )
+        .with_required_completion_suite(required_suite_name);
         self.config_digest = digest;
         self.machines_digest = machines_digest;
         Ok(true)
+    }
+
+    pub fn required_completion_suite(&self) -> Option<&RequiredCompletionSuite> {
+        self.required_completion_suite.as_ref()
     }
 
     pub fn proof_suite(&self, name: &str) -> Result<&[ProofSuiteStep], ArlogError> {
@@ -354,9 +374,11 @@ fn build_command_service(
 ) -> Result<ConcreteCommandService, ArlogError> {
     let untracked_policy = config.effective_git_untracked_policy();
     let require_local_env_proof = config.require_local_env_proof;
+    let required_completion_suite = config.resolved_required_completion_suite();
     let verifier = Arc::new(
         OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
-            .with_green_output_max_bytes(config.green_output_max_bytes)?,
+            .with_green_output_max_bytes(config.green_output_max_bytes)?
+            .with_proof_env(config.proof_env)?,
     );
     let workspace_state = Arc::new(GitWorkspaceStateProvider::new(root, untracked_policy));
     Ok(CommandService::with_v2_ports(
@@ -370,7 +392,8 @@ fn build_command_service(
         env_provider,
         Ed25519SignatureVerifier,
         require_local_env_proof,
-    ))
+    )
+    .with_required_completion_suite(required_completion_suite))
 }
 
 fn read_regular_file_bounded(

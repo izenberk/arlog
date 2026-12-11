@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
     AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, MAX_TAIL_TYPE_FILTERS,
-    ProofStage, build_preset_config, validate_branch_name,
+    PROOF_ENV_SCRUB_RED_HINT, ProofStage, build_preset_config, validate_branch_name,
 };
 use crate::core::ports::{CommandPort, LedgerStore, QueryPort};
 use crate::core::services::{
@@ -231,11 +231,12 @@ pub(crate) fn handle_goal<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-pub(crate) fn handle_prove<WOut: Write>(
+pub(crate) fn handle_prove<WOut: Write, WErr: Write>(
     args: ProveArgs,
     rt: &WorkspaceRuntime,
     branch_override: Option<&str>,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
 
@@ -267,6 +268,20 @@ pub(crate) fn handle_prove<WOut: Write>(
             )
         };
         let _ = writeln_out(stdout, &summary)?;
+        if !result.passed
+            && result.events.iter().any(|ev| {
+                matches!(
+                    &ev.detail,
+                    EventDetail::Proof {
+                        stage: ProofStage::Red,
+                        env_scrubbed: Some(true),
+                        ..
+                    }
+                )
+            })
+        {
+            let _ = writeln!(stderr, "hint: {PROOF_ENV_SCRUB_RED_HINT}");
+        }
         return if result.passed || args.allow_red {
             Ok(EXIT_OK)
         } else {
@@ -295,8 +310,12 @@ pub(crate) fn handle_prove<WOut: Write>(
         } => Ok(EXIT_OK),
         EventDetail::Proof {
             stage: ProofStage::Red,
+            env_scrubbed,
             ..
         } => {
+            if *env_scrubbed == Some(true) {
+                let _ = writeln!(stderr, "hint: {PROOF_ENV_SCRUB_RED_HINT}");
+            }
             if args.allow_red {
                 Ok(EXIT_OK)
             } else {

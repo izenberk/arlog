@@ -825,6 +825,9 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_blake3: None,
             git_state: mutated_git,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let e2 = make_ev(
@@ -843,6 +846,9 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_blake3: None,
             git_state: clean_git.clone(),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let mut st = SessionState::new_root("2026-12-08-001", "main");
@@ -879,6 +885,9 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_blake3: None,
             git_state: clean_git,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let c2 = make_ev(
@@ -913,6 +922,9 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
             output_blake3: None,
             git_state: dirty_trunc_git,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let mut st2 = SessionState::new_root("2026-12-08-001", "main");

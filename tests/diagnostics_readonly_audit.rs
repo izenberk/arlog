@@ -155,6 +155,9 @@ fn o1_filtered_tail_post_filter_limit_and_validation() {
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     append_direct_event(
@@ -174,6 +177,9 @@ fn o1_filtered_tail_post_filter_limit_and_validation() {
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     for idx in 0..5 {
@@ -375,6 +381,9 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let green = append_direct_event(
@@ -394,6 +403,9 @@ fn o3_stats_text_and_json_telemetry_and_stale_checks() {
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     append_direct_event(
@@ -631,6 +643,9 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
                 mutated_during_proof: true,
             }),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     // 3. Two more RED proofs (total 3 -> HIGH_RETRY_LOOP + FAILED_PROOF_UNRECOVERED) + non-git
@@ -652,6 +667,9 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
                 output_blake3: None,
                 git_state: Some(GitStateBinding::NotAGitRepo),
                 env_fingerprint: None,
+                env_scrubbed: None,
+                env_passed_keys: Vec::new(),
+                cmd_blake3: None,
             },
         );
     }
@@ -873,6 +891,9 @@ fn o6_audit_digest_halted_tampered_hash_and_corrupt_jsonl_fail_closed() {
             output_blake3: None,
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
     let (session_id, _) = store.active_session_and_branch().expect("head");
@@ -1020,6 +1041,9 @@ fn o7_proof_detail_utf8_pagination_and_edge_cases() {
             output_blake3: Some("a".repeat(64)),
             git_state: Some(GitStateBinding::NotAGitRepo),
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     );
 

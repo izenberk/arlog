@@ -1,28 +1,28 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Release / Goal:** **`v2.1.0` Shipped & Live-Dogfooded** — Zero-Knowledge Live Sync Relay (`arlog serve`) and Foreground Watcher (`arlog sync watch`) released at tag `v2.1.0` (`9bb10e4`), installed locally (`arlog 2.1.0`), and validated against a real VPS + Tailscale relay (`arlog-wp`).
-- **Git State:** `main` at `9bb10e4` (`tag: v2.1.0`, `origin/main`) + post-release documentation cleanup (`README.md`, `docs/HANDOFF.md`, and pruned completed `v1.4–v2.1` briefs/specs).
-- **Stage in Loop:** Post-release maintenance & doc cleanup complete; ready for next roadmap slice or dogfood patch (`v2.1.1` / `v2.2`).
+- **Release / Goal:** **`v2.2.0` Ready** — Configurable Proof Environment Scrubbing (`proof_env`) & Required Suite Completion Gate (`required_completion_suite`) implemented across Slices 30–31 with zero new crates.
+- **Git State:** `main` with Slice 30 (`slice-30-proof-env-policy`) and Slice 31 (`slice-31-required-suite-gate`) implemented and OS-verified on top of `9e9369a` (`origin/main`).
+- **Stage in Loop:** Implementation, independent read-only red-team audits, and OS-verified quality gates complete for Slices 30–31; ready for human git commit / push / `v2.2.0` tag & skill refresh (`arlog skill install --gemini --force`).
 
 ### 2. Completed & Verified
-- **`v2.1.0` (`9bb10e4`, Slices 26–29, `ADR-0009`):**
-  - Pure relay core, dedicated workspace root Ed25519 authority (`<keystore>/roots/<ws>.json`), crash-safe versioned atomic snapshot store (`FileRelayStore`), and `arlog serve bootstrap|status` (`0b28d7f`).
-  - Zero-new-crate HTTP/1.1 + SSE relay server (`arlog serve run`), strict framing, `RelayEventHub`, and RAII connection/SSE permits (`521fe05`).
-  - Outbound HTTP/1.1 relay `SyncTransport` client, SSE notification stream, locked `<keystore>/relay_state.json`, and Tier-2 CLI `--relay` + `machine enroll|revoke --relay` (`2cdac62`).
-  - Foreground live watcher (`arlog sync watch --relay`), stat-only `.arlog/` fingerprinter (`250ms` scan, `2s` quiet / `10s` max debounce), per-peer quarantine, once-at-startup `Zeroizing` passphrase unlock, and `v2.1.0` release polish (`9bb10e4`).
-- **Post-Release Dogfooding & Docs Cleanup:**
-  - Verified live VPS (`systemd` + Tailscale + UFW `tailscale0` rule) + workstation (`arlog-wp`) enrollment and E2EE snapshot sync.
-  - Updated `README.md` with the 3-party zero-knowledge model, user-owned `~/.arlog/relay`, `http://`-only transport & UFW/`systemd` guidance, Machine B onboarding (`--admin-seq 2`), multi-project isolation, and Option B → Option A migration notes.
-  - Pruned completed `v1.4–v2.1` briefs (`docs/briefs/21,22,26`) and specs (`docs/specs/21–29`); permanent ADRs remain in `docs/adr/`.
+- **Slice 30 (`slice-30-proof-env-policy`, `docs/specs/30-proof-env-policy.md`):**
+  - Pure `ProofEnvPolicy` / `ProofEnvMode` (`scrub` default, `inherit` escape hatch), backward-compatible 25-var `SAFE_ENV_BASELINE` (+ Windows roots), non-bypassable case-insensitive 8-var `HARD_DENY_ENV_KEYS` floor, exact + single prefix/suffix `*` `extra_deny` patterns, and `resolve_allowed_env<V>`.
+  - Unified policy wiring in `OsProofVerifier`, `OsEnvironmentProvider`, and `WorkspaceRuntime` (open + hot-reload); stack `passthrough` extras on all 4 `init --preset` ecosystems.
+  - Strictly additive `EventDetail::Proof` provenance (`env_scrubbed`, `env_passed_keys`), `ProofDetail` surfacing, ephemeral `RED`-proof hints on MCP/CLI/`ProofDetail`, and `RiskFlagCode::ProofEnvUnscrubbed` (`MEDIUM`) in `arlog_get_audit_digest`.
+- **Slice 31 (`slice-31-required-suite-gate`, `docs/specs/31-required-suite-gate.md`):**
+  - Machine-local `Config.required_completion_suite` with allowlist-aware fail-fast validation (`Config::validate`) and `init --preset` defaulting to `"default"`.
+  - Canonical domain-separated length-prefixed command identity (`cmd_blake3`) via `Hasher::compute_bytes_hash` (100% `v1.0–v2.1` BLAKE3 compatible), pure order-independent suite coverage evaluator (`evaluate_required_suite_coverage`), and `ArlogError::RequiredSuiteIncomplete` / MCP `REQUIRED_SUITE_INCOMPLETE` with structured `required_suite`, `missing_steps`, and remediation.
+  - Tier-2 human waiver precedence, replay purity (`arlog verify`/`replay` unaffected), `RiskFlagCode::MissingRequiredSuiteProof` (`MEDIUM`) in `arlog_get_audit_digest`, query-time `completion_gate.required_suite` projection in branch/task handoffs & `TaskContextPacket`, embedded `arlog-ops` skill updates (`SKILL.md <= 8 KiB`, `cli.md <= 16 KiB`), `Cargo.toml` `2.2.0`, and `README.md` migration notes.
 
 ### 3. Settled Invariants & Rejected Approaches (Do Not Retry)
-- **Invariants:** Zero new crates (`ADR-0009`), hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, 100% offline `arlog mcp` (11 tools / 6 read-only), `SKILL.md <= 8 KiB`, `references/cli.md <= 16 KiB`, MCP instructions `<= 2 KiB`, `v1.0–v2.0` BLAKE3 & Git/file sync backward compatibility.
-- **Rejected:** Adding `tokio`/`reqwest`/`notify`/`ctrlc`/`signal-hook` crates (`ADR-0009`); exposing `arlog serve` directly on a public IP or adding `https://` to the zero-dep client (front with Tailscale/WireGuard/SSH tunnel); persisting peer quarantine on disk in `relay_state.json`.
+- **Invariants:** Zero new crates (`ADR-0001`/`ADR-0009`), hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, 100% offline `arlog mcp` (11 tools / 6 read-only), `SKILL.md <= 8 KiB`, `references/cli.md <= 16 KiB`, MCP instructions `<= 2 KiB`, `v1.0–v2.1` BLAKE3 & Git/relay sync backward compatibility.
+- **Rejected:** Shrinking Safe Baseline to POSIX-only (would break existing upgraded repos); forcing `tree_dirty == false` for required-suite completion (reuses existing `GitStateBinding` matching); fuzzy matching legacy truncated display strings for `required_completion_suite` (fails closed on missing `cmd_blake3` at write time); persisting `completion_gate` in `SessionState`.
 
 ### 4. Candidate Follow-Ups (Unscheduled)
-- Optional local `.arlog/config.json` ergonomics (`default_relay` URL and/or `disable_git_sync` fail-closed toggle) if desired for `v2.1.1` / `v2.2`.
+- Read-only session inspection (`arlog session list` + `--session <ID>` on read commands).
+- Optional local `.arlog/config.json` relay ergonomics (`default_relay` URL and/or `disable_git_sync` fail-closed toggle).
 - Human-owned doc refresh (only on explicit human approval): update `AGENTS.md` `v1.x` header/boundary #2 note to reference `ADR-0008`/`ADR-0009`.
 
 ### 5. Next Exact Step
-Commit and push the documentation cleanup commit on `main`, and (optional) complete home laptop onboarding against the live VPS relay (`http://100.66.144.37:8787`) followed by one-time `arlog machine trust` on `arlog-wp`.
+Commit, push, and tag `v2.2.0` on `main`, build/install locally (`cargo install --path . --locked`), and refresh the installed agent skill (`arlog skill install --gemini --force`).

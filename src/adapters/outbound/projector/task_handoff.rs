@@ -24,6 +24,7 @@ pub(crate) fn render_task_handoff(
     task: &str,
     max_bytes: usize,
     local_env: Option<&EnvFingerprint>,
+    required_completion_suite: Option<&str>,
 ) -> Result<String, ArlogError> {
     validate_task_handoff_budget(max_bytes)?;
     let record = state
@@ -79,8 +80,16 @@ pub(crate) fn render_task_handoff(
     );
     append_tier1_alerts(&mut out, state, max_bytes);
 
-    // Tier 2: Actionable task context (goal, spec_path, proof, rationale, depends_on, context_files)
-    append_tier2_scalars(&mut out, state, record, text_cap, max_bytes);
+    // Tier 2: Actionable task context (goal, completion_gate, spec_path, proof, rationale, depends_on, context_files)
+    append_tier2_scalars(
+        &mut out,
+        state,
+        record,
+        required_completion_suite,
+        id_cap,
+        text_cap,
+        max_bytes,
+    );
     append_tier2_proof_and_rationale(&mut out, record, local_env, text_cap, max_bytes);
     append_tier2_pointers(&mut out, state, record, id_cap, text_cap, max_bytes);
 
@@ -379,9 +388,16 @@ fn append_tier2_scalars(
     out: &mut String,
     state: &SessionState,
     record: &TaskRecord,
+    required_completion_suite: Option<&str>,
+    id_cap: usize,
     text_cap: usize,
     max_bytes: usize,
 ) {
+    if let Some(suite) = required_completion_suite {
+        let safe_suite = yaml_quote_bounded(suite, id_cap);
+        let block = format!("completion_gate:\n  required_suite: {safe_suite}\n");
+        let _ = try_push(out, &block, max_bytes);
+    }
     if let Some(goal) = &state.current_goal {
         let safe_goal = yaml_quote_bounded(goal, text_cap);
         let _ = try_push(out, &format!("goal: {safe_goal}\n"), max_bytes);

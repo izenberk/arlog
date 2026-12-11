@@ -429,6 +429,7 @@ fn render_event(
             output_blake3,
             git_state,
             env_fingerprint,
+            ..
         } => {
             let safe_task = sanitize_single_line(task, MAX_IDENTIFIER_DISPLAY_BYTES);
             let safe_cmd = sanitize_single_line(cmd, MAX_MARKDOWN_FIELD_BYTES);

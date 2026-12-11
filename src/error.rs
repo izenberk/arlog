@@ -68,6 +68,17 @@ pub enum ArlogError {
     #[error("invalid completion evidence for task `{task}`: {reason}")]
     InvalidCompletionEvidence { task: String, reason: &'static str },
 
+    #[error(
+        "task `{task}` cannot be marked COMPLETED: required suite `{required_suite}` is missing {} step(s): {}",
+        missing_steps.len(),
+        missing_steps.join(", ")
+    )]
+    RequiredSuiteIncomplete {
+        task: String,
+        required_suite: String,
+        missing_steps: Vec<String>,
+    },
+
     #[error("stale proof #{proof_seq} for task `{task}`: {reason}")]
     StaleProof {
         task: String,

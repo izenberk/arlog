@@ -6,8 +6,9 @@ use crate::core::domain::{
     HumanDecisionInput, HumanRequestInput, MAX_ACTIVE_CLAIMS_PER_BRANCH, MAX_ARTIFACT_PATH_BYTES,
     MAX_EVENT_BYTES, MAX_HUMAN_OPTIONS, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SUITE_STEPS,
     MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, MachineRegistry, ProofStage,
-    ProofSuiteRunResult, ProofSuiteStep, SCHEMA_VERSION_V1, SaeDecision, SecurityViolation,
-    SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR, validate_actor_input,
+    ProofSuiteRunResult, ProofSuiteStep, RequiredCompletionSuite, SCHEMA_VERSION_V1, SaeDecision,
+    SecurityViolation, SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR,
+    canonical_proof_cmd_bytes, evaluate_required_suite_coverage, validate_actor_input,
     validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
@@ -46,6 +47,7 @@ pub struct CommandService<
     env_provider: E,
     sig_verifier: SV,
     require_local_env_proof: bool,
+    required_completion_suite: Option<RequiredCompletionSuite>,
 }
 
 impl<S, C, R, H, V>
@@ -190,7 +192,16 @@ where
             env_provider,
             sig_verifier,
             require_local_env_proof,
+            required_completion_suite: None,
         }
+    }
+
+    pub fn with_required_completion_suite(
+        mut self,
+        suite: Option<RequiredCompletionSuite>,
+    ) -> Self {
+        self.required_completion_suite = suite;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -422,19 +433,24 @@ where
             MAX_PROOF_OUTPUT_BYTES,
         );
         // Probe workspace git state & environment strictly outside `.arlog/lock` after command exits cleanly.
-        let (bound_git_state, env_fingerprint) = if matches!(&exec_res, Ok(res) if !res.timed_out) {
+        let (bound_git_state, env_fingerprint, cmd_blake3) = if matches!(&exec_res, Ok(res) if !res.timed_out)
+        {
             let post_git_state = self.workspace_state.capture_workspace_state()?;
             let mut env_fp = self.env_provider.capture_environment();
             if let Some(ref mut fp) = env_fp {
                 sanitize_env_fingerprint(fp, &self.redactor);
                 fp.validate()?;
             }
+            let cmd_hash = self
+                .hasher
+                .compute_bytes_hash(&canonical_proof_cmd_bytes(program, args));
             (
                 Some(reconcile_proof_git_state(pre_git_state, post_git_state)),
                 env_fp,
+                cmd_hash,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let cmd_display = self.format_proof_cmd(program, args);
 
@@ -465,6 +481,9 @@ where
                         output_blake3,
                         git_state: bound_git_state,
                         env_fingerprint,
+                        env_scrubbed: res.env_scrubbed,
+                        env_passed_keys: res.env_passed_keys,
+                        cmd_blake3,
                     };
                     self.sign_and_persist(tx, &mut state, VERIFIER_ACTOR, None, detail, "run_proof")
                 }
@@ -788,6 +807,7 @@ where
                     hasher: &self.hasher,
                     sig_verifier: &self.sig_verifier,
                     registry: registry.as_ref(),
+                    required_completion_suite: self.required_completion_suite.as_ref(),
                 };
                 validate_completion_evidence(tx, &state, task, ev, &check_ctx)?;
             }
@@ -2095,6 +2115,7 @@ struct CompletionCheckContext<'a, H, SV> {
     hasher: &'a H,
     sig_verifier: &'a SV,
     registry: Option<&'a MachineRegistry>,
+    required_completion_suite: Option<&'a RequiredCompletionSuite>,
 }
 
 fn validate_remote_clean_git_requirement(
@@ -2212,7 +2233,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
     task: &str,
     seq: u64,
     ctx: &CompletionCheckContext<'_, H, SV>,
-) -> Result<(), ArlogError> {
+) -> Result<Option<String>, ArlogError> {
     let referenced = tx
         .read_event(seq)?
         .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
@@ -2228,6 +2249,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
         verified_by_os,
         git_state,
         env_fingerprint,
+        cmd_blake3,
         ..
     } = &referenced.detail
     else {
@@ -2305,7 +2327,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
         }
     }
 
-    Ok(())
+    Ok(cmd_blake3.clone())
 }
 
 fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifier>(
@@ -2318,7 +2340,7 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
     evidence.validate_bounds(task)?;
     match evidence {
         CompletionEvidence::Proof { seq } => {
-            validate_single_green_proof(tx, task, *seq, ctx)?;
+            let cmd_hash = validate_single_green_proof(tx, task, *seq, ctx)?;
             let is_latest = state
                 .tasks
                 .get(task)
@@ -2329,6 +2351,17 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
                     task: task.to_owned(),
                     reason: "proof is stale or superseded by a newer proof for this task",
                 });
+            }
+            if let Some(suite) = ctx.required_completion_suite {
+                let missing =
+                    evaluate_required_suite_coverage(suite, &[cmd_hash.as_deref()], ctx.hasher);
+                if !missing.is_empty() {
+                    return Err(ArlogError::RequiredSuiteIncomplete {
+                        task: task.to_owned(),
+                        required_suite: suite.name.clone(),
+                        missing_steps: missing,
+                    });
+                }
             }
             Ok(())
         }
@@ -2343,6 +2376,7 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
                 });
             }
             let last_failed_seq = task_record.and_then(|record| record.last_failed_proof_seq);
+            let mut cmd_hashes: Vec<Option<String>> = Vec::with_capacity(seqs.len());
             for &seq in seqs {
                 if let Some(fail_seq) = last_failed_seq
                     && seq <= fail_seq
@@ -2352,7 +2386,19 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
                         reason: "proof in proof_set predates a failed proof for this task",
                     });
                 }
-                validate_single_green_proof(tx, task, seq, ctx)?;
+                cmd_hashes.push(validate_single_green_proof(tx, task, seq, ctx)?);
+            }
+            if let Some(suite) = ctx.required_completion_suite {
+                let hash_refs: Vec<Option<&str>> =
+                    cmd_hashes.iter().map(Option::as_deref).collect();
+                let missing = evaluate_required_suite_coverage(suite, &hash_refs, ctx.hasher);
+                if !missing.is_empty() {
+                    return Err(ArlogError::RequiredSuiteIncomplete {
+                        task: task.to_owned(),
+                        required_suite: suite.name.clone(),
+                        missing_steps: missing,
+                    });
+                }
             }
             Ok(())
         }

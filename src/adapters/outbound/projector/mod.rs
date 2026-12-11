@@ -43,6 +43,7 @@ pub enum MarkdownProofMode {
 pub struct TextProjector {
     display_tz_offset_secs: i32,
     local_env: Option<EnvFingerprint>,
+    required_completion_suite: Option<String>,
 }
 
 impl TextProjector {
@@ -50,6 +51,7 @@ impl TextProjector {
         Self {
             display_tz_offset_secs: 0,
             local_env: None,
+            required_completion_suite: None,
         }
     }
 
@@ -57,6 +59,7 @@ impl TextProjector {
         Self {
             display_tz_offset_secs: offset_secs,
             local_env: None,
+            required_completion_suite: None,
         }
     }
 
@@ -65,8 +68,17 @@ impl TextProjector {
         self
     }
 
+    pub fn with_required_completion_suite(mut self, suite: Option<String>) -> Self {
+        self.required_completion_suite = suite;
+        self
+    }
+
     pub fn local_env(&self) -> Option<&EnvFingerprint> {
         self.local_env.as_ref()
+    }
+
+    pub fn required_completion_suite(&self) -> Option<&str> {
+        self.required_completion_suite.as_deref()
     }
 
     pub const fn tz_offset_secs(&self) -> i32 {
@@ -351,6 +363,7 @@ impl Projector for TextProjector {
             delta,
             self.display_tz_offset_secs,
             self.local_env.as_ref(),
+            self.required_completion_suite.as_deref(),
         )
     }
 
@@ -360,7 +373,13 @@ impl Projector for TextProjector {
         task: &str,
         max_bytes: usize,
     ) -> Result<String, ArlogError> {
-        task_handoff::render_task_handoff(state, task, max_bytes, self.local_env.as_ref())
+        task_handoff::render_task_handoff(
+            state,
+            task,
+            max_bytes,
+            self.local_env.as_ref(),
+            self.required_completion_suite.as_deref(),
+        )
     }
 
     fn to_dashboard(&self, state: &SessionState) -> String {

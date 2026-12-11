@@ -83,4 +83,8 @@ impl Hasher for Blake3Hasher {
         let expected = self.compute_digest(event)?;
         Ok(expected == parsed)
     }
+
+    fn compute_bytes_hash(&self, data: &[u8]) -> Option<String> {
+        Some(blake3::hash(data).to_hex().as_str().to_owned())
+    }
 }

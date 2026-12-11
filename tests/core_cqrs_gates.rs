@@ -479,6 +479,8 @@ fn new_rig() -> TestRig {
             duration_ms: 5,
             output_bytes: 2,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         },
     )));
 
@@ -579,6 +581,8 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             duration_ms: 10,
             output_bytes: 6,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let red_ev = rig
         .cmd
@@ -614,6 +618,8 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             duration_ms: 12,
             output_bytes: 2,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let green_ev = rig
         .cmd
@@ -649,6 +655,8 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             duration_ms: 8,
             output_bytes: 10,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let _newer_red = rig
         .cmd
@@ -684,6 +692,8 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
             duration_ms: 9,
             output_bytes: 5,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let fresh_green = rig
         .cmd
@@ -1037,6 +1047,9 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::ProofFailed,
@@ -1103,6 +1116,8 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             duration_ms: 15,
             output_bytes: 11,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let red = rig
         .cmd
@@ -1129,6 +1144,8 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             duration_ms: 20,
             output_bytes: 8,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     let green = rig
         .cmd
@@ -1154,6 +1171,8 @@ fn o5_lock_free_run_proof_red_green_and_sandbox_failure_auditing() {
             duration_ms: 60_000,
             output_bytes: 21,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         }));
     assert!(matches!(
         rig.cmd.run_proof("main", "bug-1", "cargo", &["test"]),
@@ -1567,6 +1586,8 @@ fn rt_high1_oversized_raw_input_rejected_before_redaction() {
             duration_ms: 5,
             output_bytes: 2,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         },
     )));
     let cmd = CommandService::new(
@@ -1798,6 +1819,8 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
             duration_ms: ms,
             output_bytes: 2,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         })
     };
     let red_res = |ms: u64| {
@@ -1809,6 +1832,8 @@ fn o2_proof_set_cqrs_anti_stale_and_suite_fail_fast() {
             duration_ms: ms,
             output_bytes: 6,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         })
     };
 

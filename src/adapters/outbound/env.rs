@@ -11,28 +11,10 @@ use std::os::unix::process::CommandExt;
 
 use crate::core::domain::{
     ENV_PROBE_TIMEOUT_SECS, EnvFingerprint, MAX_ENV_PROBE_STDOUT_BYTES, MAX_ENV_TOOLCHAIN_BYTES,
-    is_bidi_char,
+    ProofEnvPolicy, is_bidi_char,
 };
 use crate::core::ports::EnvironmentProvider;
-
-const ENV_PROBE_SAFE_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "XDG_CONFIG_HOME",
-    "RUSTUP_HOME",
-    "CARGO_HOME",
-    "RUSTUP_TOOLCHAIN",
-    "GOPATH",
-    "GOROOT",
-    "VIRTUAL_ENV",
-];
+use crate::error::ArlogError;
 
 const READ_CHUNK_BYTES: usize = 1_024;
 const POLL_INTERVAL_MS: u64 = 10;
@@ -43,6 +25,7 @@ const READER_DRAIN_TIMEOUT_MS: u64 = 200;
 pub struct OsEnvironmentProvider {
     workspace_root: PathBuf,
     probe_timeout_secs: u64,
+    proof_env: ProofEnvPolicy,
     cached: OnceLock<EnvFingerprint>,
 }
 
@@ -51,6 +34,7 @@ impl OsEnvironmentProvider {
         Self {
             workspace_root: workspace_root.into(),
             probe_timeout_secs: ENV_PROBE_TIMEOUT_SECS,
+            proof_env: ProofEnvPolicy::default(),
             cached: OnceLock::new(),
         }
     }
@@ -60,10 +44,20 @@ impl OsEnvironmentProvider {
         self
     }
 
+    pub fn with_proof_env(mut self, policy: ProofEnvPolicy) -> Result<Self, ArlogError> {
+        policy.validate()?;
+        self.proof_env = policy;
+        Ok(self)
+    }
+
     pub fn capture_fresh(&self) -> EnvFingerprint {
         let os = std::env::consts::OS.to_owned();
         let arch = std::env::consts::ARCH.to_owned();
-        let toolchain = probe_workspace_toolchain(&self.workspace_root, self.probe_timeout_secs);
+        let toolchain = probe_workspace_toolchain(
+            &self.workspace_root,
+            self.probe_timeout_secs,
+            &self.proof_env,
+        );
         let mut candidate = EnvFingerprint {
             os: os.clone(),
             arch: arch.clone(),
@@ -92,21 +86,55 @@ fn is_regular_non_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-fn probe_workspace_toolchain(workspace_root: &Path, timeout_secs: u64) -> Option<String> {
+fn probe_workspace_toolchain(
+    workspace_root: &Path,
+    timeout_secs: u64,
+    proof_env: &ProofEnvPolicy,
+) -> Option<String> {
     if is_regular_non_symlink(&workspace_root.join("Cargo.toml")) {
-        return probe_command_first_line(workspace_root, "rustc", &["--version"], timeout_secs)
-            .or_else(|| {
-                probe_command_first_line(workspace_root, "cargo", &["--version"], timeout_secs)
-            });
+        return probe_command_first_line_with_env(
+            workspace_root,
+            "rustc",
+            &["--version"],
+            timeout_secs,
+            proof_env,
+        )
+        .or_else(|| {
+            probe_command_first_line_with_env(
+                workspace_root,
+                "cargo",
+                &["--version"],
+                timeout_secs,
+                proof_env,
+            )
+        });
     }
     if is_regular_non_symlink(&workspace_root.join("go.mod")) {
-        return probe_command_first_line(workspace_root, "go", &["version"], timeout_secs);
+        return probe_command_first_line_with_env(
+            workspace_root,
+            "go",
+            &["version"],
+            timeout_secs,
+            proof_env,
+        );
     }
     if is_regular_non_symlink(&workspace_root.join("package.json")) {
-        return probe_command_first_line(workspace_root, "node", &["--version"], timeout_secs);
+        return probe_command_first_line_with_env(
+            workspace_root,
+            "node",
+            &["--version"],
+            timeout_secs,
+            proof_env,
+        );
     }
     if is_regular_non_symlink(&workspace_root.join("pyproject.toml")) {
-        return probe_command_first_line(workspace_root, "python3", &["--version"], timeout_secs);
+        return probe_command_first_line_with_env(
+            workspace_root,
+            "python3",
+            &["--version"],
+            timeout_secs,
+            proof_env,
+        );
     }
     None
 }
@@ -121,21 +149,39 @@ pub fn probe_command_first_line(
     args: &[&str],
     timeout_secs: u64,
 ) -> Option<String> {
+    probe_command_first_line_with_env(
+        workspace_root,
+        program,
+        args,
+        timeout_secs,
+        &ProofEnvPolicy::default(),
+    )
+}
+
+pub fn probe_command_first_line_with_env(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    proof_env: &ProofEnvPolicy,
+) -> Option<String> {
+    if proof_env.validate().is_err() {
+        return None;
+    }
+    let resolved_env = proof_env.resolve_allowed_env(
+        std::env::vars_os().filter_map(|(k, v)| k.into_string().ok().map(|key| (key, v))),
+        cfg!(windows),
+    );
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(workspace_root)
         .env_clear()
+        .envs(resolved_env.pairs)
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-
-    for key in ENV_PROBE_SAFE_VARS {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
 
     #[cfg(unix)]
     {

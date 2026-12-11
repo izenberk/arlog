@@ -76,6 +76,9 @@ fn o1_event_jsonl_round_trip_all_variants() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
         EventDetail::StateUpdate {
             task: "Fix Redis Timeout".to_owned(),
@@ -316,6 +319,9 @@ fn o4_bounds_and_schema_version_enforcement() {
         output_blake3: None,
         git_state: None,
         env_fingerprint: None,
+        env_scrubbed: None,
+        env_passed_keys: Vec::new(),
+        cmd_blake3: None,
     };
     assert!(exact_snippet.validate().is_ok());
 
@@ -331,6 +337,9 @@ fn o4_bounds_and_schema_version_enforcement() {
         output_blake3: None,
         git_state: None,
         env_fingerprint: None,
+        env_scrubbed: None,
+        env_passed_keys: Vec::new(),
+        cmd_blake3: None,
     };
     assert!(matches!(
         oversize_snippet.validate(),
@@ -833,6 +842,8 @@ impl ProofRunner for MockRunner {
             duration_ms: 1,
             output_bytes: 2,
             output_blake3: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
         })
     }
 }
@@ -1332,6 +1343,9 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     };
     state.apply_event(&red_ev);
@@ -1361,6 +1375,9 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             output_blake3: None,
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         },
     };
     state.apply_event(&green_ev);
@@ -1664,6 +1681,9 @@ fn o1_v1_proof_hash_compat_and_proof_set_validation() {
             output_blake3: Some(bad_hex.to_owned()),
             git_state: None,
             env_fingerprint: None,
+            env_scrubbed: None,
+            env_passed_keys: Vec::new(),
+            cmd_blake3: None,
         };
         assert!(matches!(
             bad_proof.validate(),

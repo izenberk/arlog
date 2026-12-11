@@ -158,6 +158,17 @@ pub const RELAY_REQ_SIG_DOMAIN: &[u8] = b"arlog-relay-req-v2.1\0";
 pub const ROOT_TOKEN_PREFIX_RAW: &str = "arlog-root-v2:";
 pub const ROOT_TOKEN_PREFIX_PASSPHRASE: &str = "arlog-root-v2p:";
 
+pub const MAX_PROOF_ENV_PASSTHROUGH: usize = 64;
+pub const MAX_PROOF_ENV_EXTRA_DENY: usize = 64;
+pub const MAX_PROOF_ENV_KEY_BYTES: usize = 128;
+pub const MIN_PROOF_ENV_DENY_LITERAL_BYTES: usize = 2;
+pub const MAX_PROOF_ENV_PASSED_KEYS: usize = 128;
+pub const MAX_PROOF_ENV_PASSED_KEYS_BYTES: usize = 2_048;
+pub const PROOF_ENV_SCRUB_RED_HINT: &str = "Env scrubbing active; add required variable names to .arlog/config.json -> proof_env.passthrough";
+pub const PROOF_CMD_HASH_DOMAIN: &[u8] = b"arlog-proof-cmd-v2.2\0";
+pub const MAX_REQUIRED_SUITE_MISSING_REPORTED: usize = 16;
+pub const MAX_MISSING_STEP_DISPLAY_BYTES: usize = 256;
+
 pub fn validate_relay_timeout_secs(secs: u64) -> Result<(), ArlogError> {
     if (1..=MAX_RELAY_TIMEOUT_SECS).contains(&secs) {
         Ok(())

@@ -1056,9 +1056,13 @@ fn o7_v2_1_version_caps_cli_validation_and_zero_new_crates() {
     let tmp = TempDir::new().unwrap();
     let ks = tmp.path().join("ks");
 
-    // 1. Version is 2.1.0
+    // 1. Version matches Cargo.toml package version
     let ver = assert_ok(&run_arlog(tmp.path(), &ks, &["--version"]), "version");
-    assert!(ver.contains("2.1.0"), "expected 2.1.0, got: {ver}");
+    assert!(
+        ver.contains(env!("CARGO_PKG_VERSION")),
+        "expected {}, got: {ver}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     // 2. Embedded skill & CLI reference strictly within byte caps and mention v2.1 relay/watch
     let skill_text = assert_ok(
@@ -1071,7 +1075,7 @@ fn o7_v2_1_version_caps_cli_validation_and_zero_new_crates() {
         skill_text.len(),
         MAX_EMBEDDED_CORE_SKILL_BYTES
     );
-    assert!(skill_text.contains("v2.1"));
+    assert!(skill_text.contains("v2."));
     assert!(skill_text.contains("serve"));
 
     let cli_ref = assert_ok(

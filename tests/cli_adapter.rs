@@ -586,7 +586,12 @@ fn rt_high1_prove_red_with_broken_pipe_still_exits_3() {
         &mut err_buf,
     );
     assert_eq!(code, EXIT_INTEGRITY);
-    assert!(err_buf.is_empty());
+    let err_str = String::from_utf8_lossy(&err_buf);
+    assert!(
+        !err_str.contains("Broken pipe") && !err_str.contains("error:"),
+        "BrokenPipe must not emit an error on stderr: {err_str}"
+    );
+    assert!(err_str.starts_with("hint: "));
 
     // With --allow-red + BrokenPipe -> exit 0
     let mut sink2 = BrokenPipeAfterLines {
@@ -611,7 +616,12 @@ fn rt_high1_prove_red_with_broken_pipe_still_exits_3() {
         &mut err_buf2,
     );
     assert_eq!(code2, EXIT_OK);
-    assert!(err_buf2.is_empty());
+    let err_str2 = String::from_utf8_lossy(&err_buf2);
+    assert!(
+        !err_str2.contains("Broken pipe") && !err_str2.contains("error:"),
+        "BrokenPipe must not emit an error on stderr: {err_str2}"
+    );
+    assert!(err_str2.starts_with("hint: "));
 }
 
 /// RT-HIGH-2: `status --handoff` (default `--tail 10`) on a halted, mid-log-corrupted branch

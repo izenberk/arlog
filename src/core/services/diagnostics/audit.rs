@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::core::domain::{
-    AUDIT_HIGH_RETRY_THRESHOLD, AttestationStatus, CompletionEvidence,
+    AUDIT_HIGH_RETRY_THRESHOLD, AttestationStatus, AuthorityTier, CompletionEvidence,
     DEFAULT_AUDIT_DIGEST_MAX_CHARS, EnvFingerprint, Event, EventDetail, GitStateBinding,
     MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
-    MachineRegistry, ProofStage, SecurityViolation, SessionState, TaskRecord, TaskStatus,
-    VERIFIER_ACTOR, truncate_utf8_summary, validate_identifier,
+    MachineRegistry, ProofStage, RequiredCompletionSuite, SecurityViolation, SessionState,
+    TaskRecord, TaskStatus, VERIFIER_ACTOR, evaluate_required_suite_coverage,
+    truncate_utf8_summary, validate_identifier,
 };
 use crate::core::ports::{Hasher, NoopSignatureVerifier, SignatureVerifier};
 use crate::core::services::replay::verify_event_chain;
@@ -63,6 +64,8 @@ pub enum RiskFlagCode {
     FailedProofUnrecovered,
     HighRetryLoop,
     CrossEnvProofMismatch,
+    MissingRequiredSuiteProof,
+    ProofEnvUnscrubbed,
     ProofDirtyTree,
     ProofNonGit,
     StaleOpenTask,
@@ -180,6 +183,29 @@ pub fn build_audit_digest_with_context<H: Hasher, V: SignatureVerifier>(
     local_env: Option<&EnvFingerprint>,
     req: &AuditDigestRequest,
 ) -> Result<AuditDigestOutput, ArlogError> {
+    build_audit_digest_with_full_context(
+        state,
+        events,
+        hasher,
+        registry,
+        sig_verifier,
+        local_env,
+        None,
+        req,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    local_env: Option<&EnvFingerprint>,
+    required_suite: Option<&RequiredCompletionSuite>,
+    req: &AuditDigestRequest,
+) -> Result<AuditDigestOutput, ArlogError> {
     if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&req.max_chars) {
         return Err(ArlogError::InvalidInput {
             field: "max_chars",
@@ -249,6 +275,19 @@ pub fn build_audit_digest_with_context<H: Hasher, V: SignatureVerifier>(
     );
     collect_gate_and_security_flags(state, &scoped, req.task.as_deref(), &mut flags);
     collect_task_flags(state, events, req.task.as_deref(), &mut flags);
+    if let Some(suite) = required_suite {
+        collect_required_suite_flags(
+            state,
+            events,
+            hasher,
+            registry,
+            sig_verifier,
+            suite,
+            req.task.as_deref(),
+            req.since_seq,
+            &mut flags,
+        );
+    }
     collect_identity_flags(&scoped, &mut flags);
 
     let attestation_ok = !flags
@@ -492,6 +531,7 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
             verified_by_os,
             git_state,
             env_fingerprint,
+            env_scrubbed,
             ..
         } = &ev.detail
         else {
@@ -512,6 +552,16 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
                 &mut grouped,
                 RiskSeverity::Critical,
                 RiskFlagCode::UnverifiedProof,
+                task,
+                ev.seq,
+            );
+        }
+
+        if *env_scrubbed == Some(false) {
+            record_grouped(
+                &mut grouped,
+                RiskSeverity::Medium,
+                RiskFlagCode::ProofEnvUnscrubbed,
                 task,
                 ev.seq,
             );
@@ -608,6 +658,7 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
             RiskFlagCode::UnverifiedProof => "proof not verified by OS",
             RiskFlagCode::ProofMutatedWorkspace => "workspace mutated during proof execution",
             RiskFlagCode::ProofDigestTruncated => "git working-tree digest hit resource cap",
+            RiskFlagCode::ProofEnvUnscrubbed => "proof ran with unscrubbed env (mode=inherit)",
             RiskFlagCode::ProofDirtyTree => "proof ran on dirty git working tree",
             RiskFlagCode::ProofNonGit => "proof ran outside a git repository",
             RiskFlagCode::SupersededProofRisk => {
@@ -734,6 +785,125 @@ fn collect_gate_and_security_flags(
                 task: None,
                 seq: Some(latest_seq),
                 detail: format!("{violation:?}: {count} recorded (latest #{latest_seq})"),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_required_suite_flags<H: Hasher, V: SignatureVerifier>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    suite: &RequiredCompletionSuite,
+    task_filter: Option<&str>,
+    since_seq: Option<u64>,
+    flags: &mut Vec<AuditRiskFlag>,
+) {
+    let event_by_seq: BTreeMap<u64, &Event> = events.iter().map(|ev| (ev.seq, ev)).collect();
+
+    let is_event_attested = |ev: &Event| -> bool {
+        if registry.is_some() || ev.machine_id.is_some() || ev.attestation.is_some() {
+            registry.is_some_and(|reg| {
+                matches!(
+                    sig_verifier.verify_event_attestation(ev, reg),
+                    Ok(AttestationStatus::Verified { .. })
+                )
+            })
+        } else {
+            true
+        }
+    };
+
+    for (name, rec) in &state.tasks {
+        if task_filter.is_some_and(|t| name != t) || rec.status != TaskStatus::Completed {
+            continue;
+        }
+        if since_seq.is_some_and(|min_seq| rec.last_updated_seq <= min_seq) {
+            continue;
+        }
+
+        let cited_seqs: Vec<u64> = match &rec.completion_evidence {
+            Some(CompletionEvidence::HumanWaiver { decision_seq }) => {
+                let waiver_valid = state.decisions.get(decision_seq).is_some_and(|dec| {
+                    dec.authority_tier == AuthorityTier::HumanCli
+                        && dec.is_proof_waiver
+                        && dec.superseded_by.is_none()
+                        && dec.task.as_deref() == Some(name.as_str())
+                }) && event_by_seq.get(decision_seq).is_some_and(|ev| {
+                    ev.validate_envelope().is_ok()
+                        && hasher.verify_event_hash(ev).is_ok_and(|ok| ok)
+                        && is_event_attested(ev)
+                        && matches!(
+                            &ev.detail,
+                            EventDetail::HumanDecision {
+                                authority_tier: AuthorityTier::HumanCli,
+                                is_proof_waiver: true,
+                                task: Some(dec_task),
+                                ..
+                            } if dec_task == name
+                        )
+                });
+                if waiver_valid {
+                    continue;
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+            Some(CompletionEvidence::Proof { seq }) => vec![*seq],
+            Some(CompletionEvidence::ProofSet { seqs }) => seqs.clone(),
+        };
+
+        let mut cmd_hashes: Vec<Option<&str>> = Vec::with_capacity(cited_seqs.len());
+        for seq in cited_seqs {
+            let Some(&ev) = event_by_seq.get(&seq) else {
+                continue;
+            };
+            if let EventDetail::Proof {
+                task,
+                exit_code: 0,
+                stage: ProofStage::Green,
+                verified_by_os: true,
+                git_state,
+                cmd_blake3,
+                ..
+            } = &ev.detail
+                && task == name
+                && !matches!(
+                    git_state,
+                    Some(GitStateBinding::Git {
+                        mutated_during_proof: true,
+                        ..
+                    }) | Some(GitStateBinding::Git {
+                        digest_truncated: true,
+                        ..
+                    })
+                )
+                && ev.validate_envelope().is_ok()
+                && hasher.verify_event_hash(ev).is_ok_and(|ok| ok)
+                && is_event_attested(ev)
+            {
+                cmd_hashes.push(cmd_blake3.as_deref());
+            }
+        }
+
+        let missing = evaluate_required_suite_coverage(suite, &cmd_hashes, hasher);
+        if !missing.is_empty() {
+            let raw = format!(
+                "completed without required suite `{}` coverage (missing {} step(s): {})",
+                suite.name,
+                missing.len(),
+                missing.join(", ")
+            );
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Medium,
+                code: RiskFlagCode::MissingRequiredSuiteProof,
+                task: Some(name.clone()),
+                seq: Some(rec.last_updated_seq),
+                detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                    .unwrap_or_else(|| "missing required suite proof coverage".to_owned()),
             });
         }
     }

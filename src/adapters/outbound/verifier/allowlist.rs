@@ -2,6 +2,7 @@ use zeroize::Zeroizing;
 
 use crate::core::domain::{
     AllowlistRule, Config, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS,
+    allowlist_rule_permits_command,
 };
 use crate::core::ports::Redactor;
 use crate::error::ArlogError;
@@ -22,28 +23,6 @@ pub(crate) fn validate_allowlist(
         ..Config::default()
     };
     config.validate()?;
-
-    for rule in &config.allowlist {
-        for prefix in &rule.allowed_arg_prefixes {
-            let mut has_token = false;
-            for token in prefix.split_whitespace() {
-                has_token = true;
-                if token == "*" {
-                    return Err(ArlogError::InvalidInput {
-                        field: "allowlist",
-                        reason: "wildcard '*' is forbidden in allowed_arg_prefixes",
-                    });
-                }
-            }
-            if !has_token {
-                return Err(ArlogError::InvalidInput {
-                    field: "allowlist",
-                    reason: "arg prefix must contain at least one non-whitespace token",
-                });
-            }
-        }
-    }
-
     Ok(config.allowlist)
 }
 
@@ -123,38 +102,14 @@ pub(crate) fn match_allowlist<'a>(
     redacted_cmd_display: &str,
 ) -> Result<&'a AllowlistRule, ArlogError> {
     for rule in allowlist {
-        if rule.program != program {
-            continue;
-        }
-        if rule.allowed_arg_prefixes.is_empty() {
-            if args.is_empty() {
-                return Ok(rule);
-            }
-            continue;
-        }
-        for prefix in &rule.allowed_arg_prefixes {
-            if prefix_matches_args(prefix, args) {
-                return Ok(rule);
-            }
+        if allowlist_rule_permits_command(rule, program, args) {
+            return Ok(rule);
         }
     }
 
     Err(ArlogError::AllowlistDenied {
         cmd: redacted_cmd_display.to_owned(),
     })
-}
-
-fn prefix_matches_args(prefix: &str, args: &[&str]) -> bool {
-    let mut idx = 0usize;
-    for token in prefix.split_whitespace() {
-        match args.get(idx) {
-            Some(arg) if *arg == token => {
-                idx = idx.saturating_add(1);
-            }
-            _ => return false,
-        }
-    }
-    idx > 0
 }
 
 pub(crate) fn format_redacted_cmd_display<R: Redactor>(
