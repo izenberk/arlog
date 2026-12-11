@@ -658,8 +658,51 @@ Orchestrator (Human / Master Agent)
 
 ### 14.3 ระยะที่ 2 — `v2.0`: Cross-Machine MCP Server/Client & Multi-Machine Sync
 
+> **[SHIPPED — `v2.0.0` (`docs/adr/0008-v2-cross-machine-architecture.md`) & `v2.1.0` (`docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md`)]**
+> Cross-Machine Identity/Ed25519 Attestation, `EnvFingerprint`, E2EE `ARLOGBN2` Bundles, Immutable Auto-Fork Reconciliation, Daemonless Git Orphan-Ref Sync (`v2.0.0`) และ Zero-Knowledge Live Sync Relay (`arlog serve`) + Foreground Watcher (`arlog sync watch`) (`v2.1.0`) ถูกส่งมอบครบถ้วนโดย **ไม่เพิ่ม Async Runtime (`tokio`)** และคง `arlog mcp` ให้เป็น Offline-Only 100%
+
 เมื่อสัญญา Orchestration และ Context Packet ใน `v1.3` เสถียรแล้ว จึงขยายสู่การทำงานข้ามเครื่อง (ทั้งกรณีนักพัฒนาสลับเครื่องทำงาน และกรณี Master Agent บนเครื่องหนึ่งสั่งงาน Worker Agents บนอีกเครื่องหนึ่ง) โดยต้องยึดหลักประกันความปลอดภัยและความถูกต้องของหลักฐานเดิมไว้อย่างเคร่งครัด:
 
 * **Proof & Git Locality Boundary (ข้อจำกัดสำคัญ):** `arlog_run_proof` (`verified_by_os = true`) และ `GitStateBinding` (`HEAD` + BLAKE3 Working-Tree Digest) ต้องรันบนเครื่องที่มีซอร์สโค้ดและ Git Working Tree จริงเท่านั้น ดังนั้นสถาปัตยกรรม Cross-Machine MCP ต้องแยก **Local Verifier/Workspace Client** ออกจาก **Central/Peer Ledger Server** พร้อมกลไก **Cryptographic Client Attestation / Signed Proof Envelope** แทนการยอมรับผล Proof แบบลอยๆ ผ่านเครือข่าย
 * **Isolated Network Adapter (คง Hexagonal Purity & ADR-002):** เพิ่ม Async Transport (`tokio` + Streamable HTTP / gRPC / mTLS ตาม ADR เฉพาะของ `v2.0`) เฉพาะใน Inbound/Outbound Adapter Layer โดยไม่รั่วไหลเข้า `src/core/` และยังคงโหมด Local Stdio/CLI ทำงานแบบ Offline-First ได้ 100%
 * **Branch-Scoped Multi-Machine Sync & Auth Tiers:** ป้องกันการชนกันของ Linear BLAKE3 Hash Chain (`prev_hash` → `seq`) ด้วยโมเดล Branch-per-Machine / Explicit Sync-or-Single-Writer Lease ที่ชัดเจน ควบคู่กับ Role-Scoped Auth Tokens (แยกสิทธิ์ Read-Only Auditor, Tier-1 Worker Agent และ Tier-2 Human Operator) และการเข้ารหัส Zero-Knowledge / E2EE สำหรับ Payload ที่ส่งออกนอกเครื่อง
+
+---
+
+## 15\. การยกระดับ Proof Security & Verification Integrity (`v2.2.0` — Shipped)
+
+`v2.2.0` (Slices 30–31, **Zero New Crates** — สอดคล้อง ADR-001 และ ADR-0009) เพิ่มมาตรการป้องกันระดับระบบ 2 ชั้นสำหรับ Machine-Local `.arlog/config.json` (ไม่ถูก sync ข้ามเครื่อง) พร้อมคงความเข้ากันได้ของห่วงโซ่ BLAKE3 สำหรับ Ledger `v1.0–v2.1` แบบ 100% ผ่านฟิลด์แบบ Additive (`#[serde(default, skip_serializing_if = ...)]`)
+
+### 15.1 Configurable Proof Environment Scrubbing (`proof_env` — Slice 30)
+
+ปิดช่องทางที่ความลับใน Shell ของเครื่อง Host (เช่น `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, `ARLOG_PASSPHRASE`) ถูกส่งต่อเข้า Child Process ของ `arlog_run_proof` / `arlog_run_proof_suite` / `arlog prove` หรือ Toolchain Probe (`OsEnvironmentProvider`) แล้วรั่วลง `Proof.output_snippet`:
+
+* **Machine-Local Config (`.arlog/config.json` -> `proof_env`, `#[serde(deny_unknown_fields)]`):**
+  * `mode`: `"scrub"` *(default)* หรือ `"inherit"` (escape hatch สำหรับ Legacy Repo — บันทึก `env_scrubbed: false`, ละเว้น `env_passed_keys` เพื่อไม่ให้ชื่อตัวแปรบน Host รั่วลง Ledger, และแจ้งเตือน `PROOF_ENV_UNSCRUBBED` ระดับ `MEDIUM` ใน `arlog_get_audit_digest`)
+  * `passthrough`: รายชื่อตัวแปร exact ASCII (`<= 64` รายการ, `<= 128 B` ต่อชื่อ) ที่อนุญาตเพิ่มเติมเหนือ Safe Baseline; `arlog init --preset <rust|go|node|python>` เติมตัวแปรเฉพาะ Stack ให้อัตโนมัติ (`rust`: `CARGO_TARGET_DIR`, `RUSTUP_TOOLCHAIN`, `SCCACHE_DIR`; `go`: `GOCACHE`, `GONOSUMDB`, `GOPROXY`, `GOROOT`; `node`: `NODE_ENV`, `NPM_CONFIG_CACHE`, `NVM_DIR`, `PNPM_HOME`; `python`: `PIP_CACHE_DIR`, `PYTHONPATH`, `UV_CACHE_DIR`)
+  * `extra_deny`: รายชื่อ exact หรือ Wildcard เดี่ยวต้น/ท้าย (`AWS_*`, `*_SECRET` ที่ยาวอย่างน้อย 2 ตัวอักษร, `<= 64` รายการ) เพื่อตัดตัวแปรออกทั้งในโหมด `scrub` และ `inherit`
+* **Backward-Compatible Safe Baseline (25 ตัวแปร + Windows Roots):** คงตัวแปรเดิมทั้ง 22 ตัว (`PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `TEMP`, `TMP`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `NO_COLOR`, `CI`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOMODCACHE`, `VIRTUAL_ENV`, `NODE_PATH`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) บวก `LC_CTYPE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` (และ `USERPROFILE`, `SYSTEMROOT` บน Windows) เพื่อไม่ให้โปรเจกต์ที่อัปเกรดจาก `v1.x–v2.1` พังโดยไม่คาดคิด
+* **Non-Bypassable Hard Deny Floor:** บล็อกแบบ Case-Insensitive เสมอทั้งโหมด `scrub` และ `inherit` (และปฏิเสธ Fail-Fast ตอนโหลด Config หากใส่ใน `passthrough`): `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `CDPATH`, `ARLOG_PASSPHRASE` พร้อมตัด Non-UTF-8 Keys แบบ Fail-Closed ที่ขอบ OS Adapter
+* **Hexagonal Boundary & Provenance:**
+  * `src/core/domain/policy.rs` (Zero OS deps): นิยาม `ProofEnvPolicy`, `ProofEnvMode`, และ `resolve_allowed_env<V>` (Generic เหนือ Value เพื่อส่งผ่าน `OsString` ที่ขอบ OS โดยไม่เสียค่า Non-UTF-8)
+  * `OsProofVerifier` และ `OsEnvironmentProvider` ใช้ Policy ชุดเดียวกัน (พร้อม `LC_ALL=C`/`LANG=C` สำหรับ Probe) เพื่อไม่ให้ Toolchain ที่ Fingerprint กับ Toolchain ที่รัน Proof จริงคลาดเคลื่อนกัน
+  * บันทึกเฉพาะชื่อคีย์ที่ส่งผ่านลง `EventDetail::Proof` (`env_scrubbed: Option<bool>`, `env_passed_keys: Vec<String>` เรียงลำดับ/ไม่ซ้ำ, `<= 128` คีย์ / `<= 2,048 B` รวม, เฉพาะเมื่อ `env_scrubbed == Some(true)`) — **ห้าม**เก็บค่า (Values) ลง Ledger เด็ดขาด
+  * แสดง `env_scrubbed`, `env_passed_keys` และ Ephemeral `hint` (เมื่อ `RED` + `scrub`) ผ่าน `arlog_run_proof`, `arlog_run_proof_suite`, `arlog_get_proof_detail` และ `arlog prove` stderr โดยไม่แก้ไข `output_snippet` ที่บันทึกใน Ledger
+
+### 15.2 Required Suite Completion Gate (`required_completion_suite` — Slice 31)
+
+ป้องกัน AI Agent ทำ Reward Hacking ตอนปิด Task เป็น `COMPLETED` ทั้งแบบ Cherry-Picking คำสั่งเบา (เช่น ส่งแค่ `cargo check`) และแบบ Fail-Fast Partial Suite (ส่งเฉพาะ Step 1 ที่ผ่านหลัง Step 2 พัง):
+
+* **Config & Fail-Fast Validation (`.arlog/config.json`):**
+  * ฟิลด์ `required_completion_suite: Option<String>` (ค่าเริ่มต้น `null` สำหรับ `arlog init` ทั่วไปและ Config เดิม; `arlog init --preset <rust|go|node|python>` ตั้งเป็น `"default"` ให้ตรงกับ Starter Suite ของ Preset)
+  * ตอนโหลดหรือแก้ Config (`Config::validate` / `arlog allowlist add|remove`) ตรวจสอบแบบ Fail-Fast (Exit Code `2`) ว่า Suite เป้าหมายมีอยู่จริง มีอย่างน้อย 1 Step และทุก Step ผ่าน Shared Pure Allowlist Matcher (`allowlist_permits_command`, ห้าม Wildcard `*` หรือ Blank Prefix)
+* **Canonical Command Identity (`cmd_blake3`) & Order-Independent Coverage:**
+  * แทนที่จะเทียบจาก Display String `cmd` ที่ถูก Redact/ตัดทอนที่ 256 B ระบบคำนวณ BLAKE3 ผ่าน `Hasher::compute_bytes_hash` เหนือ Byte Encoding แบบ Domain-Separated & Length-Prefixed (`arlog-proof-cmd-v2.2\0 || lp(program) || len(args) || lp(arg)*`) แล้วบันทึกเป็นฟิลด์ Additive `EventDetail::Proof.cmd_blake3: Option<String>` (64-char lowercase hex)
+  * ลำดับความสำคัญที่ Write Time (`CommandService::validate_completion_evidence`):
+    1. **Tier-2 Human Proof Waiver** (`arlog decide --task <T> --waive-proof ...`) ชนะเสมอ (ใช้กับ Docs-Only / Exception Slices)
+    2. **`required_completion_suite`:** ทุก Distinct Step ใน Suite ต้องถูกครอบคลุมด้วย OS-Verified `GREEN` Proof ที่ไม่ Stale, อยู่หลัง `last_failed_proof_seq`, และตรงกับ `GitStateBinding` ปัจจุบัน (Clean หรือ Dirty ชุดเดียวกัน) ไม่ว่าจะรันผ่าน `arlog_run_proof_suite` หรือรันแยกทีละคำสั่งสลับลำดับ (Suite ที่มี 1 Step ยอมรับ `CompletionEvidence::Proof` เดี่ยว; Proof เก่า `v1.0–v2.1` ที่ไม่มี `cmd_blake3` จะ Fail Closed ที่ Write Time)
+  * หากขาด Step ใด → ปฏิเสธการเขียนด้วย Domain Error `REQUIRED_SUITE_INCOMPLETE` (CLI Exit `1` / MCP JSON Error ที่มี `required_suite`, `missing_steps` จำกัด `<= 16` รายการ, และ `remediation`)
+* **Replay Purity, Cross-Machine Audit & Agent Visibility:**
+  * `arlog verify` และ `arlog replay` **ไม่**อ้างอิง `required_completion_suite` เพื่อคง Deterministic Replay จาก `events.jsonl` 100%
+  * `arlog_get_audit_digest` ตรวจสอบความครบถ้วนของ `COMPLETED` Tasks ในช่วง Scoped (`task`, `since_seq`) พร้อมตรวจ Envelope, BLAKE3, Ed25519 Attestation, `git_state` (ไม่ Mutated/Truncated) และความถูกต้องของ Waiver (ไม่ถูก `arlog revoke`) หากไม่ครอบคลุมจะออก Advisory Risk Flag `MISSING_REQUIRED_SUITE_PROOF` (`MEDIUM`)
+  * `arlog_get_state` (Branch Handoff, Task Handoff `512..=8,192 B`, และ JSON `TaskContextPacket`) แสดง `completion_gate.required_suite` แบบ Query-Time Projection จาก Config ท้องถิ่น (ไม่เก็บใน `SessionState`) เพื่อให้ Agent เห็นเงื่อนไขตั้งแต่วินาทีแรกของ Session
