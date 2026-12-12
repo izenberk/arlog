@@ -18,6 +18,10 @@ fn arlog_bin() -> &'static str {
 
 fn git_cmd(ws: &Path, args: &[&str]) {
     let out = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .args(args)
         .current_dir(ws)
         .output()
