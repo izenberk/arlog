@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::core::domain::{
     CompletionEvidence, EnvFingerprint, Event, EventDetail, PendingHumanGate, RecordedDecision,
-    SaeRateWindow, SecurityViolation, SessionState, TaskRecord,
+    SaeRateWindow, SecurityViolation, SessionState, TaskRecord, UNTRUSTED_DATA_YAML_COMMENT,
 };
 
 use super::sanitize::{sanitize_single_line, yaml_quote};
@@ -29,6 +29,7 @@ pub(crate) fn render_compact_handoff(
     required_completion_suite: Option<&str>,
 ) -> String {
     let mut out = String::with_capacity(2048);
+    out.push_str(UNTRUSTED_DATA_YAML_COMMENT);
 
     // Tier 0: Mandatory Header (never evicted, strictly bounded < 2.5 KB)
     append_header(&mut out, state, required_completion_suite);

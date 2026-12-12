@@ -1,15 +1,10 @@
+use crate::core::domain::is_invisible_spoof_char;
+
 pub const TRUNCATION_SUFFIX: &str = "... [truncated]";
 
 #[inline]
 fn is_bidi_or_bom(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    is_invisible_spoof_char(ch)
 }
 
 #[inline]

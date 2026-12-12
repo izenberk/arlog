@@ -5,20 +5,27 @@ pub mod sync_transport;
 
 pub use sync_transport::{GitRefSyncTransport, redact_credentials_in_text, redact_remote_url};
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::core::domain::{
-    GIT_PROBE_TIMEOUT_SECS, GitStateBinding, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES,
-    UntrackedPolicy, is_lowercase_hex,
+    GIT_PROBE_TIMEOUT_SECS, GitStateBinding, MAX_GIT_HASH_FILES, MAX_GIT_STDERR_BYTES,
+    MAX_GIT_STDOUT_BYTES, MAX_GIT_SUBMODULES, UntrackedPolicy, is_lowercase_hex,
 };
 use crate::core::ports::WorkspaceStateProvider;
 use crate::error::ArlogError;
 
-use digest::{DigestCaps, compute_working_tree_digest};
+use digest::{DigestCaps, DigestInputs, compute_working_tree_digest};
 use porcelain::{has_staged_changes, parse_porcelain_v1_z};
 use process::{GitRunError, run_git_bounded};
 
 const MAX_GIT_DIR_WALK_DEPTH: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct LiveWorkspaceAudit {
+    pub git_state: GitStateBinding,
+    pub external_symlinks: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GitWorkspaceStateProvider {
@@ -26,6 +33,7 @@ pub struct GitWorkspaceStateProvider {
     untracked_policy: UntrackedPolicy,
     git_bin: String,
     probe_timeout_secs: u64,
+    extra_watched_paths: Vec<String>,
     caps: DigestCaps,
 }
 
@@ -36,8 +44,14 @@ impl GitWorkspaceStateProvider {
             untracked_policy,
             git_bin: "git".to_owned(),
             probe_timeout_secs: GIT_PROBE_TIMEOUT_SECS,
+            extra_watched_paths: Vec::new(),
             caps: DigestCaps::default(),
         }
+    }
+
+    pub fn with_extra_watched_paths(mut self, paths: Vec<String>) -> Self {
+        self.extra_watched_paths = paths;
+        self
     }
 
     pub fn with_git_bin(mut self, git_bin: impl Into<String>) -> Self {
@@ -172,12 +186,185 @@ impl GitWorkspaceStateProvider {
             ),
         })
     }
-}
+    fn run_git_in(
+        &self,
+        dir: &Path,
+        args: &[&str],
+    ) -> Result<process::GitCommandOutput, GitRunError> {
+        run_git_bounded(
+            &self.git_bin,
+            dir,
+            args,
+            self.probe_timeout_secs,
+            MAX_GIT_STDOUT_BYTES,
+            MAX_GIT_STDERR_BYTES,
+        )
+    }
 
-impl WorkspaceStateProvider for GitWorkspaceStateProvider {
-    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
+    fn probe_submodules(
+        &self,
+        git_toplevel: &Path,
+        entries: &[porcelain::PorcelainEntry],
+    ) -> Result<(Vec<String>, bool), ArlogError> {
+        let has_gitmodules = std::fs::symlink_metadata(git_toplevel.join(".gitmodules")).is_ok();
+        let has_dir_entry = !has_gitmodules
+            && entries.iter().any(|e| {
+                std::str::from_utf8(&e.path)
+                    .ok()
+                    .and_then(|s| std::fs::symlink_metadata(git_toplevel.join(s)).ok())
+                    .is_some_and(|m| m.file_type().is_dir())
+            });
+        if !has_gitmodules && !has_dir_entry {
+            return Ok((Vec::new(), false));
+        }
+
+        let out = self
+            .run_git(&["submodule", "status", "--recursive"])
+            .map_err(git_err_to_unavailable)?;
+        if out.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(ArlogError::WorkspaceStateUnavailable {
+                reason: format!(
+                    "git submodule status failed (exit {}): {}",
+                    out.exit_code,
+                    stderr.trim()
+                ),
+            });
+        }
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut raw_lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        raw_lines.sort();
+        let mut truncated = raw_lines.len() > MAX_GIT_SUBMODULES;
+        if truncated {
+            raw_lines.truncate(MAX_GIT_SUBMODULES);
+        }
+
+        let canonical_toplevel =
+            std::fs::canonicalize(git_toplevel).unwrap_or_else(|_| git_toplevel.to_path_buf());
+        let mut enriched = Vec::with_capacity(raw_lines.len());
+        for line in raw_lines {
+            let mut full_entry = line.clone();
+            if let Some(sub_rel) = parse_submodule_status_path(&line) {
+                let sub_path = git_toplevel.join(sub_rel);
+                if let Ok(canon_sub) = std::fs::canonicalize(&sub_path)
+                    && canon_sub.starts_with(&canonical_toplevel)
+                    && canon_sub.is_dir()
+                {
+                    let untracked_flag = match self.untracked_policy {
+                        UntrackedPolicy::IncludeContent | UntrackedPolicy::NamesOnly => {
+                            "--untracked-files=all"
+                        }
+                        UntrackedPolicy::Ignore => "--untracked-files=no",
+                    };
+                    let sub_status = self
+                        .run_git_in(
+                            &canon_sub,
+                            &["status", "--porcelain=v1", "-z", untracked_flag],
+                        )
+                        .map_err(git_err_to_unavailable)?;
+                    if sub_status.exit_code != 0 {
+                        let stderr = String::from_utf8_lossy(&sub_status.stderr);
+                        return Err(ArlogError::WorkspaceStateUnavailable {
+                            reason: format!(
+                                "submodule `{sub_rel}` git status failed (exit {}): {}",
+                                sub_status.exit_code,
+                                stderr.trim()
+                            ),
+                        });
+                    }
+                    if !sub_status.stdout.is_empty() {
+                        let sub_entries = parse_porcelain_v1_z(&sub_status.stdout)?;
+                        let sub_staged = if has_staged_changes(&sub_entries) {
+                            let st = self
+                                .run_git_in(&canon_sub, &["diff", "--cached", "--raw", "-z"])
+                                .map_err(git_err_to_unavailable)?;
+                            if st.exit_code == 0 {
+                                st.stdout
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let sub_digest = compute_working_tree_digest(&DigestInputs {
+                            git_toplevel: &canon_sub,
+                            head_sha: None,
+                            untracked_policy: self.untracked_policy,
+                            staged_raw: &sub_staged,
+                            entries: &sub_entries,
+                            tracked_symlinks: &[],
+                            tracked_symlinks_truncated: false,
+                            submodule_lines: &[],
+                            submodules_truncated: false,
+                            extra_watched_paths: &[],
+                            caps: self.caps,
+                        })?;
+                        if sub_digest.truncated {
+                            truncated = true;
+                        }
+                        full_entry.push_str(" dirty:");
+                        full_entry.push_str(&sub_digest.digest);
+                    }
+                }
+            }
+            enriched.push(full_entry);
+        }
+
+        Ok((enriched, truncated))
+    }
+
+    fn collect_tracked_symlinks(&self) -> Result<(Vec<String>, bool), ArlogError> {
+        let ls = self
+            .run_git(&["ls-files", "--stage", "-z"])
+            .map_err(git_err_to_unavailable)?;
+        if ls.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&ls.stderr);
+            return Err(ArlogError::WorkspaceStateUnavailable {
+                reason: format!(
+                    "git ls-files failed (exit {}): {}",
+                    ls.exit_code,
+                    stderr.trim()
+                ),
+            });
+        }
+        let mut symlinks: BTreeSet<String> = BTreeSet::new();
+        let mut truncated = false;
+        for rec in ls.stdout.split(|&b| b == 0) {
+            if !rec.starts_with(b"120000 ") {
+                continue;
+            }
+            let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let Some(path_bytes) = rec.get(tab_pos.saturating_add(1)..) else {
+                continue;
+            };
+            let Ok(rel_str) = std::str::from_utf8(path_bytes) else {
+                continue;
+            };
+            if rel_str.is_empty() || rel_str.contains("..") {
+                continue;
+            }
+            if symlinks.len() >= MAX_GIT_HASH_FILES {
+                truncated = true;
+                break;
+            }
+            symlinks.insert(rel_str.to_owned());
+        }
+        Ok((symlinks.into_iter().collect(), truncated))
+    }
+
+    pub fn capture_live_workspace_audit(&self) -> Result<LiveWorkspaceAudit, ArlogError> {
         let Some(git_toplevel) = self.resolve_toplevel()? else {
-            return Ok(GitStateBinding::NotAGitRepo);
+            return Ok(LiveWorkspaceAudit {
+                git_state: GitStateBinding::NotAGitRepo,
+                external_symlinks: Vec::new(),
+            });
         };
 
         let head_sha = self.resolve_head_sha()?;
@@ -225,23 +412,58 @@ impl WorkspaceStateProvider for GitWorkspaceStateProvider {
             Vec::new()
         };
 
-        let (working_tree_digest, digest_truncated) = compute_working_tree_digest(
-            &git_toplevel,
-            head_sha.as_deref(),
-            self.untracked_policy,
-            &staged_raw,
-            &entries,
-            self.caps,
-        )?;
+        let (tracked_symlinks, tracked_symlinks_truncated) = self.collect_tracked_symlinks()?;
+        let (submodule_lines, submodules_truncated) =
+            self.probe_submodules(&git_toplevel, &entries)?;
 
-        Ok(GitStateBinding::Git {
-            head_sha,
-            is_dirty,
-            working_tree_digest,
+        let digest_res = compute_working_tree_digest(&DigestInputs {
+            git_toplevel: &git_toplevel,
+            head_sha: head_sha.as_deref(),
             untracked_policy: self.untracked_policy,
-            digest_truncated,
-            mutated_during_proof: false,
+            staged_raw: &staged_raw,
+            entries: &entries,
+            tracked_symlinks: &tracked_symlinks,
+            tracked_symlinks_truncated,
+            submodule_lines: &submodule_lines,
+            submodules_truncated,
+            extra_watched_paths: &self.extra_watched_paths,
+            caps: self.caps,
+        })?;
+
+        Ok(LiveWorkspaceAudit {
+            git_state: GitStateBinding::Git {
+                head_sha,
+                is_dirty,
+                working_tree_digest: digest_res.digest,
+                untracked_policy: self.untracked_policy,
+                digest_truncated: digest_res.truncated,
+                mutated_during_proof: false,
+            },
+            external_symlinks: digest_res.external_symlinks,
         })
+    }
+}
+
+impl WorkspaceStateProvider for GitWorkspaceStateProvider {
+    fn capture_workspace_state(&self) -> Result<GitStateBinding, ArlogError> {
+        self.capture_live_workspace_audit().map(|a| a.git_state)
+    }
+}
+
+fn parse_submodule_status_path(line: &str) -> Option<&str> {
+    // `git submodule status` format: "<prefix-char><sha> <path>[ (<describe>)]"
+    let after_prefix = line.get(1..)?;
+    let space_pos = after_prefix.find(' ')?;
+    let rest = after_prefix.get(space_pos.saturating_add(1)..)?;
+    let path = match rest.rfind(" (") {
+        Some(idx) => rest.get(..idx)?,
+        None => rest,
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.starts_with('/') {
+        None
+    } else {
+        Some(trimmed)
     }
 }
 

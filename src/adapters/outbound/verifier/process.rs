@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::core::domain::{ProofEnvPolicy, ProofExecutionResult};
+use crate::core::domain::{ProofEnvPolicy, ProofExecutionResult, ProofSandboxConfig};
 use crate::core::ports::Redactor;
 use crate::error::ArlogError;
 
@@ -115,6 +115,10 @@ impl ProcessGroupGuard {
             {
                 let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             }
+            // Fallback direct kill in case the child changed its own PGID before exit.
+            if !self.reaped {
+                let _ = self.child.kill();
+            }
         }
         #[cfg(not(unix))]
         {
@@ -160,6 +164,7 @@ pub(crate) struct SandboxExecSpec<'a> {
     pub max_output_bytes: usize,
     pub green_output_max_bytes: Option<usize>,
     pub proof_env: &'a ProofEnvPolicy,
+    pub proof_sandbox: Option<&'a ProofSandboxConfig>,
 }
 
 pub(crate) fn run_sandboxed<R: Redactor>(
@@ -185,9 +190,16 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
     // Scope `Command` so parent write pipe handles drop immediately after `spawn()`.
     let child = {
-        let mut cmd = Command::new(spec.program);
-        cmd.args(spec.args)
-            .current_dir(spec.workspace_root)
+        let mut cmd = if let Some(sandbox) = spec.proof_sandbox {
+            let mut c = Command::new(&sandbox.program);
+            c.args(&sandbox.args).arg(spec.program).args(spec.args);
+            c
+        } else {
+            let mut c = Command::new(spec.program);
+            c.args(spec.args);
+            c
+        };
+        cmd.current_dir(spec.workspace_root)
             .env_clear()
             .envs(resolved_env.pairs)
             .stdin(Stdio::null())
@@ -202,7 +214,11 @@ pub(crate) fn run_sandboxed<R: Redactor>(
         cmd.spawn()
             .map_err(|err| ArlogError::ProofExecutionFailed {
                 cmd: spec.cmd_display.to_owned(),
-                reason: err.to_string(),
+                reason: if spec.proof_sandbox.is_some() {
+                    format!("sandbox wrapper spawn failed (fail-closed): {err}")
+                } else {
+                    err.to_string()
+                },
             })?
     };
 

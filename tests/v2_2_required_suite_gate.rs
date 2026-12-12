@@ -35,7 +35,8 @@ fn current_exe_str() -> String {
 
 fn write_config(ws: &Path, cfg: &Config) {
     let bytes = serde_json::to_vec_pretty(cfg).expect("serialize config");
-    fs::write(ws.join(".arlog").join("config.json"), bytes).expect("write config.json");
+    fs::write(ws.join(".arlog").join("config.json"), &bytes).expect("write config.json");
+    let _ = arlog::adapters::outbound::policy_seal::try_auto_seal_workspace_policy(ws, &bytes);
 }
 
 fn init_workspace(ws: &Path) {
@@ -534,7 +535,11 @@ fn oracle_8_v2_2_release_version_skill_caps_and_mcp_instructions() {
         .expect("run --version");
     assert!(ver_out.status.success());
     let ver = String::from_utf8_lossy(&ver_out.stdout);
-    assert!(ver.contains("2.2.0"), "expected arlog 2.2.0, got: {ver}");
+    assert!(
+        ver.contains(env!("CARGO_PKG_VERSION")),
+        "expected arlog {}, got: {ver}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let skill_out = Command::new(arlog_bin())
         .args(["skill", "print"])
@@ -543,7 +548,7 @@ fn oracle_8_v2_2_release_version_skill_caps_and_mcp_instructions() {
     assert!(skill_out.status.success());
     let skill_text = String::from_utf8_lossy(&skill_out.stdout);
     assert!(skill_text.len() <= MAX_EMBEDDED_CORE_SKILL_BYTES);
-    assert!(skill_text.contains("v2.2"));
+    assert!(skill_text.contains("v2.3"));
     assert!(skill_text.contains("completion_gate.required_suite"));
     assert!(skill_text.contains("REQUIRED_SUITE_INCOMPLETE"));
 

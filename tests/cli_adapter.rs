@@ -19,6 +19,11 @@ use serde_json::Value;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+fn reseal_if_sealed(ws: &Path) {
+    let raw = fs::read(ws.join(".arlog").join("config.json")).expect("read config.json");
+    let _ = arlog::adapters::outbound::policy_seal::try_auto_seal_workspace_policy(ws, &raw);
+}
+
 fn exec_cli(cwd: &Path, args: &[&str]) -> (u8, String, String) {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push("arlog");
@@ -190,6 +195,7 @@ fn o3_prove_allowlist_green_red_and_allow_red_exit_codes() {
         timeout_secs: Some(10),
     });
     rt.store.save_config(&cfg).unwrap();
+    reseal_if_sealed(dir.path());
 
     // 1. Passing proof -> GREEN -> exit 0
     let (code, stdout, stderr) = exec_cli(dir.path(), &["prove", "--task", "t1", "--", "true"]);
@@ -570,6 +576,7 @@ fn rt_high1_prove_red_with_broken_pipe_still_exits_3() {
         timeout_secs: Some(10),
     });
     rt.store.save_config(&cfg).unwrap();
+    reseal_if_sealed(dir.path());
 
     // Closed stdout sink on first write
     let mut sink = BrokenPipeAfterLines {
@@ -992,6 +999,7 @@ fn o9_display_tz_config_flag_hot_reload_and_utc_storage() {
     let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
     cfg["display_tz"] = Value::String("+07:00".to_owned());
     fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    reseal_if_sealed(dir.path());
 
     // Text views show +07:00
     let (code, tail_out, err) = exec_cli(dir.path(), &["tail", "-n", "5"]);
@@ -1032,6 +1040,7 @@ fn o9_display_tz_config_flag_hot_reload_and_utc_storage() {
     assert_eq!(rt.projector.tz_offset_secs(), 7 * 3_600);
     cfg["display_tz"] = Value::String("+09:00".to_owned());
     fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    reseal_if_sealed(dir.path());
     assert!(rt.reload_config_if_changed().unwrap());
     assert_eq!(rt.projector.tz_offset_secs(), 9 * 3_600);
     let ho_reloaded = rt.query.get_handoff("main", 5).unwrap();
@@ -1043,6 +1052,7 @@ fn o9_display_tz_config_flag_hot_reload_and_utc_storage() {
     // Invalid `display_tz` in config.json fails closed on reload
     cfg["display_tz"] = Value::String("Asia/Bangkok".to_owned());
     fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    reseal_if_sealed(dir.path());
     assert!(rt.reload_config_if_changed().is_err());
 }
 
@@ -1241,6 +1251,7 @@ fn o5_cli_prove_suite_and_report_flags() {
         });
         let _ = ok_args;
         fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+        reseal_if_sealed(dir.path());
 
         // 1. Passing suite exits 0 and records 2 OS-verified Proof events
         let (code, out, err) = exec_cli(

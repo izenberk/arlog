@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
+use crate::adapters::outbound::policy_seal::try_auto_seal_workspace_policy;
 use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
     AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, MAX_TAIL_TYPE_FILTERS,
@@ -22,6 +23,7 @@ use super::args::{
     ReplayArgs, ReportArgs, RevokeArgs, SessionArgs, SessionCommand, StatusArgs, TailArgs,
     UnhaltArgs,
 };
+use super::policy::read_validated_config_bytes;
 use super::workspace::{
     WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
 };
@@ -53,13 +55,14 @@ fn writeln_out<W: Write>(stdout: &mut W, line: &str) -> Result<WriteStatus, Arlo
     write_out(stdout, &buf)
 }
 
-pub(crate) fn handle_init<WOut: Write>(
+pub(crate) fn handle_init<WOut: Write, WErr: Write>(
     args: InitArgs,
     cwd: &Path,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
     tz_flag: Option<&str>,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
     if branch_override.is_some() {
         return Err(ArlogError::InvalidInput {
@@ -100,6 +103,12 @@ pub(crate) fn handle_init<WOut: Write>(
     let hasher = Arc::new(Blake3Hasher);
     let store = FileStore::new(target_root, hasher, clock);
     store.init_with_config(&initial_config)?;
+
+    let config_path = store.arlog_dir().join("config.json");
+    let raw_cfg = read_validated_config_bytes(&config_path)?;
+    if let (_, Some(warn)) = try_auto_seal_workspace_policy(target_root, &raw_cfg)? {
+        let _ = writeln!(stderr, "{warn}");
+    }
 
     let mcp_note = if let Some(doc) = prepared_mcp {
         let mcp_path = write_mcp_json_atomic(target_root, &doc)?;
@@ -238,6 +247,7 @@ pub(crate) fn handle_prove<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
+    rt.ensure_policy_seal_valid()?;
     let branch = rt.resolve_branch(branch_override)?;
 
     if let Some(suite_name) = args.suite.as_deref() {

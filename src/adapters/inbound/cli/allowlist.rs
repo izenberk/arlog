@@ -1,18 +1,21 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 
+use crate::adapters::outbound::policy_seal::try_auto_seal_workspace_policy;
 use crate::core::domain::AllowlistRule;
 use crate::error::ArlogError;
 
 use super::EXIT_OK;
 use super::args::{AllowlistAddArgs, AllowlistArgs, AllowlistCommand, AllowlistRemoveArgs};
+use super::policy::read_validated_config_bytes;
 use super::workspace::WorkspaceRuntime;
 
-pub(crate) fn handle_allowlist<WOut: Write>(
+pub(crate) fn handle_allowlist<WOut: Write, WErr: Write>(
     args: AllowlistArgs,
     rt: &WorkspaceRuntime,
     branch_override: Option<&str>,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
     if branch_override.is_some() {
         return Err(ArlogError::InvalidInput {
@@ -23,8 +26,8 @@ pub(crate) fn handle_allowlist<WOut: Write>(
 
     match args.command {
         AllowlistCommand::List { json } => handle_list(rt, json, stdout),
-        AllowlistCommand::Add(add_args) => handle_add(add_args, rt, stdout),
-        AllowlistCommand::Remove(remove_args) => handle_remove(remove_args, rt, stdout),
+        AllowlistCommand::Add(add_args) => handle_add(add_args, rt, stdout, stderr),
+        AllowlistCommand::Remove(remove_args) => handle_remove(remove_args, rt, stdout, stderr),
     }
 }
 
@@ -71,11 +74,13 @@ fn handle_list<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_add<WOut: Write>(
+fn handle_add<WOut: Write, WErr: Write>(
     args: AllowlistAddArgs,
     rt: &WorkspaceRuntime,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
+    rt.ensure_policy_seal_valid()?;
     if args.prefix.is_empty() && !args.allow_any_args {
         return Err(ArlogError::InvalidInput {
             field: "prefix",
@@ -113,6 +118,12 @@ fn handle_add<WOut: Write>(
         }
     })?;
 
+    let config_path = rt.store.arlog_dir().join("config.json");
+    let raw_cfg = read_validated_config_bytes(&config_path)?;
+    if let (_, Some(warn)) = try_auto_seal_workspace_policy(&rt.root, &raw_cfg)? {
+        let _ = writeln!(stderr, "{warn}");
+    }
+
     let verb = if replaced { "Updated" } else { "Added" };
     let prefixes_desc = if rule.allowed_arg_prefixes.is_empty() {
         "(any args)".to_owned()
@@ -129,11 +140,13 @@ fn handle_add<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_remove<WOut: Write>(
+fn handle_remove<WOut: Write, WErr: Write>(
     args: AllowlistRemoveArgs,
     rt: &WorkspaceRuntime,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
+    rt.ensure_policy_seal_valid()?;
     let program = args.program;
     rt.store.update_config(|cfg| {
         let before = cfg.allowlist.len();
@@ -146,6 +159,12 @@ fn handle_remove<WOut: Write>(
         }
         Ok(())
     })?;
+
+    let config_path = rt.store.arlog_dir().join("config.json");
+    let raw_cfg = read_validated_config_bytes(&config_path)?;
+    if let (_, Some(warn)) = try_auto_seal_workspace_policy(&rt.root, &raw_cfg)? {
+        let _ = writeln!(stderr, "{warn}");
+    }
 
     writeln_checked(stdout, &format!("Removed allowlist rule for `{program}`"))?;
     Ok(EXIT_OK)

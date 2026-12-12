@@ -4,6 +4,7 @@ pub mod env;
 pub mod filestore;
 pub mod git;
 pub mod hasher;
+pub mod policy_seal;
 pub mod projector;
 pub mod redactor;
 pub mod relay;

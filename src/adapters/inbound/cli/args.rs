@@ -66,6 +66,8 @@ pub enum Command {
     Mcp(McpArgs),
     /// Manage proof execution allowlist rules in .arlog/config.json (Tier 2 HumanCli)
     Allowlist(AllowlistArgs),
+    /// Manage out-of-workspace Tier-2 policy seal for .arlog/config.json (Tier 2 HumanCli)
+    Policy(PolicyArgs),
     /// Manage ledger session rollover (Tier 2 HumanCli)
     Session(SessionArgs),
     /// Claim, release, or forcibly reclaim a task on the active branch (Tier 2 HumanCli)
@@ -972,4 +974,26 @@ pub struct ServeStatusArgs {
     /// Emit relay status as pretty JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Seal current .arlog/config.json digest into the out-of-workspace Tier-2 policy store
+    Seal {
+        /// Emit seal metadata as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect out-of-workspace policy seal status for .arlog/config.json
+    Status {
+        /// Emit policy seal status as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
 }

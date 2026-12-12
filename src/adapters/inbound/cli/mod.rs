@@ -2,6 +2,7 @@ mod allowlist;
 pub mod args;
 mod handlers;
 mod machine;
+mod policy;
 mod relay;
 pub mod skill;
 mod stats;
@@ -87,6 +88,15 @@ where
     let result = match cli.command {
         Command::Init(init_args) => handlers::handle_init(
             init_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+            stderr,
+        ),
+        Command::Policy(policy_args) => policy::handle_policy(
+            policy_args,
             cwd,
             workspace_override,
             branch_override,
@@ -192,11 +202,12 @@ where
                 Command::Revoke(a) => handlers::handle_revoke(a, &rt, branch_override, stdout),
                 Command::Unhalt(a) => handlers::handle_unhalt(a, &rt, branch_override, stdout),
                 Command::Allowlist(a) => {
-                    allowlist::handle_allowlist(a, &rt, branch_override, stdout)
+                    allowlist::handle_allowlist(a, &rt, branch_override, stdout, stderr)
                 }
                 Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
                 Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
                 Command::Init(_)
+                | Command::Policy(_)
                 | Command::Mcp(_)
                 | Command::Machine(_)
                 | Command::Key(_)
@@ -241,6 +252,7 @@ pub fn map_error_to_exit_code(err: &ArlogError) -> u8 {
         | ArlogError::CorruptLedger { .. }
         | ArlogError::BranchHalted { .. }
         | ArlogError::SignatureVerificationFailed { .. }
+        | ArlogError::ConfigSealMismatch { .. }
         | ArlogError::SyncCryptoError { .. } => EXIT_INTEGRITY,
         _ => EXIT_ERROR,
     }

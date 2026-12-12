@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "arlog"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "argon2",
  "base64",

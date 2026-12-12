@@ -1,10 +1,13 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::core::domain::{
-    MAX_GIT_HASH_FILE_BYTES, MAX_GIT_HASH_FILES, MAX_GIT_HASH_TOTAL_BYTES, UntrackedPolicy,
+    MAX_EXTRA_WATCHED_FILE_BYTES, MAX_EXTRA_WATCHED_TOTAL_BYTES, MAX_GIT_HASH_FILE_BYTES,
+    MAX_GIT_HASH_FILES, MAX_GIT_HASH_TOTAL_BYTES, MAX_GIT_SUBMODULES, MAX_SYMLINK_RESOLVE_DEPTH,
+    UntrackedPolicy,
 };
 use crate::error::ArlogError;
 
@@ -12,6 +15,7 @@ use super::porcelain::PorcelainEntry;
 
 const DOMAIN_TAG: &[u8] = b"arlog-git-tree-v1\0";
 const STREAM_CHUNK_BYTES: usize = 8_192;
+const MAX_REPORTED_EXTERNAL_SYMLINKS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DigestCaps {
@@ -30,18 +34,36 @@ impl Default for DigestCaps {
     }
 }
 
+pub(crate) struct WorkingTreeDigestResult {
+    pub digest: String,
+    pub truncated: bool,
+    pub external_symlinks: Vec<String>,
+}
+
+pub(crate) struct DigestInputs<'a> {
+    pub git_toplevel: &'a Path,
+    pub head_sha: Option<&'a str>,
+    pub untracked_policy: UntrackedPolicy,
+    pub staged_raw: &'a [u8],
+    pub entries: &'a [PorcelainEntry],
+    pub tracked_symlinks: &'a [String],
+    pub tracked_symlinks_truncated: bool,
+    pub submodule_lines: &'a [String],
+    pub submodules_truncated: bool,
+    pub extra_watched_paths: &'a [String],
+    pub caps: DigestCaps,
+}
+
 pub(crate) fn compute_working_tree_digest(
-    git_toplevel: &Path,
-    head_sha: Option<&str>,
-    untracked_policy: UntrackedPolicy,
-    staged_raw: &[u8],
-    entries: &[PorcelainEntry],
-    caps: DigestCaps,
-) -> Result<(String, bool), ArlogError> {
+    inputs: &DigestInputs<'_>,
+) -> Result<WorkingTreeDigestResult, ArlogError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_TAG);
 
-    match head_sha {
+    let canonical_toplevel =
+        fs::canonicalize(inputs.git_toplevel).unwrap_or_else(|_| inputs.git_toplevel.to_path_buf());
+
+    match inputs.head_sha {
         Some(sha) => {
             hasher.update(b"HEAD\0");
             hash_len_prefixed(&mut hasher, sha.as_bytes());
@@ -52,17 +74,19 @@ pub(crate) fn compute_working_tree_digest(
     }
 
     hasher.update(b"POLICY\0");
-    hasher.update(untracked_policy.as_str().as_bytes());
+    hasher.update(inputs.untracked_policy.as_str().as_bytes());
     hasher.update(b"\0");
 
     hasher.update(b"STAGED\0");
-    hash_len_prefixed(&mut hasher, staged_raw);
+    hash_len_prefixed(&mut hasher, inputs.staged_raw);
 
     let mut files_hashed: usize = 0;
     let mut total_bytes_hashed: usize = 0;
-    let mut digest_truncated = false;
+    let mut digest_truncated = inputs.submodules_truncated || inputs.tracked_symlinks_truncated;
+    let mut external_symlinks: BTreeSet<String> = BTreeSet::new();
+    let mut seen_porcelain_paths: BTreeSet<String> = BTreeSet::new();
 
-    for entry in entries {
+    for entry in inputs.entries {
         hasher.update(b"ENTRY\0");
         hasher.update(&[entry.x, entry.y]);
         hash_len_prefixed(&mut hasher, &entry.path);
@@ -71,17 +95,41 @@ pub(crate) fn compute_working_tree_digest(
             None => hash_len_prefixed(&mut hasher, &[]),
         }
 
-        if entry.is_untracked() && untracked_policy == UntrackedPolicy::NamesOnly {
-            hasher.update(b"UNTRACKED_NAME_ONLY\0");
-            continue;
-        }
         if entry.is_worktree_deleted() {
             hasher.update(b"DELETED\0");
             continue;
         }
 
         let rel_path = safe_relative_path(&entry.path)?;
-        let full_path = git_toplevel.join(&rel_path);
+        let display_rel = rel_path.to_string_lossy().into_owned();
+        seen_porcelain_paths.insert(display_rel.clone());
+        let full_path = inputs.git_toplevel.join(&rel_path);
+
+        if entry.is_untracked() && inputs.untracked_policy == UntrackedPolicy::NamesOnly {
+            // Still detect external/unsafe symlinks without hashing file content under NamesOnly.
+            if has_escaping_ancestor_symlink(inputs.git_toplevel, &rel_path, &canonical_toplevel) {
+                hasher.update(b"SYMLINK_EXTERNAL\0");
+                record_external_symlink(&mut external_symlinks, &display_rel);
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&full_path)
+                && meta.file_type().is_symlink()
+                && matches!(
+                    resolve_in_workspace_symlink(&full_path, &canonical_toplevel),
+                    SymlinkResolution::ExternalOrUnsafe
+                )
+            {
+                record_external_symlink(&mut external_symlinks, &display_rel);
+            }
+            hasher.update(b"UNTRACKED_NAME_ONLY\0");
+            continue;
+        }
+
+        if has_escaping_ancestor_symlink(inputs.git_toplevel, &rel_path, &canonical_toplevel) {
+            hasher.update(b"SYMLINK_EXTERNAL\0");
+            record_external_symlink(&mut external_symlinks, &display_rel);
+            continue;
+        }
 
         let lmeta = match fs::symlink_metadata(&full_path) {
             Ok(meta) => meta,
@@ -96,7 +144,7 @@ pub(crate) fn compute_working_tree_digest(
             }
         };
 
-        if files_hashed >= caps.max_files {
+        if files_hashed >= inputs.caps.max_files {
             digest_truncated = true;
             hasher.update(b"TRUNC_COUNT\0");
             continue;
@@ -105,29 +153,23 @@ pub(crate) fn compute_working_tree_digest(
 
         let ftype = lmeta.file_type();
         if ftype.is_symlink() {
-            let target =
-                fs::read_link(&full_path).map_err(|err| ArlogError::WorkspaceStateUnavailable {
-                    reason: format!("failed to read symlink target: {err}"),
-                })?;
-            let target_bytes = os_str_to_bytes(target.as_os_str());
-            let rem_total = caps.max_total_bytes.saturating_sub(total_bytes_hashed);
-            let allowed = caps.max_file_bytes.min(rem_total);
-            let to_hash = if target_bytes.len() > allowed {
-                digest_truncated = true;
-                target_bytes.get(..allowed).unwrap_or(&[])
-            } else {
-                target_bytes.as_slice()
-            };
-            total_bytes_hashed = total_bytes_hashed.saturating_add(to_hash.len());
-            hasher.update(b"SYMLINK\0");
-            hash_len_prefixed(&mut hasher, to_hash);
+            hash_symlink_entry(
+                &full_path,
+                &display_rel,
+                &canonical_toplevel,
+                &mut hasher,
+                inputs.caps,
+                &mut total_bytes_hashed,
+                &mut digest_truncated,
+                &mut external_symlinks,
+            )?;
         } else if ftype.is_dir() {
             hasher.update(b"DIR\0");
         } else if ftype.is_file() {
             hash_regular_file(
                 &full_path,
                 &mut hasher,
-                caps,
+                inputs.caps,
                 &mut total_bytes_hashed,
                 &mut digest_truncated,
             )?;
@@ -137,7 +179,306 @@ pub(crate) fn compute_working_tree_digest(
         }
     }
 
-    Ok((hasher.finalize().to_hex().to_string(), digest_truncated))
+    // Tracked clean symlinks (mode 120000) not already hashed via porcelain entries.
+    let mut emitted_tracked_header = false;
+    for rel_str in inputs.tracked_symlinks {
+        if seen_porcelain_paths.contains(rel_str) {
+            continue;
+        }
+        let rel_path = safe_relative_path(rel_str.as_bytes())?;
+        let full_path = inputs.git_toplevel.join(&rel_path);
+        if !emitted_tracked_header {
+            hasher.update(b"TRACKED_SYMLINKS\0");
+            emitted_tracked_header = true;
+        }
+        hash_len_prefixed(&mut hasher, rel_str.as_bytes());
+        if has_escaping_ancestor_symlink(inputs.git_toplevel, &rel_path, &canonical_toplevel) {
+            hasher.update(b"SYMLINK_EXTERNAL\0");
+            record_external_symlink(&mut external_symlinks, rel_str);
+            continue;
+        }
+        let lmeta = match fs::symlink_metadata(&full_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                hasher.update(b"VANISHED\0");
+                continue;
+            }
+            Err(err) => {
+                return Err(ArlogError::WorkspaceStateUnavailable {
+                    reason: format!("failed to stat tracked symlink `{rel_str}`: {err}"),
+                });
+            }
+        };
+        if files_hashed >= inputs.caps.max_files {
+            digest_truncated = true;
+            hasher.update(b"TRUNC_COUNT\0");
+            continue;
+        }
+        files_hashed = files_hashed.saturating_add(1);
+        if lmeta.file_type().is_symlink() {
+            hash_symlink_entry(
+                &full_path,
+                rel_str,
+                &canonical_toplevel,
+                &mut hasher,
+                inputs.caps,
+                &mut total_bytes_hashed,
+                &mut digest_truncated,
+                &mut external_symlinks,
+            )?;
+        } else {
+            hasher.update(b"NON_SYMLINK\0");
+        }
+    }
+
+    if !inputs.submodule_lines.is_empty() || inputs.submodules_truncated {
+        hasher.update(b"SUBMODULES\0");
+        for line in inputs.submodule_lines.iter().take(MAX_GIT_SUBMODULES) {
+            hash_len_prefixed(&mut hasher, line.as_bytes());
+        }
+        if inputs.submodules_truncated {
+            hasher.update(b"SUBMODULES_TRUNCATED\0");
+        }
+    }
+
+    if !inputs.extra_watched_paths.is_empty() {
+        let mut sorted: BTreeSet<&str> = BTreeSet::new();
+        for p in inputs.extra_watched_paths {
+            sorted.insert(p.as_str());
+        }
+        let extra_caps = DigestCaps {
+            max_files: sorted.len(),
+            max_file_bytes: MAX_EXTRA_WATCHED_FILE_BYTES,
+            max_total_bytes: MAX_EXTRA_WATCHED_TOTAL_BYTES,
+        };
+        let mut extra_total_bytes: usize = 0;
+
+        hasher.update(b"EXTRA_WATCHED\0");
+        for rel_str in sorted {
+            let rel_path = safe_relative_path(rel_str.as_bytes())?;
+            let full_path = inputs.git_toplevel.join(&rel_path);
+            hash_len_prefixed(&mut hasher, rel_str.as_bytes());
+
+            // Reject any intermediate symlinked parent escaping canonical_toplevel BEFORE
+            // touching `full_path` (blocks symlinked parent directory containment bypass).
+            if has_escaping_ancestor_symlink(inputs.git_toplevel, &rel_path, &canonical_toplevel) {
+                hasher.update(b"SYMLINK_EXTERNAL\0");
+                record_external_symlink(&mut external_symlinks, rel_str);
+                continue;
+            }
+
+            let lmeta = match fs::symlink_metadata(&full_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    hasher.update(b"EXTRA_ABSENT\0");
+                    continue;
+                }
+                Err(err) => {
+                    return Err(ArlogError::WorkspaceStateUnavailable {
+                        reason: format!("failed to stat extra watched path `{rel_str}`: {err}"),
+                    });
+                }
+            };
+
+            let ftype = lmeta.file_type();
+            if ftype.is_symlink() {
+                hash_symlink_entry(
+                    &full_path,
+                    rel_str,
+                    &canonical_toplevel,
+                    &mut hasher,
+                    extra_caps,
+                    &mut extra_total_bytes,
+                    &mut digest_truncated,
+                    &mut external_symlinks,
+                )?;
+            } else if ftype.is_file() {
+                // Final canonicalization check before opening to close any parent-swap race.
+                let Ok(canon_file) = fs::canonicalize(&full_path) else {
+                    hasher.update(b"SYMLINK_EXTERNAL\0");
+                    record_external_symlink(&mut external_symlinks, rel_str);
+                    continue;
+                };
+                if !canon_file.starts_with(&canonical_toplevel) {
+                    hasher.update(b"SYMLINK_EXTERNAL\0");
+                    record_external_symlink(&mut external_symlinks, rel_str);
+                    continue;
+                }
+                hasher.update(b"EXTRA_FILE\0");
+                hash_regular_file(
+                    &canon_file,
+                    &mut hasher,
+                    extra_caps,
+                    &mut extra_total_bytes,
+                    &mut digest_truncated,
+                )?;
+            } else if ftype.is_dir() {
+                hasher.update(b"EXTRA_DIR\0");
+            } else {
+                hasher.update(b"EXTRA_SPECIAL\0");
+            }
+        }
+    }
+
+    Ok(WorkingTreeDigestResult {
+        digest: hasher.finalize().to_hex().to_string(),
+        truncated: digest_truncated,
+        external_symlinks: external_symlinks
+            .into_iter()
+            .take(MAX_REPORTED_EXTERNAL_SYMLINKS)
+            .collect(),
+    })
+}
+
+fn record_external_symlink(set: &mut BTreeSet<String>, rel: &str) {
+    if set.len() < MAX_REPORTED_EXTERNAL_SYMLINKS {
+        set.insert(rel.to_owned());
+    }
+}
+
+/// Checks every ancestor directory component of `rel_path` under `git_toplevel` (strictly
+/// excluding the leaf component) to detect any symlink that escapes `canonical_toplevel` or
+/// cannot be safely canonicalized inside `canonical_toplevel`.
+fn has_escaping_ancestor_symlink(
+    git_toplevel: &Path,
+    rel_path: &Path,
+    canonical_toplevel: &Path,
+) -> bool {
+    let components: Vec<_> = rel_path.components().collect();
+    if components.len() <= 1 {
+        return false;
+    }
+    let mut cur = git_toplevel.to_path_buf();
+    for comp in components.iter().take(components.len().saturating_sub(1)) {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let Ok(canon) = fs::canonicalize(&cur) else {
+                        return true;
+                    };
+                    if !canon.starts_with(canonical_toplevel) {
+                        return true;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_symlink_entry(
+    full_path: &Path,
+    display_rel: &str,
+    canonical_toplevel: &Path,
+    hasher: &mut blake3::Hasher,
+    caps: DigestCaps,
+    total_bytes_hashed: &mut usize,
+    digest_truncated: &mut bool,
+    external_symlinks: &mut BTreeSet<String>,
+) -> Result<(), ArlogError> {
+    let target = fs::read_link(full_path).map_err(|err| ArlogError::WorkspaceStateUnavailable {
+        reason: format!("failed to read symlink target: {err}"),
+    })?;
+    let target_bytes = os_str_to_bytes(target.as_os_str());
+    let rem_total = caps.max_total_bytes.saturating_sub(*total_bytes_hashed);
+    let allowed = caps.max_file_bytes.min(rem_total);
+    let to_hash = if target_bytes.len() > allowed {
+        *digest_truncated = true;
+        target_bytes.get(..allowed).unwrap_or(&[])
+    } else {
+        target_bytes.as_slice()
+    };
+    *total_bytes_hashed = total_bytes_hashed.saturating_add(to_hash.len());
+    hasher.update(b"SYMLINK\0");
+    hash_len_prefixed(hasher, to_hash);
+
+    match resolve_in_workspace_symlink(full_path, canonical_toplevel) {
+        SymlinkResolution::InWorkspaceFile(resolved_target) => {
+            hasher.update(b"SYMLINK_TARGET\0");
+            hash_regular_file(
+                &resolved_target,
+                hasher,
+                caps,
+                total_bytes_hashed,
+                digest_truncated,
+            )?;
+        }
+        SymlinkResolution::InWorkspaceNonFile => {
+            hasher.update(b"SYMLINK_IN_WS_NON_FILE\0");
+        }
+        SymlinkResolution::ExternalOrUnsafe => {
+            hasher.update(b"SYMLINK_EXTERNAL\0");
+            record_external_symlink(external_symlinks, display_rel);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) enum SymlinkResolution {
+    InWorkspaceFile(PathBuf),
+    InWorkspaceNonFile,
+    ExternalOrUnsafe,
+}
+
+/// Resolves a symlink strictly within `canonical_toplevel` with a hard hop cap of
+/// `MAX_SYMLINK_RESOLVE_DEPTH` (`4`). Never opens or reads any file outside `canonical_toplevel`.
+/// Fails closed if any intermediate parent cannot be canonicalized inside `canonical_toplevel`.
+pub(crate) fn resolve_in_workspace_symlink(
+    link_path: &Path,
+    canonical_toplevel: &Path,
+) -> SymlinkResolution {
+    let mut current = link_path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_RESOLVE_DEPTH {
+        let Ok(raw_target) = fs::read_link(&current) else {
+            return SymlinkResolution::ExternalOrUnsafe;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            match current.parent() {
+                Some(parent) => parent.join(raw_target),
+                None => return SymlinkResolution::ExternalOrUnsafe,
+            }
+        };
+
+        // Fail closed if `next`'s parent cannot be canonicalized strictly inside `canonical_toplevel`.
+        let Some(parent) = next.parent() else {
+            return SymlinkResolution::ExternalOrUnsafe;
+        };
+        let Ok(canon_parent) = fs::canonicalize(parent) else {
+            return SymlinkResolution::ExternalOrUnsafe;
+        };
+        if !canon_parent.starts_with(canonical_toplevel) {
+            return SymlinkResolution::ExternalOrUnsafe;
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&next) else {
+            return SymlinkResolution::ExternalOrUnsafe;
+        };
+        if meta.file_type().is_symlink() {
+            current = next;
+            continue;
+        }
+
+        let Ok(canon_target) = fs::canonicalize(&next) else {
+            return SymlinkResolution::ExternalOrUnsafe;
+        };
+        if !canon_target.starts_with(canonical_toplevel) {
+            return SymlinkResolution::ExternalOrUnsafe;
+        }
+        return if meta.file_type().is_file() {
+            SymlinkResolution::InWorkspaceFile(canon_target)
+        } else {
+            SymlinkResolution::InWorkspaceNonFile
+        };
+    }
+
+    // Exceeded MAX_SYMLINK_RESOLVE_DEPTH (cyclic or excessively deep symlink chain).
+    SymlinkResolution::ExternalOrUnsafe
 }
 
 fn hash_regular_file(

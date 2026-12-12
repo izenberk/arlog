@@ -158,6 +158,9 @@ pub enum ArlogError {
     #[error("keystore security violation: {reason}")]
     KeystoreSecurityViolation { reason: String },
 
+    #[error("policy seal mismatch: {reason}")]
+    ConfigSealMismatch { reason: String },
+
     #[error("local machine identity is not initialized (run `arlog machine init`)")]
     MachineNotInitialized,
 

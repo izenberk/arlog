@@ -40,6 +40,7 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 "RUSTUP_TOOLCHAIN".to_owned(),
                 "SCCACHE_DIR".to_owned(),
             ];
+            cfg.denied_arg_patterns = vec!["--no-run".to_owned(), "--list".to_owned()];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![
@@ -95,6 +96,12 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 "NVM_DIR".to_owned(),
                 "PNPM_HOME".to_owned(),
             ];
+            cfg.denied_arg_patterns = vec![
+                "--listTests".to_owned(),
+                "--listTests=true".to_owned(),
+                "--passWithNoTests".to_owned(),
+                "--passWithNoTests=true".to_owned(),
+            ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {
@@ -115,6 +122,16 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 "GONOSUMDB".to_owned(),
                 "GOPROXY".to_owned(),
                 "GOROOT".to_owned(),
+            ];
+            cfg.denied_arg_patterns = vec![
+                "-run=^$".to_owned(),
+                "-run ^$".to_owned(),
+                "--run=^$".to_owned(),
+                "--run ^$".to_owned(),
+                "-list=.*".to_owned(),
+                "-list .*".to_owned(),
+                "--list=.*".to_owned(),
+                "--list .*".to_owned(),
             ];
             cfg.proof_suites.insert(
                 "default".to_owned(),
@@ -148,6 +165,7 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 "PYTHONPATH".to_owned(),
                 "UV_CACHE_DIR".to_owned(),
             ];
+            cfg.denied_arg_patterns = vec!["--collect-only".to_owned(), "--co".to_owned()];
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {

@@ -129,10 +129,10 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         .unwrap_or(LOCK_TIMEOUT_SECS)
     }
 
-    pub(crate) fn lock_and_load_workspace(
+    pub(crate) fn lock_and_load_head(
         &self,
         exclusive: bool,
-    ) -> Result<(FileLockGuard, HeadPointer, Config), ArlogError> {
+    ) -> Result<(FileLockGuard, HeadPointer), ArlogError> {
         if !self.head_path().is_file() {
             return Err(ArlogError::NotInitialized);
         }
@@ -159,7 +159,14 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         }
         validate_session_id(&head.session_id)?;
         validate_branch_name(&head.default_branch)?;
+        Ok((guard, head))
+    }
 
+    pub(crate) fn lock_and_load_workspace(
+        &self,
+        exclusive: bool,
+    ) -> Result<(FileLockGuard, HeadPointer, Config), ArlogError> {
+        let (guard, head) = self.lock_and_load_head(exclusive)?;
         let config: Config = read_json_file_bounded(
             &self.config_path(),
             MAX_METADATA_JSON_BYTES,
@@ -224,7 +231,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     }
 
     pub fn load_machine_registry(&self) -> Result<Option<MachineRegistry>, ArlogError> {
-        let (_guard, _, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, _) = self.lock_and_load_head(false)?;
         self.read_machine_registry_unlocked()
     }
 
@@ -878,7 +885,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         since_seq: Option<u64>,
     ) -> Result<Vec<Event>, ArlogError> {
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
 
         let events = read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)?;
         let filtered: Vec<Event> = events
@@ -891,13 +898,13 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
 
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
         read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)
     }
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
 
         let branch_dir = self.branch_dir(&head.session_id, branch);
         if !branch_dir.is_dir() {
@@ -914,12 +921,12 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         branch: &str,
     ) -> Result<(SessionState, Vec<Event>), ArlogError> {
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
         read_branch_for_audit_diagnosis(&self.branches_root(&head.session_id), branch, &self.hasher)
     }
 
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
 
         let branches_root = self.branches_root(&head.session_id);
         let mut names = Vec::new();
@@ -944,7 +951,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     }
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
         Ok((head.session_id, head.default_branch))
     }
 }

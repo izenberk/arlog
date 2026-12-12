@@ -47,6 +47,7 @@ pub struct CommandService<
     env_provider: E,
     sig_verifier: SV,
     require_local_env_proof: bool,
+    require_git_binding: bool,
     required_completion_suite: Option<RequiredCompletionSuite>,
 }
 
@@ -192,6 +193,7 @@ where
             env_provider,
             sig_verifier,
             require_local_env_proof,
+            require_git_binding: false,
             required_completion_suite: None,
         }
     }
@@ -201,6 +203,11 @@ where
         suite: Option<RequiredCompletionSuite>,
     ) -> Self {
         self.required_completion_suite = suite;
+        self
+    }
+
+    pub fn with_require_git_binding(mut self, require: bool) -> Self {
+        self.require_git_binding = require;
         self
     }
 
@@ -432,11 +439,10 @@ where
             DEFAULT_PROOF_TIMEOUT_SECS,
             MAX_PROOF_OUTPUT_BYTES,
         );
-        // Probe workspace git state & environment strictly outside `.arlog/lock` after command exits cleanly.
-        let (bound_git_state, env_fingerprint, cmd_blake3) = if matches!(&exec_res, Ok(res) if !res.timed_out)
-        {
-            let post_git_state = self.workspace_state.capture_workspace_state()?;
-            let mut env_fp = self.env_provider.capture_environment();
+        // Probe environment & canonical command hash outside `.arlog/lock`; capture
+        // `post_git_state` inside `.arlog/lock` below to eliminate pre-lock TOCTOU.
+        let (env_fingerprint, cmd_blake3) = if matches!(&exec_res, Ok(res) if !res.timed_out) {
+            let mut env_fp = self.env_provider.capture_environment_fresh();
             if let Some(ref mut fp) = env_fp {
                 sanitize_env_fingerprint(fp, &self.redactor);
                 fp.validate()?;
@@ -444,13 +450,9 @@ where
             let cmd_hash = self
                 .hasher
                 .compute_bytes_hash(&canonical_proof_cmd_bytes(program, args));
-            (
-                Some(reconcile_proof_git_state(pre_git_state, post_git_state)),
-                env_fp,
-                cmd_hash,
-            )
+            (env_fp, cmd_hash)
         } else {
-            (None, None, None)
+            (None, None)
         };
         let cmd_display = self.format_proof_cmd(program, args);
 
@@ -459,6 +461,9 @@ where
 
             match exec_res {
                 Ok(res) if !res.timed_out => {
+                    let post_git_state = self.workspace_state.capture_workspace_state()?;
+                    let bound_git_state =
+                        Some(reconcile_proof_git_state(pre_git_state, post_git_state));
                     let stage = if res.exit_code == 0 {
                         ProofStage::Green
                     } else {
@@ -652,7 +657,7 @@ where
                     ..
                 })
             );
-        let (current_workspace_state, current_env) = if needs_git_freshness {
+        let current_env = if needs_git_freshness && self.require_local_env_proof {
             let pre_state = self.store.load_state(branch)?;
             if pre_state.halted {
                 return Err(ArlogError::BranchHalted {
@@ -662,20 +667,14 @@ where
                         .unwrap_or_else(|| "branch is halted".to_owned()),
                 });
             }
-            let ws_state = self.workspace_state.capture_workspace_state()?;
-            let env_fp = if self.require_local_env_proof {
-                let mut fp = self.env_provider.capture_environment();
-                if let Some(ref mut f) = fp {
-                    sanitize_env_fingerprint(f, &self.redactor);
-                    f.validate()?;
-                }
-                fp
-            } else {
-                None
-            };
-            (Some(ws_state), env_fp)
+            let mut fp = self.env_provider.capture_environment_fresh();
+            if let Some(ref mut f) = fp {
+                sanitize_env_fingerprint(f, &self.redactor);
+                f.validate()?;
+            }
+            fp
         } else {
-            (None, None)
+            None
         };
 
         self.store.with_write_tx(branch, |tx| {
@@ -778,17 +777,28 @@ where
                 };
             }
 
-            if let EventDetail::StateUpdate { task, status, .. } = detail
-                && matches!(
+            if let EventDetail::StateUpdate {
+                task,
+                status,
+                evidence,
+                ..
+            } = detail
+            {
+                if matches!(
                     status,
                     TaskStatus::Completed
                         | TaskStatus::InProgress
                         | TaskStatus::Pending
                         | TaskStatus::Cancelled
                         | TaskStatus::Failed
-                )
-            {
-                ensure_no_blocking_gate(&state, task)?;
+                ) {
+                    ensure_no_blocking_gate(&state, task)?;
+                }
+                if *status == TaskStatus::Completed
+                    && !matches!(evidence, Some(CompletionEvidence::HumanWaiver { .. }))
+                {
+                    ensure_no_branch_blocking_gate(&state)?;
+                }
             }
 
             if let EventDetail::StateUpdate {
@@ -798,12 +808,21 @@ where
                 ..
             } = detail
             {
+                let current_workspace_state = if matches!(
+                    ev,
+                    CompletionEvidence::Proof { .. } | CompletionEvidence::ProofSet { .. }
+                ) {
+                    Some(self.workspace_state.capture_workspace_state()?)
+                } else {
+                    None
+                };
                 let registry = tx.load_machine_registry()?;
                 let check_ctx = CompletionCheckContext {
                     current_workspace_state: current_workspace_state.as_ref(),
                     current_env: current_env.as_ref(),
                     local_machine_id: self.signer.machine_id(),
                     require_local_env_proof: self.require_local_env_proof,
+                    require_git_binding: self.require_git_binding,
                     hasher: &self.hasher,
                     sig_verifier: &self.sig_verifier,
                     registry: registry.as_ref(),
@@ -1956,6 +1975,16 @@ fn ensure_no_blocking_gate(state: &SessionState, task: &str) -> Result<(), Arlog
     Ok(())
 }
 
+fn ensure_no_branch_blocking_gate(state: &SessionState) -> Result<(), ArlogError> {
+    if let Some(gate) = state.pending_gates.values().find(|g| g.blocking) {
+        return Err(ArlogError::TaskBlockedByHumanGate {
+            task: gate.task.clone(),
+            request_id: gate.request_id.clone(),
+        });
+    }
+    Ok(())
+}
+
 fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> GitStateBinding {
     if pre == post {
         return post;
@@ -2002,8 +2031,17 @@ fn validate_proof_git_freshness(
     proof_seq: u64,
     proof_git_state: Option<&GitStateBinding>,
     current_workspace_state: Option<&GitStateBinding>,
+    require_git_binding: bool,
 ) -> Result<(), ArlogError> {
     let Some(proof_binding) = proof_git_state else {
+        if require_git_binding {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason: "proof lacks git state binding and require_git_binding is enabled"
+                    .to_owned(),
+            });
+        }
         // Legacy pre-Slice-15 Proof without git_state remains backward-compatible.
         return Ok(());
     };
@@ -2012,7 +2050,18 @@ fn validate_proof_git_freshness(
     })?;
 
     match (proof_binding, current) {
-        (GitStateBinding::NotAGitRepo, GitStateBinding::NotAGitRepo) => Ok(()),
+        (GitStateBinding::NotAGitRepo, GitStateBinding::NotAGitRepo) => {
+            if require_git_binding {
+                Err(ArlogError::StaleProof {
+                    task: task.to_owned(),
+                    proof_seq,
+                    reason: "workspace is not a git repository and require_git_binding is enabled"
+                        .to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
         (GitStateBinding::NotAGitRepo, GitStateBinding::Git { .. }) => {
             Err(ArlogError::StaleProof {
                 task: task.to_owned(),
@@ -2112,6 +2161,7 @@ struct CompletionCheckContext<'a, H, SV> {
     current_env: Option<&'a EnvFingerprint>,
     local_machine_id: Option<&'a str>,
     require_local_env_proof: bool,
+    require_git_binding: bool,
     hasher: &'a H,
     sig_verifier: &'a SV,
     registry: Option<&'a MachineRegistry>,
@@ -2292,7 +2342,13 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
         )?;
     }
 
-    validate_proof_git_freshness(task, seq, git_state.as_ref(), ctx.current_workspace_state)?;
+    validate_proof_git_freshness(
+        task,
+        seq,
+        git_state.as_ref(),
+        ctx.current_workspace_state,
+        ctx.require_git_binding,
+    )?;
 
     // Opt-in local policy: require proof environment fingerprint to match local host/toolchain.
     if ctx.require_local_env_proof {

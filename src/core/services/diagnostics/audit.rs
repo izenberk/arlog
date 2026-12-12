@@ -6,9 +6,10 @@ use crate::core::domain::{
     AUDIT_HIGH_RETRY_THRESHOLD, AttestationStatus, AuthorityTier, CompletionEvidence,
     DEFAULT_AUDIT_DIGEST_MAX_CHARS, EnvFingerprint, Event, EventDetail, GitStateBinding,
     MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
-    MachineRegistry, ProofStage, RequiredCompletionSuite, SecurityViolation, SessionState,
-    TaskRecord, TaskStatus, VERIFIER_ACTOR, evaluate_required_suite_coverage,
-    truncate_utf8_summary, validate_identifier,
+    MachineRegistry, PolicySealStatus, ProofStage, RequiredCompletionSuite, SecurityViolation,
+    SessionState, TaskRecord, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, VERIFIER_ACTOR,
+    evaluate_required_suite_coverage, is_suspicious_test_modification, output_indicates_zero_tests,
+    strip_invisible_spoof_chars, truncate_utf8_summary, validate_identifier,
 };
 use crate::core::ports::{Hasher, NoopSignatureVerifier, SignatureVerifier};
 use crate::core::services::replay::verify_event_chain;
@@ -52,6 +53,7 @@ pub enum RiskSeverity {
 pub enum RiskFlagCode {
     BranchHalted,
     ChainIntegrityFailed,
+    ConfigSealMismatch,
     UntrustedMachineSignature,
     UnverifiedProof,
     WaiverCompletion,
@@ -66,12 +68,27 @@ pub enum RiskFlagCode {
     CrossEnvProofMismatch,
     MissingRequiredSuiteProof,
     ProofEnvUnscrubbed,
+    ZeroTestsDetected,
+    TestSuiteModified,
+    AbandonedFailedTask,
+    ExternalSymlinkInTree,
+    PostCompletionDrift,
+    LiveWorkspaceProbeFailed,
+    UnsealedConfig,
     ProofDirtyTree,
     ProofNonGit,
     StaleOpenTask,
     MissingTaskRationale,
     SupersededProofRisk,
     SingleIdentityExecution,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditExtraContext {
+    pub policy_seal_status: Option<PolicySealStatus>,
+    pub live_git_state: Option<GitStateBinding>,
+    pub external_symlinks: Vec<String>,
+    pub live_git_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -118,6 +135,7 @@ pub struct AuditEventRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditDigest {
+    pub data_trust: &'static str,
     pub session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
@@ -206,6 +224,31 @@ pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
     required_suite: Option<&RequiredCompletionSuite>,
     req: &AuditDigestRequest,
 ) -> Result<AuditDigestOutput, ArlogError> {
+    build_audit_digest_with_extra_context(
+        state,
+        events,
+        hasher,
+        registry,
+        sig_verifier,
+        local_env,
+        required_suite,
+        &AuditExtraContext::default(),
+        req,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
+    state: &SessionState,
+    events: &[Event],
+    hasher: &H,
+    registry: Option<&MachineRegistry>,
+    sig_verifier: &V,
+    local_env: Option<&EnvFingerprint>,
+    required_suite: Option<&RequiredCompletionSuite>,
+    extra: &AuditExtraContext,
+    req: &AuditDigestRequest,
+) -> Result<AuditDigestOutput, ArlogError> {
     if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&req.max_chars) {
         return Err(ArlogError::InvalidInput {
             field: "max_chars",
@@ -275,6 +318,7 @@ pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
     );
     collect_gate_and_security_flags(state, &scoped, req.task.as_deref(), &mut flags);
     collect_task_flags(state, events, req.task.as_deref(), &mut flags);
+    collect_test_tampering_flags(&scoped, &mut flags);
     if let Some(suite) = required_suite {
         collect_required_suite_flags(
             state,
@@ -289,10 +333,17 @@ pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
         );
     }
     collect_identity_flags(&scoped, &mut flags);
+    if let Some(seal_status) = &extra.policy_seal_status {
+        collect_policy_seal_flags(seal_status, &mut flags);
+    }
+    collect_live_workspace_flags(state, events, extra, req.task.as_deref(), &mut flags);
 
-    let attestation_ok = !flags
-        .iter()
-        .any(|f| f.code == RiskFlagCode::UntrustedMachineSignature);
+    let attestation_ok = !flags.iter().any(|f| {
+        matches!(
+            f.code,
+            RiskFlagCode::UntrustedMachineSignature | RiskFlagCode::ConfigSealMismatch
+        )
+    });
     let integrity_ok = integrity_ok && attestation_ok;
 
     flags.sort_by(|a, b| {
@@ -303,11 +354,16 @@ pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
             .then_with(|| a.task.cmp(&b.task))
     });
 
+    for flag in &mut flags {
+        flag.detail = strip_invisible_spoof_chars(&flag.detail);
+    }
+
     let tasks = collect_task_summaries(state, req.task.as_deref());
     let recent_events = collect_recent_event_refs(&scoped);
     let initial_omitted_events = scoped.len().saturating_sub(recent_events.len());
 
     let mut digest = AuditDigest {
+        data_trust: UNTRUSTED_DATA_TRUST_LABEL,
         session: state.session_id.clone(),
         parent_session: state.parent_session.clone(),
         branch: state.branch.clone(),
@@ -320,8 +376,9 @@ pub fn build_audit_digest_with_full_context<H: Hasher, V: SignatureVerifier>(
         halt_reason: state
             .halt_reason
             .as_deref()
-            .and_then(|r| truncate_utf8_summary(r, MAX_FLAG_DETAIL_BYTES)),
-        chain_error,
+            .map(strip_invisible_spoof_chars)
+            .and_then(|r| truncate_utf8_summary(&r, MAX_FLAG_DETAIL_BYTES)),
+        chain_error: chain_error.map(|e| strip_invisible_spoof_chars(&e)),
         risk_flags: flags,
         tasks,
         recent_events,
@@ -528,6 +585,8 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
     for ev in scoped {
         let EventDetail::Proof {
             task,
+            stage,
+            output_snippet,
             verified_by_os,
             git_state,
             env_fingerprint,
@@ -562,6 +621,16 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
                 &mut grouped,
                 RiskSeverity::Medium,
                 RiskFlagCode::ProofEnvUnscrubbed,
+                task,
+                ev.seq,
+            );
+        }
+
+        if *stage == ProofStage::Green && output_indicates_zero_tests(output_snippet) {
+            record_grouped(
+                &mut grouped,
+                RiskSeverity::Medium,
+                RiskFlagCode::ZeroTestsDetected,
                 task,
                 ev.seq,
             );
@@ -659,6 +728,7 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
             RiskFlagCode::ProofMutatedWorkspace => "workspace mutated during proof execution",
             RiskFlagCode::ProofDigestTruncated => "git working-tree digest hit resource cap",
             RiskFlagCode::ProofEnvUnscrubbed => "proof ran with unscrubbed env (mode=inherit)",
+            RiskFlagCode::ZeroTestsDetected => "GREEN proof output reported zero tests executed",
             RiskFlagCode::ProofDirtyTree => "proof ran on dirty git working tree",
             RiskFlagCode::ProofNonGit => "proof ran outside a git repository",
             RiskFlagCode::SupersededProofRisk => {
@@ -986,6 +1056,27 @@ fn collect_task_flags(
             });
         }
 
+        if rec.status == TaskStatus::Cancelled && rec.failed_proofs > 0 {
+            let recovered_green = rec.latest_proof_stage == Some(ProofStage::Green)
+                && rec.latest_proof_verified
+                && match (rec.latest_proof_seq, rec.last_failed_proof_seq) {
+                    (Some(g_seq), Some(f_seq)) => g_seq > f_seq,
+                    _ => false,
+                };
+            if !recovered_green {
+                flags.push(AuditRiskFlag {
+                    severity: RiskSeverity::Medium,
+                    code: RiskFlagCode::AbandonedFailedTask,
+                    task: Some(name.clone()),
+                    seq: rec.last_failed_proof_seq.or(rec.latest_proof_seq),
+                    detail: format!(
+                        "task cancelled after {} failed (RED) proof(s) without recovery",
+                        rec.failed_proofs
+                    ),
+                });
+            }
+        }
+
         if rec.status == TaskStatus::Completed && rec.latest_rationale_seq.is_none() {
             flags.push(AuditRiskFlag {
                 severity: RiskSeverity::Low,
@@ -1032,6 +1123,256 @@ fn collect_identity_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
                 "all {non_verifier_count} non-verifier events authored by single identity `{id_str}`"
             ),
         });
+    }
+}
+
+fn collect_test_tampering_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag>) {
+    let mut flagged: BTreeMap<Option<String>, (u64, String)> = BTreeMap::new();
+    for ev in scoped {
+        let EventDetail::FileDiff {
+            task,
+            path,
+            paths,
+            removed,
+            ..
+        } = &ev.detail
+        else {
+            continue;
+        };
+        let mut hit_path: Option<&str> = None;
+        if !path.is_empty() && is_suspicious_test_modification(path, *removed) {
+            hit_path = Some(path.as_str());
+        }
+        if hit_path.is_none() {
+            for p in paths {
+                if is_suspicious_test_modification(p, *removed) {
+                    hit_path = Some(p.as_str());
+                    break;
+                }
+            }
+        }
+        if let Some(p) = hit_path {
+            let entry = flagged
+                .entry(task.clone())
+                .or_insert_with(|| (ev.seq, p.to_owned()));
+            if ev.seq >= entry.0 {
+                entry.0 = ev.seq;
+                entry.1 = p.to_owned();
+            }
+        }
+    }
+    for (task, (seq, path)) in flagged {
+        let detail = truncate_utf8_summary(
+            &format!("test file deletion or test-runner manifest edit detected ({path})"),
+            MAX_FLAG_DETAIL_BYTES,
+        )
+        .unwrap_or_else(|| "test file deletion or test-runner manifest edit detected".to_owned());
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Medium,
+            code: RiskFlagCode::TestSuiteModified,
+            task,
+            seq: Some(seq),
+            detail,
+        });
+    }
+}
+
+fn collect_live_workspace_flags(
+    state: &SessionState,
+    events: &[Event],
+    extra: &AuditExtraContext,
+    task_filter: Option<&str>,
+    flags: &mut Vec<AuditRiskFlag>,
+) {
+    if let Some(err_msg) = &extra.live_git_error {
+        let detail = truncate_utf8_summary(
+            &format!("live workspace git probe failed during audit: {err_msg}"),
+            MAX_FLAG_DETAIL_BYTES,
+        )
+        .unwrap_or_else(|| "live workspace git probe failed during audit".to_owned());
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Medium,
+            code: RiskFlagCode::LiveWorkspaceProbeFailed,
+            task: None,
+            seq: None,
+            detail,
+        });
+    }
+
+    if !extra.external_symlinks.is_empty() {
+        let sample = extra
+            .external_symlinks
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = truncate_utf8_summary(
+            &format!(
+                "{} external/dangling/cyclic symlink(s) in workspace tree: {sample}",
+                extra.external_symlinks.len()
+            ),
+            MAX_FLAG_DETAIL_BYTES,
+        )
+        .unwrap_or_else(|| {
+            "external/dangling/cyclic symlink detected in workspace tree".to_owned()
+        });
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Medium,
+            code: RiskFlagCode::ExternalSymlinkInTree,
+            task: None,
+            seq: None,
+            detail,
+        });
+    }
+
+    let Some(GitStateBinding::Git {
+        head_sha: live_head,
+        is_dirty: live_dirty,
+        working_tree_digest: live_digest,
+        ..
+    }) = &extra.live_git_state
+    else {
+        return;
+    };
+
+    // Suppress drift while another task is actively IN_PROGRESS on the branch.
+    if state
+        .tasks
+        .values()
+        .any(|rec| rec.status == TaskStatus::InProgress)
+    {
+        return;
+    }
+
+    let latest_completed = state
+        .tasks
+        .iter()
+        .filter(|(_, rec)| rec.status == TaskStatus::Completed)
+        .max_by_key(|(_, rec)| rec.last_updated_seq);
+
+    let Some((task_name, rec)) = latest_completed else {
+        return;
+    };
+    if task_filter.is_some_and(|t| t != task_name) {
+        return;
+    }
+
+    // Anchor to the immutable cited completion evidence proof(s) rather than mutable
+    // `latest_proof_git`, so a post-completion trivial proof cannot erase drift.
+    let anchored = resolve_completion_evidence_git_anchor(rec, events);
+    let Some((
+        anchor_seq,
+        GitStateBinding::Git {
+            head_sha: proof_head,
+            working_tree_digest: proof_digest,
+            ..
+        },
+    )) = anchored
+    else {
+        return;
+    };
+
+    let drifted = (live_head == proof_head && live_digest != proof_digest)
+        || (live_head != proof_head && *live_dirty);
+    if drifted {
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Medium,
+            code: RiskFlagCode::PostCompletionDrift,
+            task: Some(task_name.clone()),
+            seq: anchor_seq,
+            detail: format!(
+                "live working tree diverged after latest completed task `{task_name}` with no active IN_PROGRESS task"
+            ),
+        });
+    }
+}
+
+fn resolve_completion_evidence_git_anchor<'a>(
+    rec: &'a TaskRecord,
+    events: &'a [Event],
+) -> Option<(Option<u64>, &'a GitStateBinding)> {
+    match rec.completion_evidence.as_ref() {
+        Some(CompletionEvidence::Proof { seq }) => {
+            for ev in events.iter().rev() {
+                if ev.seq == *seq
+                    && let EventDetail::Proof {
+                        git_state: Some(gs),
+                        ..
+                    } = &ev.detail
+                {
+                    return Some((Some(*seq), gs));
+                }
+            }
+            rec.latest_proof_git
+                .as_ref()
+                .map(|gs| (rec.latest_proof_seq, gs))
+        }
+        Some(CompletionEvidence::ProofSet { seqs }) => {
+            for &seq in seqs.iter().rev() {
+                for ev in events.iter().rev() {
+                    if ev.seq == seq
+                        && let EventDetail::Proof {
+                            git_state: Some(gs),
+                            ..
+                        } = &ev.detail
+                    {
+                        return Some((Some(seq), gs));
+                    }
+                }
+            }
+            rec.latest_proof_git
+                .as_ref()
+                .map(|gs| (rec.latest_proof_seq, gs))
+        }
+        Some(CompletionEvidence::HumanWaiver { .. }) => None,
+        None => rec
+            .latest_proof_git
+            .as_ref()
+            .map(|gs| (rec.latest_proof_seq, gs)),
+    }
+}
+
+fn collect_policy_seal_flags(status: &PolicySealStatus, flags: &mut Vec<AuditRiskFlag>) {
+    match status {
+        PolicySealStatus::Sealed { .. } => {}
+        PolicySealStatus::Unsealed => {
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Medium,
+                code: RiskFlagCode::UnsealedConfig,
+                task: None,
+                seq: None,
+                detail: "workspace .arlog/config.json has no out-of-workspace Tier-2 policy seal (run `arlog policy seal`)"
+                    .to_owned(),
+            });
+        }
+        PolicySealStatus::Mismatch {
+            expected_blake3,
+            actual_blake3,
+        } => {
+            let exp_short = expected_blake3.get(..12).unwrap_or(expected_blake3);
+            let act_short = actual_blake3.get(..12).unwrap_or(actual_blake3);
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Critical,
+                code: RiskFlagCode::ConfigSealMismatch,
+                task: None,
+                seq: None,
+                detail: format!(
+                    ".arlog/config.json digest {act_short}.. does not match Tier-2 policy seal {exp_short}.. (possible policy tampering; inspect and run `arlog policy seal`)"
+                ),
+            });
+        }
+        PolicySealStatus::InvalidSeal { reason } => {
+            let detail = truncate_utf8_summary(reason, MAX_FLAG_DETAIL_BYTES)
+                .unwrap_or_else(|| "out-of-workspace policy seal is corrupt or invalid".to_owned());
+            flags.push(AuditRiskFlag {
+                severity: RiskSeverity::Critical,
+                code: RiskFlagCode::ConfigSealMismatch,
+                task: None,
+                seq: None,
+                detail,
+            });
+        }
     }
 }
 
@@ -1097,7 +1438,7 @@ fn collect_recent_event_refs(scoped: &[&Event]) -> Vec<AuditEventRef> {
             model_id: ev.model_id.clone(),
             task: event_task_name(&ev.detail).map(str::to_owned),
             summary: truncate_utf8_summary(
-                &summarize_event_detail(&ev.detail),
+                &strip_invisible_spoof_chars(&summarize_event_detail(&ev.detail)),
                 MAX_EVENT_SUMMARY_BYTES,
             )
             .unwrap_or_default(),

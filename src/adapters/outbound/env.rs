@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ pub struct OsEnvironmentProvider {
     workspace_root: PathBuf,
     probe_timeout_secs: u64,
     proof_env: ProofEnvPolicy,
-    cached: OnceLock<EnvFingerprint>,
+    cached: Mutex<Option<EnvFingerprint>>,
 }
 
 impl OsEnvironmentProvider {
@@ -35,7 +35,7 @@ impl OsEnvironmentProvider {
             workspace_root: workspace_root.into(),
             probe_timeout_secs: ENV_PROBE_TIMEOUT_SECS,
             proof_env: ProofEnvPolicy::default(),
-            cached: OnceLock::new(),
+            cached: Mutex::new(None),
         }
     }
 
@@ -78,7 +78,25 @@ impl OsEnvironmentProvider {
 
 impl EnvironmentProvider for OsEnvironmentProvider {
     fn capture_environment(&self) -> Option<EnvFingerprint> {
-        Some(self.cached.get_or_init(|| self.capture_fresh()).clone())
+        if let Some(existing) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(existing);
+        }
+        let fresh = self.capture_fresh();
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    fn capture_environment_fresh(&self) -> Option<EnvFingerprint> {
+        let fresh = self.capture_fresh();
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(fresh.clone());
+        Some(fresh)
     }
 }
 

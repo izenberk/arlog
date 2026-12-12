@@ -30,7 +30,8 @@ fn current_exe_str() -> String {
 
 fn write_config(ws: &Path, cfg: &Config) {
     let bytes = serde_json::to_vec_pretty(cfg).expect("serialize config");
-    fs::write(ws.join(".arlog").join("config.json"), bytes).expect("write config.json");
+    fs::write(ws.join(".arlog").join("config.json"), &bytes).expect("write config.json");
+    let _ = arlog::adapters::outbound::policy_seal::try_auto_seal_workspace_policy(ws, &bytes);
 }
 
 fn init_workspace(ws: &Path) {

@@ -157,6 +157,10 @@ impl WorkspaceStateProvider for NoopWorkspaceStateProvider {
 
 pub trait EnvironmentProvider {
     fn capture_environment(&self) -> Option<EnvFingerprint>;
+
+    fn capture_environment_fresh(&self) -> Option<EnvFingerprint> {
+        self.capture_environment()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -643,11 +647,19 @@ impl<T: EnvironmentProvider + ?Sized> EnvironmentProvider for &T {
     fn capture_environment(&self) -> Option<EnvFingerprint> {
         (**self).capture_environment()
     }
+
+    fn capture_environment_fresh(&self) -> Option<EnvFingerprint> {
+        (**self).capture_environment_fresh()
+    }
 }
 
 impl<T: EnvironmentProvider + ?Sized> EnvironmentProvider for Arc<T> {
     fn capture_environment(&self) -> Option<EnvFingerprint> {
         (**self).capture_environment()
+    }
+
+    fn capture_environment_fresh(&self) -> Option<EnvFingerprint> {
+        (**self).capture_environment_fresh()
     }
 }
 

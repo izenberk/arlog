@@ -2,7 +2,8 @@ use std::fmt::Write as _;
 
 use crate::core::domain::{
     AuthorityTier, EnvFingerprint, PendingHumanGate, RecordedDecision, SaeRateWindow,
-    SecurityViolation, SessionState, TaskRecord, validate_task_handoff_budget,
+    SecurityViolation, SessionState, TaskRecord, UNTRUSTED_DATA_YAML_COMMENT,
+    validate_task_handoff_budget,
 };
 use crate::error::ArlogError;
 
@@ -55,6 +56,7 @@ pub(crate) fn render_task_handoff(
         .saturating_add(if has_alerts { RESERVE_ALERTS_FLOOR } else { 0 });
 
     let mut out = String::with_capacity(max_bytes.min(2048));
+    out.push_str(UNTRUSTED_DATA_YAML_COMMENT);
 
     // Tier 0: Mandatory Core (task, status, halted, claim) + bounded secondary header
     // Strictly reserves `tier1_floor` so safety-critical gates & alerts are never starved at 512 B.

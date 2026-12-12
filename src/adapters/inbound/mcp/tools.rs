@@ -10,9 +10,10 @@ use crate::core::domain::{
     HumanRequestInput, MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES,
     MAX_TASK_HANDOFF_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS, MIN_PROOF_DETAIL_MAX_BYTES,
     MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage, TaskClaimAction, TaskStatus,
+    UNTRUSTED_DATA_TRUST_LABEL,
 };
 use crate::core::ports::{CommandPort, QueryPort};
-use crate::core::services::{AuditDigestRequest, ProofDetailRequest};
+use crate::core::services::{AuditDigestRequest, AuditExtraContext, ProofDetailRequest};
 use crate::error::ArlogError;
 
 use super::protocol::ProtocolError;
@@ -411,6 +412,12 @@ pub fn dispatch_tool_call(
         });
     }
 
+    if is_mutating_tool(tool_name)
+        && let Err(err) = rt.ensure_policy_seal_valid()
+    {
+        return ToolDispatchOutcome::ToolError(err);
+    }
+
     let empty_obj = Value::Object(Map::new());
     let args_val = raw_arguments.unwrap_or(&empty_obj);
     if !args_val.is_object() {
@@ -556,6 +563,7 @@ fn handle_get_recent_events(
     match rt.query.get_recent_events(branch, limit, args.since_seq) {
         Ok(events) => encode_json_result(
             &json!({
+                "data_trust": UNTRUSTED_DATA_TRUST_LABEL,
                 "branch": branch,
                 "count": events.len(),
                 "events": events,
@@ -696,6 +704,11 @@ fn handle_run_proof(
     active_branch: &str,
     rt: &WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
+    if rt.suite_only() {
+        return ToolDispatchOutcome::ToolError(ArlogError::AllowlistDenied {
+            cmd: "suite_only mode enabled; use arlog_run_proof_suite".to_owned(),
+        });
+    }
     let args: RunProofArgs = match parse_args(raw) {
         Ok(a) => a,
         Err(out) => return out,
@@ -977,12 +990,24 @@ fn handle_get_audit_digest(
         Err(err) => return ToolDispatchOutcome::ToolError(err),
     };
     let local_env = rt.local_env();
-    match rt.query.get_audit_digest_with_full_context(
+    let (live_git_state, external_symlinks, live_git_error) =
+        match rt.capture_live_audit_workspace() {
+            Ok(w) => (Some(w.git_state), w.external_symlinks, None),
+            Err(err) => (None, Vec::new(), Some(err.to_string())),
+        };
+    let extra = AuditExtraContext {
+        policy_seal_status: Some(rt.policy_seal_status().clone()),
+        live_git_state,
+        external_symlinks,
+        live_git_error,
+    };
+    match rt.query.get_audit_digest_with_extra_context(
         branch,
         registry.as_ref(),
         &crate::adapters::outbound::Ed25519SignatureVerifier,
         local_env.as_ref(),
         rt.required_completion_suite(),
+        &extra,
         &req,
     ) {
         Ok(output) => ToolDispatchOutcome::Ok(output.serialized_json),

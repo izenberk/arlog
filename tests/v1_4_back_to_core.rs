@@ -349,7 +349,13 @@ fn o3_o4_mcp_tool_counts_and_removed_fields_fail_closed() {
 /// O5: Legacy v1.3.x `.arlog/config.json` with orchestration keys loads cleanly and drops them on write.
 #[test]
 fn o5_legacy_v1_3_config_json_upgrade_tolerance() {
-    let dir = init_workspace_with_true_allowlist();
+    let dir = TempDir::new().unwrap();
+    let store = arlog::adapters::outbound::FileStore::new(
+        dir.path(),
+        arlog::adapters::outbound::Blake3Hasher,
+        arlog::adapters::outbound::SystemClock::new(),
+    );
+    store.init().unwrap();
     let cfg_path = dir.path().join(".arlog/config.json");
     let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     cfg["orchestration_mode"] = json!("master_autonomous");

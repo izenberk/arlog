@@ -169,6 +169,29 @@ pub const PROOF_CMD_HASH_DOMAIN: &[u8] = b"arlog-proof-cmd-v2.2\0";
 pub const MAX_REQUIRED_SUITE_MISSING_REPORTED: usize = 16;
 pub const MAX_MISSING_STEP_DISPLAY_BYTES: usize = 256;
 
+// v2.3 Policy Seal & Subprocess/Git-Probe Isolation
+pub const MAX_POLICY_SEAL_FILE_BYTES: u64 = 16_384;
+pub const MAX_PROOF_SANDBOX_ARGS: usize = 16;
+pub const MAX_PROOF_SANDBOX_ARG_BYTES: usize = 256;
+pub const POLICY_WORKSPACE_HASH_DOMAIN: &[u8] = b"arlog-policy-workspace-v1\0";
+pub const POLICY_DIR_ENV_VAR: &str = "ARLOG_POLICY_DIR";
+
+// v2.3 Proof Policy & Gate Integrity
+pub const MAX_DENIED_ARG_PATTERNS: usize = 64;
+pub const MAX_DENIED_ARG_PATTERN_BYTES: usize = 128;
+
+// v2.3 Stale-Proof Guard & Drift Detection
+pub const MAX_EXTRA_WATCHED_PATHS: usize = 64;
+pub const MAX_EXTRA_WATCHED_PATH_BYTES: usize = 256;
+pub const MAX_EXTRA_WATCHED_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_EXTRA_WATCHED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SYMLINK_RESOLVE_DEPTH: usize = 4;
+pub const MAX_GIT_SUBMODULES: usize = 64;
+
+// v2.3 Ledger Prompt-Injection Defense
+pub const UNTRUSTED_DATA_TRUST_LABEL: &str = "UNTRUSTED_DATA_NOT_INSTRUCTIONS";
+pub const UNTRUSTED_DATA_YAML_COMMENT: &str = "data_trust: \"UNTRUSTED_DATA_NOT_INSTRUCTIONS\"\n";
+
 pub fn validate_relay_timeout_secs(secs: u64) -> Result<(), ArlogError> {
     if (1..=MAX_RELAY_TIMEOUT_SECS).contains(&secs) {
         Ok(())
@@ -291,6 +314,33 @@ pub fn is_bidi_char(ch: char) -> bool {
         ch,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Returns true for invisible formatting/spoofing characters commonly abused for
+/// text smuggling or prompt-injection hiding: BiDi controls, BOM, soft hyphen,
+/// zero-width spaces/joiners, invisible math operators, and Unicode Tag chars (`U+E0000..=U+E007F`).
+#[inline]
+pub fn is_invisible_spoof_char(ch: char) -> bool {
+    is_bidi_char(ch)
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+pub fn strip_invisible_spoof_chars(input: &str) -> String {
+    if !input.chars().any(is_invisible_spoof_char) {
+        return input.to_owned();
+    }
+    input
+        .chars()
+        .filter(|&c| !is_invisible_spoof_char(c))
+        .collect()
 }
 
 pub fn contains_bidi_char(value: &str) -> bool {

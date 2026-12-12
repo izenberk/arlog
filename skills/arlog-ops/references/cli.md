@@ -1,4 +1,4 @@
-# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.2)
+# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.3)
 
 Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 `arlog skill print --cli-ref`.
@@ -10,7 +10,7 @@ Supported on workspace commands:
 - `--branch <NAME>`: Target branch (`<= 64` B, `[A-Za-z0-9._-]`, no leading `.`/`-`, no trailing `.`, no `..`).
 - `--tz <OFFSET>`: Display timezone (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides `ARLOG_TZ` and `.arlog/config.json` `display_tz`).
 
-Restrictions: `--branch` and `--tz` are rejected on `init`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update` and `serve`; `--branch` is rejected on `allowlist`.
+Restrictions: `--branch` and `--tz` are rejected on `init`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update` and `serve`; `--branch` is rejected on `allowlist`.
 
 ## Read, Audit & Proof Commands (Safe for CLI Fallback)
 
@@ -43,6 +43,10 @@ tools for those.
 - `arlog allowlist list [--json]`
 - `arlog allowlist add <PROGRAM> (--prefix <P>... | --allow-any-args) [--timeout <SECS>] [--replace]`
 - `arlog allowlist remove <PROGRAM>`
+- `arlog policy seal [--json]`
+  - Validates `.arlog/config.json` and writes its BLAKE3 digest to the out-of-workspace Tier-2 policy store (`$ARLOG_POLICY_DIR` or `~/.config/arlog/policies/`). Auto-updated by `arlog init` and `arlog allowlist add|remove`.
+- `arlog policy status [--json]`
+  - Inspects policy seal status (`sealed`, `unsealed`, `mismatch`, `invalid_seal`); exits `3` on tamper/invalid seal.
 - `arlog session new [--carry-open] [--actor <ACTOR>]`
   - Carries over active goal, non-waiver Tier-2 decisions, and open tasks (preserving context pointers without stale claims).
 - `arlog claim <TASK> [--release | --reclaim --reason "<TEXT>"] [--actor <ACTOR>]`
@@ -110,4 +114,4 @@ Keys live strictly outside `.arlog/` and the repository (`$ARLOG_KEYSTORE_DIR` o
 - `0`: Success (`Proof(GREEN)`, `prove --allow-red` on `RED`, clean pipe/EOF).
 - `1`: Runtime, I/O, lock timeout, allowlist denial, stale proof, required suite incomplete (`REQUIRED_SUITE_INCOMPLETE`), claim violation, workspace git unavailable, sync transport/timeout, or domain error.
 - `2`: CLI usage, validation error, or ambiguous `approve --task`.
-- `3`: Integrity failure (`verify` mismatch, corrupt ledger, halted branch, signature verification failure, sync crypto/tamper failure) or `Proof(RED)` without `--allow-red`.
+- `3`: Integrity failure (`verify` mismatch, corrupt ledger, halted branch, signature verification failure, policy seal mismatch `CONFIG_SEAL_MISMATCH`, sync crypto/tamper failure) or `Proof(RED)` without `--allow-red`.

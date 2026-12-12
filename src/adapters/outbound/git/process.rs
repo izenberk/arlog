@@ -58,6 +58,17 @@ const WRITE_CHUNK_BYTES: usize = 65_536;
 const POLL_INTERVAL_MS: u64 = 10;
 const TIMEOUT_GRACE_MS: u64 = 250;
 
+/// Hardening `-c` flags prepended to every git subprocess so repository-local
+/// `.git/config` cannot execute arbitrary code via fsmonitor, hooks, or `ext::` protocol.
+pub(crate) const GIT_HARDENING_FLAGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
 pub(crate) struct GitCommandOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
@@ -293,7 +304,8 @@ pub(crate) fn run_git_bounded_with_options(
 
     let mut child = {
         let mut cmd = Command::new(git_bin);
-        cmd.args(args)
+        cmd.args(GIT_HARDENING_FLAGS)
+            .args(args)
             .current_dir(workspace_root)
             .env_clear()
             .env("LC_ALL", "C")

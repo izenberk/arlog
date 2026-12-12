@@ -13,13 +13,17 @@ use crate::adapters::outbound::filestore::io::atomic_write_json;
 use crate::adapters::outbound::filestore::{
     ARLOG_DIR_NAME, MACHINES_FILE_NAME, MAX_CONFIG_JSON_BYTES,
 };
+use crate::adapters::outbound::git::LiveWorkspaceAudit;
+use crate::adapters::outbound::policy_seal::{
+    verify_workspace_policy_seal, workspace_has_existing_seal_file,
+};
 use crate::adapters::outbound::{
     Blake3Hasher, Ed25519SignatureVerifier, FileStore, GitWorkspaceStateProvider,
     OsEnvironmentProvider, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
 };
 use crate::core::domain::{
-    Config, EnvFingerprint, MAX_MACHINES_JSON_BYTES, MachineRegistry, ProofSuiteStep,
-    RequiredCompletionSuite, parse_tz_offset_secs, validate_identifier,
+    Config, EnvFingerprint, MAX_MACHINES_JSON_BYTES, MachineRegistry, PolicySealStatus,
+    ProofSuiteStep, RequiredCompletionSuite, parse_tz_offset_secs, validate_identifier,
 };
 use crate::core::ports::{EnvironmentProvider, EventSigner, LedgerStore};
 use crate::core::services::{CommandService, QueryService, sanitize_env_fingerprint};
@@ -54,12 +58,15 @@ pub struct WorkspaceRuntime {
     pub projector: TextProjector,
     proof_suites: BTreeMap<String, Vec<ProofSuiteStep>>,
     required_completion_suite: Option<RequiredCompletionSuite>,
+    suite_only: bool,
     signer: Arc<OptionalEventSigner>,
     redactor: Arc<RegexRedactor>,
     env_provider: Arc<OsEnvironmentProvider>,
+    workspace_state_provider: Arc<GitWorkspaceStateProvider>,
     clock: Arc<SystemClock>,
     hasher: Arc<Blake3Hasher>,
     config_digest: [u8; 32],
+    policy_seal_status: PolicySealStatus,
     machines_digest: Option<[u8; 32]>,
     tz_override: Option<i32>,
 }
@@ -86,15 +93,54 @@ impl WorkspaceRuntime {
         ));
 
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
-        let (config, config_digest) = load_config_and_digest(&config_path)?;
+        let has_seal = workspace_has_existing_seal_file(&root);
+        let (config, config_digest, policy_seal_status) = match read_regular_file_bounded(
+            &config_path,
+            MAX_CONFIG_JSON_BYTES,
+            "read workspace config",
+            "config.json",
+        ) {
+            Ok(raw_bytes) => {
+                let digest = *blake3::hash(&raw_bytes).as_bytes();
+                let seal_status = verify_workspace_policy_seal(&root, &raw_bytes).status;
+                if seal_status.is_tampered_or_invalid() {
+                    // Never apply tampered/unverified config on startup; build a locked-down
+                    // Config::default() runtime so read-only audit remains operational while all
+                    // Tier-1 mutations and proofs fail closed with CONFIG_SEAL_MISMATCH.
+                    (Config::default(), digest, seal_status)
+                } else {
+                    let parsed: Config = serde_json::from_slice(&raw_bytes).map_err(|source| {
+                        ArlogError::Serialization {
+                            context: "parse workspace config",
+                            source,
+                        }
+                    })?;
+                    parsed.validate()?;
+                    (parsed, digest, seal_status)
+                }
+            }
+            Err(err) if has_seal => (
+                Config::default(),
+                [0u8; 32],
+                PolicySealStatus::InvalidSeal {
+                    reason: format!("sealed .arlog/config.json is unreadable or tampered: {err}"),
+                },
+            ),
+            Err(err) => return Err(err),
+        };
         let (machines_digest, signer) = load_signer_for_workspace(&root, store.arlog_dir())?;
         let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
         let required_completion_suite = config.resolved_required_completion_suite();
+        let suite_only = config.suite_only;
         let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
         let env_provider =
             Arc::new(OsEnvironmentProvider::new(&root).with_proof_env(config.proof_env.clone())?);
+        let workspace_state_provider = Arc::new(
+            GitWorkspaceStateProvider::new(&root, config.effective_git_untracked_policy())
+                .with_extra_watched_paths(config.extra_watched_paths.clone()),
+        );
         let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
         let command = build_command_service(
             &root,
@@ -105,6 +151,7 @@ impl WorkspaceRuntime {
             config,
             Arc::clone(&signer),
             Arc::clone(&env_provider),
+            Arc::clone(&workspace_state_provider),
         )?;
         let projector = TextProjector::with_tz_offset_secs(effective_tz)
             .with_local_env(local_env)
@@ -120,15 +167,49 @@ impl WorkspaceRuntime {
             projector,
             proof_suites,
             required_completion_suite,
+            suite_only,
             signer,
             redactor,
             env_provider,
+            workspace_state_provider,
             clock,
             hasher,
             config_digest,
+            policy_seal_status,
             machines_digest,
             tz_override,
         })
+    }
+
+    pub fn policy_seal_status(&self) -> &PolicySealStatus {
+        &self.policy_seal_status
+    }
+
+    pub fn suite_only(&self) -> bool {
+        self.suite_only
+    }
+
+    pub fn capture_live_audit_workspace(&self) -> Result<LiveWorkspaceAudit, ArlogError> {
+        self.workspace_state_provider.capture_live_workspace_audit()
+    }
+
+    pub fn ensure_policy_seal_valid(&self) -> Result<(), ArlogError> {
+        match &self.policy_seal_status {
+            PolicySealStatus::Sealed { .. } | PolicySealStatus::Unsealed => Ok(()),
+            PolicySealStatus::Mismatch {
+                expected_blake3,
+                actual_blake3,
+            } => Err(ArlogError::ConfigSealMismatch {
+                reason: format!(
+                    ".arlog/config.json digest {}.. does not match Tier-2 policy seal {}.. (inspect .arlog/config.json and run `arlog policy seal`)",
+                    actual_blake3.get(..12).unwrap_or(actual_blake3),
+                    expected_blake3.get(..12).unwrap_or(expected_blake3),
+                ),
+            }),
+            PolicySealStatus::InvalidSeal { reason } => Err(ArlogError::ConfigSealMismatch {
+                reason: reason.clone(),
+            }),
+        }
     }
 
     pub fn signer(&self) -> &OptionalEventSigner {
@@ -144,13 +225,34 @@ impl WorkspaceRuntime {
     /// when either file changes. Fails closed on any I/O, size, parse, or validation error.
     pub fn reload_config_if_changed(&mut self) -> Result<bool, ArlogError> {
         let config_path = self.store.arlog_dir().join(CONFIG_FILE_NAME);
-        let raw_bytes = read_regular_file_bounded(
+        let was_sealed_or_tampered = !matches!(self.policy_seal_status, PolicySealStatus::Unsealed)
+            || workspace_has_existing_seal_file(&self.root);
+        let raw_bytes = match read_regular_file_bounded(
             &config_path,
             MAX_CONFIG_JSON_BYTES,
             "read workspace config",
             "config.json",
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) if was_sealed_or_tampered => {
+                self.policy_seal_status = PolicySealStatus::InvalidSeal {
+                    reason: format!("sealed .arlog/config.json is unreadable or tampered: {err}"),
+                };
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
         let digest = *blake3::hash(&raw_bytes).as_bytes();
+        let seal_info = verify_workspace_policy_seal(&self.root, &raw_bytes);
+        self.policy_seal_status = seal_info.status;
+
+        // If the policy seal is mismatched or invalid, NEVER parse/apply the tampered file and
+        // NEVER blind read-only audit tools — keep the last trusted in-memory read-only runtime
+        // while all Tier-1 writes and proof executions fail closed with CONFIG_SEAL_MISMATCH.
+        if self.policy_seal_status.is_tampered_or_invalid() {
+            return Ok(false);
+        }
+
         let machines_path = self.store.arlog_dir().join(MACHINES_FILE_NAME);
         let current_machines_digest = match std::fs::symlink_metadata(&machines_path) {
             Ok(_) => {
@@ -186,10 +288,15 @@ impl WorkspaceRuntime {
             resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
         let required_completion_suite = config.resolved_required_completion_suite();
+        let suite_only = config.suite_only;
         let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
         let env_provider = Arc::new(
             OsEnvironmentProvider::new(&self.root).with_proof_env(config.proof_env.clone())?,
+        );
+        let workspace_state_provider = Arc::new(
+            GitWorkspaceStateProvider::new(&self.root, config.effective_git_untracked_policy())
+                .with_extra_watched_paths(config.extra_watched_paths.clone()),
         );
         let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
         self.command = build_command_service(
@@ -201,12 +308,15 @@ impl WorkspaceRuntime {
             config,
             Arc::clone(&signer),
             Arc::clone(&env_provider),
+            Arc::clone(&workspace_state_provider),
         )?;
         self.signer = signer;
         self.redactor = redactor;
         self.env_provider = env_provider;
+        self.workspace_state_provider = workspace_state_provider;
         self.proof_suites = proof_suites;
         self.required_completion_suite = required_completion_suite;
+        self.suite_only = suite_only;
         self.projector = TextProjector::with_tz_offset_secs(effective_tz)
             .with_local_env(local_env)
             .with_required_completion_suite(required_suite_name.clone());
@@ -258,23 +368,6 @@ fn resolve_effective_tz_offset(
         Some(spec) => parse_tz_offset_secs(spec),
         None => Ok(0),
     }
-}
-
-fn load_config_and_digest(config_path: &Path) -> Result<(Config, [u8; 32]), ArlogError> {
-    let raw_bytes = read_regular_file_bounded(
-        config_path,
-        MAX_CONFIG_JSON_BYTES,
-        "read workspace config",
-        "config.json",
-    )?;
-    let digest = *blake3::hash(&raw_bytes).as_bytes();
-    let config: Config =
-        serde_json::from_slice(&raw_bytes).map_err(|source| ArlogError::Serialization {
-            context: "parse workspace config",
-            source,
-        })?;
-    config.validate()?;
-    Ok((config, digest))
 }
 
 fn load_signer_for_workspace(
@@ -371,16 +464,18 @@ fn build_command_service(
     config: Config,
     signer: Arc<OptionalEventSigner>,
     env_provider: Arc<OsEnvironmentProvider>,
+    workspace_state: Arc<GitWorkspaceStateProvider>,
 ) -> Result<ConcreteCommandService, ArlogError> {
-    let untracked_policy = config.effective_git_untracked_policy();
     let require_local_env_proof = config.require_local_env_proof;
+    let require_git_binding = config.require_git_binding;
     let required_completion_suite = config.resolved_required_completion_suite();
     let verifier = Arc::new(
         OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
             .with_green_output_max_bytes(config.green_output_max_bytes)?
-            .with_proof_env(config.proof_env)?,
+            .with_proof_env(config.proof_env)?
+            .with_proof_sandbox(config.proof_sandbox)?
+            .with_denied_arg_patterns(config.denied_arg_patterns)?,
     );
-    let workspace_state = Arc::new(GitWorkspaceStateProvider::new(root, untracked_policy));
     Ok(CommandService::with_v2_ports(
         Arc::clone(store),
         Arc::clone(clock),
@@ -393,7 +488,8 @@ fn build_command_service(
         Ed25519SignatureVerifier,
         require_local_env_proof,
     )
-    .with_required_completion_suite(required_completion_suite))
+    .with_required_completion_suite(required_completion_suite)
+    .with_require_git_binding(require_git_binding))
 }
 
 fn read_regular_file_bounded(

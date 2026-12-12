@@ -19,15 +19,12 @@ use arlog::core::domain::{AllowlistRule, AuthorityTier, Event, SessionState};
 use arlog::core::ports::{LedgerStore, QueryPort};
 
 fn init_workspace(dir: &Path) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = run_cli(["arlog", "init", "--no-mcp-json"], dir, &mut out, &mut err);
-    assert_eq!(
-        code,
-        EXIT_OK,
-        "init stderr: {}",
-        String::from_utf8_lossy(&err)
+    let store = arlog::adapters::outbound::FileStore::new(
+        dir,
+        arlog::adapters::outbound::Blake3Hasher,
+        arlog::adapters::outbound::SystemClock::new(),
     );
+    store.init().expect("init unsealed workspace for mcp tests");
 }
 
 fn run_mcp_session(dir: &Path, branch: Option<&str>, frames: &[Value]) -> (u8, Vec<Value>, String) {

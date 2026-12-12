@@ -18,7 +18,8 @@ use crate::core::domain::event::{
     ProofStage, SecurityViolation, TaskStatus, UntrackedPolicy,
 };
 use crate::core::domain::policy::{
-    ProofEnvPolicy, RequiredCompletionSuite, allowlist_permits_command,
+    ProofEnvPolicy, ProofSandboxConfig, RequiredCompletionSuite, allowlist_permits_command,
+    command_matches_denied_arg_pattern, validate_denied_arg_patterns, validate_extra_watched_paths,
 };
 use crate::error::ArlogError;
 
@@ -461,6 +462,16 @@ pub struct Config {
     pub required_completion_suite: Option<String>,
     #[serde(default, skip_serializing_if = "ProofEnvPolicy::is_default")]
     pub proof_env: ProofEnvPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_sandbox: Option<ProofSandboxConfig>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suite_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_arg_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_watched_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_git_binding: bool,
 }
 
 impl Default for Config {
@@ -478,6 +489,11 @@ impl Default for Config {
             require_local_env_proof: false,
             required_completion_suite: None,
             proof_env: ProofEnvPolicy::default(),
+            proof_sandbox: None,
+            suite_only: false,
+            denied_arg_patterns: Vec::new(),
+            extra_watched_paths: Vec::new(),
+            require_git_binding: false,
         }
     }
 }
@@ -557,6 +573,11 @@ impl Config {
             parse_tz_offset_secs(tz)?;
         }
         self.proof_env.validate()?;
+        if let Some(sandbox) = &self.proof_sandbox {
+            sandbox.validate()?;
+        }
+        validate_denied_arg_patterns(&self.denied_arg_patterns)?;
+        validate_extra_watched_paths(&self.extra_watched_paths)?;
         if let Some(suite_name) = &self.required_completion_suite {
             validate_identifier("required_completion_suite", suite_name)?;
             if suite_name.chars().any(char::is_whitespace) {
@@ -585,13 +606,21 @@ impl Config {
                         reason: "required completion suite contains a step not permitted by allowlist",
                     });
                 }
+                if command_matches_denied_arg_pattern(&arg_refs, &self.denied_arg_patterns)
+                    .is_some()
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "required_completion_suite",
+                        reason: "required completion suite contains a step matching denied_arg_patterns",
+                    });
+                }
             }
         }
         Ok(())
     }
 }
 
-fn validate_program_name(field: &'static str, program: &str) -> Result<(), ArlogError> {
+pub(crate) fn validate_program_name(field: &'static str, program: &str) -> Result<(), ArlogError> {
     if program.is_empty()
         || program.len() > MAX_ID_BYTES
         || program.contains("..")

@@ -10,9 +10,9 @@ use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort, SignatureVer
 use crate::error::ArlogError;
 
 use super::diagnostics::{
-    AuditDigestOutput, AuditDigestRequest, EventFilter, LedgerStats, ProofDetail,
-    ProofDetailRequest, build_audit_digest, build_audit_digest_with_attestation,
-    build_audit_digest_with_context, build_audit_digest_with_full_context, compute_ledger_stats,
+    AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, LedgerStats,
+    ProofDetail, ProofDetailRequest, build_audit_digest, build_audit_digest_with_attestation,
+    build_audit_digest_with_context, build_audit_digest_with_extra_context, compute_ledger_stats,
     extract_proof_detail, filter_recent_events,
 };
 use super::replay::{
@@ -159,9 +159,31 @@ where
         required_suite: Option<&RequiredCompletionSuite>,
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
+        self.get_audit_digest_with_extra_context(
+            branch,
+            registry,
+            sig_verifier,
+            local_env,
+            required_suite,
+            &AuditExtraContext::default(),
+            req,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_audit_digest_with_extra_context<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+        local_env: Option<&EnvFingerprint>,
+        required_suite: Option<&RequiredCompletionSuite>,
+        extra: &AuditExtraContext,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
         validate_branch_name(branch)?;
         let (state, events) = self.store.read_branch_for_audit(branch)?;
-        build_audit_digest_with_full_context(
+        build_audit_digest_with_extra_context(
             &state,
             &events,
             &self.hasher,
@@ -169,6 +191,7 @@ where
             sig_verifier,
             local_env,
             required_suite,
+            extra,
             req,
         )
     }

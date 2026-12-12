@@ -5,8 +5,9 @@ mod process;
 use std::path::{Path, PathBuf};
 
 use crate::core::domain::{
-    AllowlistRule, MAX_PROOF_TIMEOUT_SECS, ProofEnvPolicy, ProofExecutionResult, SAFE_ENV_BASELINE,
-    validate_green_output_max_bytes,
+    AllowlistRule, MAX_PROOF_TIMEOUT_SECS, ProofEnvPolicy, ProofExecutionResult,
+    ProofSandboxConfig, SAFE_ENV_BASELINE, command_matches_denied_arg_pattern,
+    validate_denied_arg_patterns, validate_green_output_max_bytes,
 };
 use crate::core::ports::{ProofRunner, Redactor};
 use crate::error::ArlogError;
@@ -27,8 +28,10 @@ pub const SAFE_ENV_ALLOWLIST: &[&str] = SAFE_ENV_BASELINE;
 pub struct OsProofVerifier<R> {
     workspace_root: PathBuf,
     allowlist: Vec<AllowlistRule>,
+    denied_arg_patterns: Vec<String>,
     green_output_max_bytes: Option<usize>,
     proof_env: ProofEnvPolicy,
+    proof_sandbox: Option<ProofSandboxConfig>,
     redactor: R,
 }
 
@@ -49,8 +52,10 @@ impl<R: Redactor> OsProofVerifier<R> {
         Ok(Self {
             workspace_root,
             allowlist,
+            denied_arg_patterns: Vec::new(),
             green_output_max_bytes: None,
             proof_env: ProofEnvPolicy::default(),
+            proof_sandbox: None,
             redactor,
         })
     }
@@ -70,6 +75,31 @@ impl<R: Redactor> OsProofVerifier<R> {
         policy.validate()?;
         self.proof_env = policy;
         Ok(self)
+    }
+
+    pub fn with_proof_sandbox(
+        mut self,
+        sandbox: Option<ProofSandboxConfig>,
+    ) -> Result<Self, ArlogError> {
+        if let Some(sb) = &sandbox {
+            sb.validate()?;
+        }
+        self.proof_sandbox = sandbox;
+        Ok(self)
+    }
+
+    pub fn with_denied_arg_patterns(mut self, patterns: Vec<String>) -> Result<Self, ArlogError> {
+        validate_denied_arg_patterns(&patterns)?;
+        self.denied_arg_patterns = patterns;
+        Ok(self)
+    }
+
+    pub fn denied_arg_patterns(&self) -> &[String] {
+        &self.denied_arg_patterns
+    }
+
+    pub fn proof_sandbox(&self) -> Option<&ProofSandboxConfig> {
+        self.proof_sandbox.as_ref()
     }
 
     pub fn proof_env(&self) -> &ProofEnvPolicy {
@@ -125,6 +155,9 @@ impl<R: Redactor> ProofRunner for OsProofVerifier<R> {
         allowlist::validate_exec_inputs(program, args, default_timeout_secs, max_output_bytes)?;
         let cmd_display = allowlist::format_redacted_cmd_display(program, args, &self.redactor);
         let rule = allowlist::match_allowlist(&self.allowlist, program, args, &cmd_display)?;
+        if command_matches_denied_arg_pattern(args, &self.denied_arg_patterns).is_some() {
+            return Err(ArlogError::AllowlistDenied { cmd: cmd_display });
+        }
         let effective_timeout_secs = timeout_override
             .or(rule.timeout_secs)
             .unwrap_or(default_timeout_secs);
@@ -139,6 +172,7 @@ impl<R: Redactor> ProofRunner for OsProofVerifier<R> {
                 max_output_bytes,
                 green_output_max_bytes: self.green_output_max_bytes,
                 proof_env: &self.proof_env,
+                proof_sandbox: self.proof_sandbox.as_ref(),
             },
             &self.redactor,
         )

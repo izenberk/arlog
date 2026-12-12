@@ -3,12 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::core::domain::bounds::{
-    MAX_MISSING_STEP_DISPLAY_BYTES, MAX_PROOF_ENV_EXTRA_DENY, MAX_PROOF_ENV_KEY_BYTES,
-    MAX_PROOF_ENV_PASSED_KEYS, MAX_PROOF_ENV_PASSED_KEYS_BYTES, MAX_PROOF_ENV_PASSTHROUGH,
+    MAX_DENIED_ARG_PATTERN_BYTES, MAX_DENIED_ARG_PATTERNS, MAX_EXTRA_WATCHED_PATH_BYTES,
+    MAX_EXTRA_WATCHED_PATHS, MAX_MISSING_STEP_DISPLAY_BYTES, MAX_PROOF_ENV_EXTRA_DENY,
+    MAX_PROOF_ENV_KEY_BYTES, MAX_PROOF_ENV_PASSED_KEYS, MAX_PROOF_ENV_PASSED_KEYS_BYTES,
+    MAX_PROOF_ENV_PASSTHROUGH, MAX_PROOF_SANDBOX_ARG_BYTES, MAX_PROOF_SANDBOX_ARGS,
     MAX_REQUIRED_SUITE_MISSING_REPORTED, MIN_PROOF_ENV_DENY_LITERAL_BYTES, PROOF_CMD_HASH_DOMAIN,
-    is_bidi_char,
+    is_bidi_char, is_invisible_spoof_char,
 };
-use crate::core::domain::state::{AllowlistRule, ProofSuiteStep};
+use crate::core::domain::state::{AllowlistRule, ProofSuiteStep, validate_program_name};
 use crate::core::ports::Hasher;
 use crate::error::ArlogError;
 
@@ -499,6 +501,232 @@ pub fn evaluate_required_suite_coverage<H: Hasher>(
         }
     }
     missing
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PolicySealStatus {
+    Sealed {
+        config_blake3: String,
+    },
+    Unsealed,
+    Mismatch {
+        expected_blake3: String,
+        actual_blake3: String,
+    },
+    InvalidSeal {
+        reason: String,
+    },
+}
+
+impl PolicySealStatus {
+    pub fn is_tampered_or_invalid(&self) -> bool {
+        matches!(self, Self::Mismatch { .. } | Self::InvalidSeal { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofSandboxConfig {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+impl ProofSandboxConfig {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        validate_program_name("proof_sandbox.program", &self.program)?;
+        if self.args.len() > MAX_PROOF_SANDBOX_ARGS {
+            return Err(ArlogError::InvalidInput {
+                field: "proof_sandbox.args",
+                reason: "exceeds maximum of 16 sandbox wrapper arguments",
+            });
+        }
+        for arg in &self.args {
+            if arg.is_empty()
+                || arg.len() > MAX_PROOF_SANDBOX_ARG_BYTES
+                || arg
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_spoof_char(c))
+            {
+                return Err(ArlogError::InvalidInput {
+                    field: "proof_sandbox.args",
+                    reason: "sandbox wrapper argument must be non-empty, <= 256 bytes, without control or bidi characters",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_denied_arg_patterns(patterns: &[String]) -> Result<(), ArlogError> {
+    if patterns.len() > MAX_DENIED_ARG_PATTERNS {
+        return Err(ArlogError::InvalidInput {
+            field: "denied_arg_patterns",
+            reason: "exceeds maximum of 64 denied argument patterns",
+        });
+    }
+    for pat in patterns {
+        if pat.is_empty()
+            || pat.len() > MAX_DENIED_ARG_PATTERN_BYTES
+            || pat
+                .chars()
+                .any(|c| c.is_control() || is_invisible_spoof_char(c))
+            || pat.trim() != pat
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "denied_arg_patterns",
+                reason: "pattern must be non-empty, <= 128 bytes, trimmed, without control or bidi characters",
+            });
+        }
+        if pat.split(' ').any(str::is_empty) {
+            return Err(ArlogError::InvalidInput {
+                field: "denied_arg_patterns",
+                reason: "pattern must not contain consecutive spaces",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns the first denied argument pattern matching `args`.
+/// Single-token patterns match any exact element of `args`; space-separated multi-token
+/// patterns match any contiguous window in `args`.
+pub fn command_matches_denied_arg_pattern<'a>(
+    args: &[&str],
+    patterns: &'a [String],
+) -> Option<&'a str> {
+    for pat in patterns {
+        if !pat.contains(' ') {
+            if args.contains(&pat.as_str()) {
+                return Some(pat.as_str());
+            }
+        } else {
+            let tokens: Vec<&str> = pat.split(' ').collect();
+            if !tokens.is_empty()
+                && args.len() >= tokens.len()
+                && args.windows(tokens.len()).any(|w| w == tokens.as_slice())
+            {
+                return Some(pat.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Pure heuristic detector for test-runner outputs reporting zero executed tests.
+/// Empty outputs (e.g., `cargo fmt --check`, `cargo clippy`) never trigger.
+pub fn output_indicates_zero_tests(output: &str) -> bool {
+    if output.trim().is_empty() {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+
+    // Rust `cargo test`: triggers only if at least one `running 0 tests` appears AND no
+    // positive `running <N> test` count appears anywhere in the captured snippet.
+    if lower.contains("running 0 tests") {
+        let has_positive_rust_run = lower.lines().any(|line| {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("running ") {
+                let count_str = rest.split_whitespace().next().unwrap_or("");
+                count_str.parse::<u64>().is_ok_and(|n| n > 0) && rest.contains(" test")
+            } else {
+                false
+            }
+        });
+        if !has_positive_rust_run {
+            return true;
+        }
+    }
+
+    // Python pytest, Go test, Jest/Vitest vacuous-pass indicators.
+    lower.contains("collected 0 items")
+        || lower.contains("no tests ran")
+        || lower.contains("[no test files]")
+        || lower.contains("no tests to run")
+        || lower.contains("no tests found")
+        || lower.contains("0 passed, 0 total")
+}
+
+/// Pure heuristic check flagging edits to test-runner manifests or deletions in test files.
+pub fn is_suspicious_test_modification(path: &str, removed_lines: u32) -> bool {
+    let norm = path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or("");
+
+    let is_runner_manifest = matches!(
+        basename,
+        "package.json"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "makefile"
+            | "justfile"
+            | "pytest.ini"
+            | "tox.ini"
+            | "setup.cfg"
+    ) || basename.starts_with("vitest.config.")
+        || basename.starts_with("jest.config.");
+    if is_runner_manifest {
+        return true;
+    }
+
+    if removed_lines == 0 {
+        return false;
+    }
+
+    lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/test/")
+        || basename.ends_with("_test.go")
+        || basename.ends_with("_test.rs")
+        || basename.starts_with("test_") && basename.ends_with(".py")
+        || basename.ends_with("_test.py")
+        || basename.contains(".test.")
+        || basename.contains(".spec.")
+}
+
+pub fn validate_extra_watched_paths(paths: &[String]) -> Result<(), ArlogError> {
+    if paths.len() > MAX_EXTRA_WATCHED_PATHS {
+        return Err(ArlogError::InvalidInput {
+            field: "extra_watched_paths",
+            reason: "exceeds maximum of 64 extra watched paths",
+        });
+    }
+    for path in paths {
+        if path.is_empty()
+            || path.len() > MAX_EXTRA_WATCHED_PATH_BYTES
+            || path
+                .chars()
+                .any(|c| c.is_control() || is_invisible_spoof_char(c))
+            || path.trim() != path
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "extra_watched_paths",
+                reason: "path must be non-empty, <= 256 bytes, trimmed, without control or bidi characters",
+            });
+        }
+        if path.starts_with('/')
+            || path.starts_with('\\')
+            || path.ends_with('/')
+            || path.ends_with('\\')
+            || path.as_bytes().get(1) == Some(&b':')
+        {
+            return Err(ArlogError::InvalidInput {
+                field: "extra_watched_paths",
+                reason: "path must be a relative workspace path without leading/trailing separator or drive prefix",
+            });
+        }
+        for seg in path.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(ArlogError::InvalidInput {
+                    field: "extra_watched_paths",
+                    reason: "path must not contain empty, `.`, or `..` traversal segments",
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

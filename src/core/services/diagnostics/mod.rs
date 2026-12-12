@@ -6,16 +6,16 @@ use serde::Serialize;
 use crate::core::domain::{
     EnvFingerprint, Event, EventDetail, GitStateBinding, MAX_PROOF_DETAIL_MAX_BYTES,
     MAX_TAIL_TYPE_FILTERS, MIN_PROOF_DETAIL_MAX_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage,
-    TaskStatus, validate_identifier,
+    TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, validate_identifier,
 };
 use crate::core::services::MAX_RECENT_EVENTS_LIMIT;
 use crate::error::ArlogError;
 
 pub use audit::{
-    AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditRiskFlag,
-    AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
+    AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditExtraContext,
+    AuditRiskFlag, AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
     build_audit_digest_with_attestation, build_audit_digest_with_context,
-    build_audit_digest_with_full_context,
+    build_audit_digest_with_extra_context, build_audit_digest_with_full_context,
 };
 pub use stats::{
     EventTypeStat, HandoffBudgetStat, LedgerStats, ProofStats, SessionMdStat, TaskStats,
@@ -207,6 +207,7 @@ pub struct ProofDetailRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProofDetail {
+    pub data_trust: &'static str,
     pub branch: String,
     pub seq: u64,
     pub task: String,
@@ -317,6 +318,7 @@ pub fn extract_proof_detail(
     let truncated_at_capture = output_bytes.is_some_and(|orig| orig > captured_bytes as u64);
 
     Ok(ProofDetail {
+        data_trust: UNTRUSTED_DATA_TRUST_LABEL,
         branch: branch.to_owned(),
         seq: event.seq,
         task: task.clone(),
