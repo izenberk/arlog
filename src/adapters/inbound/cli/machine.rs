@@ -25,6 +25,7 @@ use super::args::{
     MachineArgs, MachineCommand, MachineEnrollArgs, MachineInitArgs, MachineListArgs,
     MachineRevokeArgs, MachineTrustArgs,
 };
+use super::sync_remote_config::resolve_workspace_relay_only;
 use super::workspace::discover_workspace_root;
 
 pub const PASSPHRASE_ENV_VAR: &str = "ARLOG_PASSPHRASE";
@@ -351,7 +352,9 @@ fn handle_machine_enroll<WOut: Write>(
         });
     }
     validate_relay_timeout_secs(args.timeout)?;
-    let endpoint = parse_relay_url(&args.relay)?;
+    let (relay_url, _source) =
+        resolve_workspace_relay_only(workspace_root, args.relay.as_deref(), "machine enroll")?;
+    let endpoint = parse_relay_url(&relay_url)?;
 
     let local_reg = store.load_machine_registry()?;
     let workspace_id =

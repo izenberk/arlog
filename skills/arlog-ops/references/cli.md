@@ -75,8 +75,8 @@ Keys live strictly outside `.arlog/` and the repository (`$ARLOG_KEYSTORE_DIR` o
   - Creates/reuses external Ed25519 device key + workspace E2EE key and enrolls this workstation in `.arlog/machines.json` (max `32` machines).
 - `arlog machine list [--json]`
 - `arlog machine trust --id <ID> --pubkey <43-CHAR-B64URL> [--name <LABEL>]`
-- `arlog machine enroll --relay <URL> --id <ID> [--pubkey <B64URL>] [--name <LABEL>] [--workspace-id <ULID>] [--passphrase <P>] [--admin-seq <N>] [--timeout <1..=60>] [--json]`
-  - Enrolls a machine public key on a zero-knowledge relay under workspace root Ed25519 authority.
+- `arlog machine enroll [--relay <URL>] --id <ID> [--pubkey <B64URL>] [--name <LABEL>] [--workspace-id <ULID>] [--passphrase <P>] [--admin-seq <N>] [--timeout <1..=60>] [--json]`
+  - Enrolls a machine public key on a zero-knowledge relay under workspace root Ed25519 authority (inherits `ARLOG_RELAY` or saved default relay when `--relay` is omitted).
 - `arlog machine revoke --id <ID> --reason "<TEXT>" [--relay <URL> [--relay-only] [--workspace-id <ULID>] [--passphrase <P>] [--admin-seq <N>] [--timeout <1..=60>]] [--json]`
   - Monotonic revocation: when `--relay` is passed, revokes on the relay first (evicting live SSE) before updating `.arlog/machines.json` unless `--relay-only`.
 - `arlog key export-recovery [--passphrase <P>] [--wrap-passphrase <WP>]`
@@ -87,14 +87,20 @@ Keys live strictly outside `.arlog/` and the repository (`$ARLOG_KEYSTORE_DIR` o
 - `arlog key export-root [--passphrase <P>] [--wrap-passphrase <WP>]`
   - Emits checksummed `arlog-root-v2:...` (or Argon2id-wrapped `arlog-root-v2p:...`) root authority token.
 - `arlog key import-root (--token <TOK> | --token-file <PATH>) [--passphrase <P>] [--lock-passphrase <LP>]`
-- `arlog sync push [--remote <NAME> | --relay <URL>] [--passphrase <P>] [--timeout <1..=60>] [--json]`
-  - Seals signed E2EE `ARLOGBN2` snapshot (`<= 64 MiB`) and pushes to Git orphan ref `refs/arlog/<ws>/machines/<machine_id>` or a zero-knowledge relay (`--relay http://host[:port]`).
-- `arlog sync pull [--remote <NAME> | --relay <URL>] [--machine <ID>] [--workspace-id <ULID>] [--passphrase <P>] [--timeout <1..=60>] [--dry-run] [--json]`
-  - Fetches, cryptographically verifies, decrypts, and atomically applies peer snapshots (fast-forward linear chains; deterministic `<= 64 B` auto-fork on offline divergence).
+- `arlog sync remote set (--relay <URL> | --remote <NAME>) [--global] [--disable-git-fallback | --allow-git-fallback] [--json]`
+  - Saves a remembered default sync target (or Git fallback guard) in out-of-workspace `<keystore>/sync_remotes.json` (`0600`, `<= 256` workspaces, `<= 128 KiB`). Precedence: CLI `--relay`/`--remote` > `ARLOG_RELAY` > workspace default > global default > legacy Git `origin` (unless `disable_git_fallback` is set). Corrupt config or invalid `ARLOG_RELAY` always fails closed.
+- `arlog sync remote show [--json]`
+  - Inspects the effective resolved target, source (`env_var`, `workspace_default`, `global_default`, `legacy_git_origin`, `not_configured`), and saved workspace/global settings (works outside a workspace).
+- `arlog sync remote clear [--global | --all-workspaces] [--json]`
+  - Clears the current workspace override, the machine-global default (`--global`), or all saved workspace entries (`--all-workspaces`).
+- `arlog sync push [--remote <NAME> | --relay <URL>] [-u|--set-default] [--passphrase <P>] [--timeout <1..=60>] [--json]`
+  - Seals signed E2EE `ARLOGBN2` snapshot (`<= 64 MiB`) and pushes to the resolved relay or Git orphan ref `refs/arlog/<ws>/machines/<machine_id>`. `-u`/`--set-default` saves the explicit target as the workspace default only after push succeeds.
+- `arlog sync pull [--remote <NAME> | --relay <URL>] [-u|--set-default] [--machine <ID>] [--workspace-id <ULID>] [--passphrase <P>] [--timeout <1..=60>] [--dry-run] [--json]`
+  - Fetches, cryptographically verifies, decrypts, and atomically applies peer snapshots (fast-forward linear chains; deterministic `<= 64 B` auto-fork on offline divergence). `-u`/`--set-default` conflicts with `--dry-run` and saves only after pull succeeds.
 - `arlog sync status [--remote <NAME> | --relay <URL>] [--workspace-id <ULID>] [--timeout <1..=60>] [--offline] [--json]`
-  - Read-only inspection of local tracking refs vs. remote `refs/arlog/*` or relay slots (redacts URL credentials).
-- `arlog sync watch --relay <URL> [--passphrase <P>] [--timeout <1..=60>] [--fallback-secs <5..=300>] [--json]`
-  - Foreground live watcher: `250ms` stat-only `.arlog/` poller (`2s` quiet / `10s` max debounce), live SSE pull + `30s` fallback poll + exponential reconnect backoff, per-peer quarantine on untrusted/revoked/tampered snapshots, and once-at-startup passphrase unlock (`Zeroizing` cleanup).
+  - Read-only inspection of local tracking refs vs. resolved remote `refs/arlog/*` or relay slots (redacts URL credentials).
+- `arlog sync watch [--relay <URL>] [--passphrase <P>] [--timeout <1..=60>] [--fallback-secs <5..=300>] [--json]`
+  - Foreground live watcher (inherits `ARLOG_RELAY` or saved default relay when `--relay` is omitted): `250ms` stat-only `.arlog/` poller (`2s` quiet / `10s` max debounce), live SSE pull + `30s` fallback poll + exponential reconnect backoff, per-peer quarantine on untrusted/revoked/tampered snapshots, and once-at-startup passphrase unlock (`Zeroizing` cleanup).
 - `arlog sync export --out <PATH> [--passphrase <P>] [--json]`
   - Exports portable E2EE `ARLOGBN2` bundle file for air-gapped / non-Git transfer.
 - `arlog sync import --in <PATH> [--passphrase <P>] [--dry-run] [--json]`

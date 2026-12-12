@@ -596,9 +596,9 @@ pub struct MachineTrustArgs {
 
 #[derive(Debug, Args)]
 pub struct MachineEnrollArgs {
-    /// Relay base URL (http://host[:port])
+    /// Relay base URL (http://host[:port]; optional if ARLOG_RELAY or a saved default relay is configured)
     #[arg(long)]
-    pub relay: String,
+    pub relay: Option<String>,
 
     /// Machine identifier to enroll on the relay
     #[arg(long)]
@@ -751,25 +751,107 @@ pub enum SyncCommand {
     Export(SyncExportArgs),
     /// Verify, decrypt, plan, and atomically import an E2EE sync bundle file
     Import(SyncImportArgs),
-    /// Push an authenticated E2EE snapshot to a per-machine Git orphan ref (refs/arlog/*)
+    /// Push an authenticated E2EE snapshot to a relay or per-machine Git orphan ref (refs/arlog/*)
     Push(SyncPushArgs),
-    /// Fetch, verify, decrypt, plan, and atomically import peer E2EE snapshots from Git orphan refs
+    /// Fetch, verify, decrypt, plan, and atomically import peer E2EE snapshots from a relay or Git orphan refs
     Pull(SyncPullArgs),
-    /// Inspect local and remote refs/arlog/* synchronization status (read-only)
+    /// Inspect local and remote synchronization status (read-only)
     Status(SyncStatusArgs),
     /// Run the foreground live sync watcher against a zero-knowledge relay (SSE + debounced push + fallback poll)
     Watch(SyncWatchArgs),
+    /// Manage remembered machine-global and per-workspace default sync targets (out-of-workspace)
+    Remote(SyncRemoteArgs),
 }
 
 #[derive(Debug, Args)]
+pub struct SyncRemoteArgs {
+    #[command(subcommand)]
+    pub command: SyncRemoteCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncRemoteCommand {
+    /// Save a default sync target (relay URL or Git remote) and/or Git fallback guard
+    Set(SyncRemoteSetArgs),
+    /// Show the effective sync target, resolution source, and saved global/workspace defaults
+    Show(SyncRemoteShowArgs),
+    /// Clear the workspace default, global default, or all saved workspace overrides
+    Clear(SyncRemoteClearArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("sync_remote_mutation")
+        .required(true)
+        .multiple(true)
+        .args(["relay", "remote", "disable_git_fallback", "allow_git_fallback"])
+))]
+pub struct SyncRemoteSetArgs {
+    /// Default zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
+    #[arg(long, conflicts_with = "remote")]
+    pub relay: Option<String>,
+
+    /// Default Git remote name (conflicts with --relay)
+    #[arg(long, conflicts_with = "relay")]
+    pub remote: Option<String>,
+
+    /// Apply to the machine-global default instead of the current workspace
+    #[arg(long)]
+    pub global: bool,
+
+    /// Fail closed instead of falling back to Git `origin` when no default sync target is set
+    #[arg(long, conflicts_with = "allow_git_fallback")]
+    pub disable_git_fallback: bool,
+
+    /// Allow falling back to Git `origin` when no default sync target is set
+    #[arg(long, conflicts_with = "disable_git_fallback")]
+    pub allow_git_fallback: bool,
+
+    /// Emit saved sync remote summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncRemoteShowArgs {
+    /// Emit resolved sync remote details as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncRemoteClearArgs {
+    /// Clear the machine-global default instead of the current workspace override
+    #[arg(long, conflicts_with = "all_workspaces")]
+    pub global: bool,
+
+    /// Clear all saved per-workspace overrides (preserves global default)
+    #[arg(long, conflicts_with = "global")]
+    pub all_workspaces: bool,
+
+    /// Emit clear summary as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("push_explicit_target")
+        .multiple(false)
+        .args(["relay", "remote"])
+))]
 pub struct SyncPushArgs {
-    /// Configured Git remote name to push to (defaults to `origin`; conflicts with --relay)
+    /// Configured Git remote name to push to (conflicts with --relay)
     #[arg(long, conflicts_with = "relay")]
     pub remote: Option<String>,
 
     /// Zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
     #[arg(long, conflicts_with = "remote")]
     pub relay: Option<String>,
+
+    /// Save the explicit `--relay` or `--remote` as this workspace's default after push succeeds
+    #[arg(short = 'u', long = "set-default", requires = "push_explicit_target")]
+    pub set_default: bool,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
     #[arg(long, allow_hyphen_values = true)]
@@ -785,14 +867,28 @@ pub struct SyncPushArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("pull_explicit_target")
+        .multiple(false)
+        .args(["relay", "remote"])
+))]
 pub struct SyncPullArgs {
-    /// Configured Git remote name to pull from (defaults to `origin`; conflicts with --relay)
+    /// Configured Git remote name to pull from (conflicts with --relay)
     #[arg(long, conflicts_with = "relay")]
     pub remote: Option<String>,
 
     /// Zero-knowledge relay base URL (`http://host[:port]`; conflicts with --remote)
     #[arg(long, conflicts_with = "remote")]
     pub relay: Option<String>,
+
+    /// Save the explicit `--relay` or `--remote` as this workspace's default after pull succeeds
+    #[arg(
+        short = 'u',
+        long = "set-default",
+        requires = "pull_explicit_target",
+        conflicts_with = "dry_run"
+    )]
+    pub set_default: bool,
 
     /// Pull only a specific peer machine ID instead of all peer refs
     #[arg(long)]
@@ -848,9 +944,9 @@ pub struct SyncStatusArgs {
 
 #[derive(Debug, Args)]
 pub struct SyncWatchArgs {
-    /// Zero-knowledge relay base URL (`http://host[:port]`)
+    /// Zero-knowledge relay base URL (`http://host[:port]`; optional if ARLOG_RELAY or a saved default relay is configured)
     #[arg(long)]
-    pub relay: String,
+    pub relay: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key once at startup (or set ARLOG_PASSPHRASE)
     #[arg(long, allow_hyphen_values = true)]

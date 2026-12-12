@@ -155,6 +155,8 @@ pub enum McpToolErrorCode {
     RelayQuotaExceeded,
     RelayWorkspaceLimitExceeded,
     RelayNotFound,
+    SyncRemoteConfigInvalid,
+    SyncRemoteNotConfigured,
 }
 
 impl McpToolErrorCode {
@@ -212,6 +214,8 @@ impl McpToolErrorCode {
             ArlogError::RelayQuotaExceeded { .. } => Self::RelayQuotaExceeded,
             ArlogError::RelayWorkspaceLimitExceeded { .. } => Self::RelayWorkspaceLimitExceeded,
             ArlogError::RelayNotFound { .. } => Self::RelayNotFound,
+            ArlogError::SyncRemoteConfigInvalid { .. } => Self::SyncRemoteConfigInvalid,
+            ArlogError::SyncRemoteNotConfigured { .. } => Self::SyncRemoteNotConfigured,
         }
     }
 }
@@ -538,7 +542,9 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         | ArlogError::RelayReplayRejected { .. }
         | ArlogError::RelayQuotaExceeded { .. }
         | ArlogError::RelayWorkspaceLimitExceeded { .. }
-        | ArlogError::RelayNotFound { .. } => {
+        | ArlogError::RelayNotFound { .. }
+        | ArlogError::SyncRemoteConfigInvalid { .. }
+        | ArlogError::SyncRemoteNotConfigured { .. } => {
             "Sync and relay operations are Tier-2 CLI only. Ask a human operator to inspect sync or relay status via CLI."
         }
     }

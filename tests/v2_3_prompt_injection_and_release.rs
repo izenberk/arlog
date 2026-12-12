@@ -98,7 +98,11 @@ fn o1_o4_skill_mcp_guardrails_caps_and_version() {
         .expect("run --version");
     assert!(ver_out.status.success());
     let ver = String::from_utf8_lossy(&ver_out.stdout);
-    assert!(ver.contains("2.3.0"), "expected arlog 2.3.0, got: {ver}");
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert!(
+        ver.contains(expected_ver),
+        "expected arlog {expected_ver}, got: {ver}"
+    );
 
     let skill_out = Command::new(arlog_bin())
         .args(["skill", "print"])
@@ -204,8 +208,11 @@ fn o2_o3_unicode_spoof_stripping_and_untrusted_data_framing() {
         ],
     );
 
-    // Initialize version == 2.3.0
-    assert_eq!(resps[0]["result"]["serverInfo"]["version"], "2.3.0");
+    // Initialize version matches Cargo.toml package version
+    assert_eq!(
+        resps[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     // Branch YAML handoff: carries framing banner and strips Unicode Tag/ZWSP/BiDi
     let branch_handoff = tool_text(&resps[3]);

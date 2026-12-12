@@ -8,6 +8,7 @@ pub mod policy_seal;
 pub mod projector;
 pub mod redactor;
 pub mod relay;
+pub mod sync_remote;
 pub mod verifier;
 
 pub use clock::SystemClock;
@@ -29,5 +30,8 @@ pub use relay::{
     RelayClientStateStore, RelayEndpoint, RelayHttpClient, RelaySnapshotHeaderMeta, RelaySseEvent,
     RelaySseStream, RelaySyncTransport, SyncWatchConfig, SyncWatcher, WatchStats,
     WorkspaceFingerprint, compute_workspace_fingerprint, parse_relay_url, redact_relay_url,
+};
+pub use sync_remote::{
+    SyncRemoteStore, compute_workspace_remote_key, normalize_sync_target, read_env_relay_normalized,
 };
 pub use verifier::OsProofVerifier;

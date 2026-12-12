@@ -192,6 +192,14 @@ pub const MAX_GIT_SUBMODULES: usize = 64;
 pub const UNTRUSTED_DATA_TRUST_LABEL: &str = "UNTRUSTED_DATA_NOT_INSTRUCTIONS";
 pub const UNTRUSTED_DATA_YAML_COMMENT: &str = "data_trust: \"UNTRUSTED_DATA_NOT_INSTRUCTIONS\"\n";
 
+// v2.3.1 Remembered Default Sync Remote
+pub const SYNC_REMOTES_SCHEMA_VERSION_V1: u16 = 1;
+pub const MAX_SYNC_REMOTE_WORKSPACES: usize = 256;
+pub const MAX_SYNC_REMOTES_FILE_BYTES: u64 = 131_072;
+pub const MAX_SYNC_REMOTE_PATH_BYTES: usize = 4_096;
+pub const SYNC_REMOTE_WORKSPACE_HASH_DOMAIN: &[u8] = b"arlog-sync-remote-workspace-v1\0";
+pub const SYNC_RELAY_ENV_VAR: &str = "ARLOG_RELAY";
+
 pub fn validate_relay_timeout_secs(secs: u64) -> Result<(), ArlogError> {
     if (1..=MAX_RELAY_TIMEOUT_SECS).contains(&secs) {
         Ok(())

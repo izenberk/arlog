@@ -233,4 +233,10 @@ pub enum ArlogError {
 
     #[error("relay resource not found: {resource}")]
     RelayNotFound { resource: String },
+
+    #[error("sync remote configuration invalid: {reason}")]
+    SyncRemoteConfigInvalid { reason: String },
+
+    #[error("sync remote not configured: {reason}")]
+    SyncRemoteNotConfigured { reason: String },
 }

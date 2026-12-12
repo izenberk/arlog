@@ -21,6 +21,7 @@ use super::EXIT_OK;
 use super::args::{SyncArgs, SyncCommand, SyncExportArgs, SyncImportArgs};
 use super::machine::resolve_optional_passphrase;
 use super::sync_remote::{handle_sync_pull, handle_sync_push, handle_sync_status};
+use super::sync_remote_config::handle_sync_remote;
 use super::sync_watch::handle_sync_watch;
 use super::workspace::discover_workspace_root;
 
@@ -71,6 +72,10 @@ pub(crate) fn handle_sync<WOut: Write, WErr: Write>(
         });
     }
 
+    if let SyncCommand::Remote(remote_args) = args.command {
+        return handle_sync_remote(remote_args, cwd, workspace_override, stdout);
+    }
+
     let root = discover_workspace_root(cwd, workspace_override)?;
     let clock = SystemClock::new();
     let store = FileStore::new(&root, Blake3Hasher, SystemClock::new());
@@ -84,6 +89,7 @@ pub(crate) fn handle_sync<WOut: Write, WErr: Write>(
         SyncCommand::Pull(pull_args) => handle_sync_pull(pull_args, &root, &store, stdout, stderr),
         SyncCommand::Status(status_args) => handle_sync_status(status_args, &root, &store, stdout),
         SyncCommand::Watch(watch_args) => handle_sync_watch(watch_args, &root, stdout, stderr),
+        SyncCommand::Remote(_) => unreachable!(),
     }
 }
 

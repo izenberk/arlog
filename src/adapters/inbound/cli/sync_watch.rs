@@ -11,6 +11,7 @@ use crate::error::ArlogError;
 
 use super::args::SyncWatchArgs;
 use super::machine::resolve_optional_passphrase;
+use super::sync_remote_config::resolve_workspace_relay_only;
 use super::{EXIT_INTEGRITY, EXIT_OK};
 
 pub(crate) fn handle_sync_watch<WOut: Write, WErr: Write>(
@@ -19,7 +20,9 @@ pub(crate) fn handle_sync_watch<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
-    let endpoint = parse_relay_url(&args.relay)?;
+    let (relay_url, _source) =
+        resolve_workspace_relay_only(workspace_root, args.relay.as_deref(), "sync watch")?;
+    let endpoint = parse_relay_url(&relay_url)?;
     validate_relay_timeout_secs(args.timeout)?;
     validate_watch_fallback_secs(args.fallback_secs)?;
 

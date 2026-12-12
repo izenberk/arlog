@@ -1,5 +1,5 @@
 use std::fmt;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -1304,10 +1304,49 @@ fn default_machine_id() -> Result<String, ArlogError> {
     Ok(fallback)
 }
 
+pub(crate) fn reject_leaf_symlink_or_non_dir(dir: &Path) -> Result<(), ArlogError> {
+    let trimmed: PathBuf = dir.components().collect();
+    match fs::symlink_metadata(&trimmed) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ArlogError::KeystoreSecurityViolation {
+                    reason: format!(
+                        "keystore directory `{}` must be a real non-symlink directory",
+                        dir.display()
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ArlogError::Io {
+            context: "stat keystore directory",
+            source,
+        }),
+    }
+}
+
+pub(crate) fn is_symlink_loop_io_err(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62) // ELOOP
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 pub(crate) fn validate_keystore_outside_workspace(
     keystore_root: &Path,
     workspace_root: &Path,
 ) -> Result<(PathBuf, PathBuf), ArlogError> {
+    reject_leaf_symlink_or_non_dir(keystore_root)?;
     if keystore_root
         .components()
         .any(|c| matches!(c, Component::Normal(seg) if seg == ARLOG_DIR_NAME))
@@ -1552,7 +1591,38 @@ pub(crate) fn read_owner_only_bounded(
             ),
         });
     }
-    let file = File::open(path).map_err(|source| ArlogError::Io { context, source })?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW (blocks FIFO hang and symlink swap TOCTOU).
+        open_opts.custom_flags(0x0800 | 0x20000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW on Linux aarch64.
+        open_opts.custom_flags(0x0800 | 0x10000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW on macOS.
+        open_opts.custom_flags(0x0004 | 0x0100);
+    }
+    let file = open_opts.open(path).map_err(|source| {
+        if is_symlink_loop_io_err(&source) {
+            ArlogError::KeystoreSecurityViolation {
+                reason: format!(
+                    "keystore file `{}` must be a regular non-symlink file",
+                    path.display()
+                ),
+            }
+        } else {
+            ArlogError::Io { context, source }
+        }
+    })?;
     let fmeta = file
         .metadata()
         .map_err(|source| ArlogError::Io { context, source })?;

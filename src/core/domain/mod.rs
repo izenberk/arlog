@@ -7,6 +7,7 @@ pub mod reducer;
 pub mod relay;
 pub mod state;
 pub mod sync;
+pub mod sync_remote;
 
 pub use bounds::*;
 pub use event::*;
@@ -16,3 +17,4 @@ pub use presets::*;
 pub use relay::*;
 pub use state::*;
 pub use sync::*;
+pub use sync_remote::*;

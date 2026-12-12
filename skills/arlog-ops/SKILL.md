@@ -65,5 +65,5 @@ All tools use `deny_unknown_fields`; errors return `{ code, message, remediation
 ## 6. Human Escalation Commands (`references/cli.md`)
 
 - Admin: `arlog allowlist add <P> --prefix <A>`, `arlog policy seal|status`, `arlog session new [--carry-open]`, `arlog claim <T> (--release|--reclaim --reason "<R>")`
-- Sync/relay: `arlog machine init`, `arlog machine enroll`, `arlog key init-root`, `arlog sync push`, `arlog sync pull`, `arlog sync watch`, `arlog serve run`
+- Sync/relay: `arlog machine init`, `arlog machine enroll`, `arlog key init-root`, `arlog sync remote set|show|clear`, `arlog sync push`, `arlog sync pull`, `arlog sync watch`, `arlog serve run`
 - Gates/info: `arlog approve --task <T>`, `arlog decide ...`, `arlog unhalt --reason "<R>"`, `arlog stats`, `arlog tail --csv`, `arlog skill print --cli-ref`
