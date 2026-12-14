@@ -706,3 +706,54 @@ Orchestrator (Human / Master Agent)
   * `arlog verify` และ `arlog replay` **ไม่**อ้างอิง `required_completion_suite` เพื่อคง Deterministic Replay จาก `events.jsonl` 100%
   * `arlog_get_audit_digest` ตรวจสอบความครบถ้วนของ `COMPLETED` Tasks ในช่วง Scoped (`task`, `since_seq`) พร้อมตรวจ Envelope, BLAKE3, Ed25519 Attestation, `git_state` (ไม่ Mutated/Truncated) และความถูกต้องของ Waiver (ไม่ถูก `arlog revoke`) หากไม่ครอบคลุมจะออก Advisory Risk Flag `MISSING_REQUIRED_SUITE_PROOF` (`MEDIUM`)
   * `arlog_get_state` (Branch Handoff, Task Handoff `512..=8,192 B`, และ JSON `TaskContextPacket`) แสดง `completion_gate.required_suite` แบบ Query-Time Projection จาก Config ท้องถิ่น (ไม่เก็บใน `SessionState`) เพื่อให้ Agent เห็นเงื่อนไขตั้งแต่วินาทีแรกของ Session
+
+---
+
+## 16\. การยกระดับ Verification Trust Hardening & Remembered Sync Remotes (`v2.3.0`–`v2.3.1` — Shipped)
+
+`v2.3.0` (Slices 32–35) และ `v2.3.1` (Slice 36) ยังคงยึด **Zero New Crates** (ADR-001 / ADR-0009), `#![forbid(unsafe_code)]`, `panic = "unwind"`, Hexagonal Purity ใน `src/core/`, Offline-Only `arlog mcp`, และ BLAKE3 Backward Compatibility สำหรับ Ledger `v1.0–v2.3` แบบ 100%
+
+### 16.1 Out-of-Workspace Tier-2 Policy Seal & Subprocess/Git-Probe Isolation (Slice 32)
+
+ปิดช่องทางที่ Tier-1 Agent ซึ่งมีสิทธิ์เขียนไฟล์ใน Workspace แก้ไข `.arlog/config.json` เพื่อลดความเข้มงวดของ Allowlist/Suite และป้องกัน Subprocess/Git Hook ที่ไม่ปลอดภัย:
+
+* **Tier-2 Policy Seal (`src/adapters/outbound/policy_seal.rs`, `arlog policy seal|status`):**
+  * เก็บไฟล์ Seal (`0600`, Atomic Write, Reject Symlink) ไว้นอก Repository ที่ `$ARLOG_POLICY_DIR` หรือ `~/.config/arlog/policies/<workspace_hash>.json` โดย `workspace_hash = blake3("arlog-policy-workspace-v1\0" || canonical_workspace_root)` บรรจุ BLAKE3 Digest ของ `.arlog/config.json` (`<= 16 KiB`, `#[serde(deny_unknown_fields)]`)
+  * `arlog init` และ `arlog allowlist add|remove` อัปเดต Seal อัตโนมัติ; การแก้ `.arlog/config.json` ด้วยมือต้องรัน `arlog policy seal`
+  * หากตรวจพบ `Mismatch` หรือ `InvalidSeal` ทั้งตอนเปิดและตอน Reload กลาง Session: `WorkspaceRuntime` ไม่สลับไปใช้ Config ใหม่และ Fail Closed ทุก Tier-1 Write/Proof ด้วย `CONFIG_SEAL_MISMATCH` (CLI Exit `3`) โดยยังเปิดให้ Read-Only Tools และ `arlog_get_audit_digest` ทำงานพร้อมธง `CRITICAL` (`CONFIG_SEAL_MISMATCH`); Workspace เก่าที่ยังไม่เคย Seal ทำงานต่อได้พร้อมธง `MEDIUM` (`UNSEALED_CONFIG`)
+* **Git-Probe Hardening & External `proof_sandbox`:**
+  * ทุกการเรียก `git` ผ่าน `run_git_bounded*` เติม `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` เพื่อตัด Code Execution จาก `.git/config`
+  * เพิ่ม Opt-in `Config.proof_sandbox` (`program` ห้าม Shell Wrapper, `<= 16` Fixed Args `<= 256 B`) ที่ Fail Closed ทันทีเมื่อ Spawn พลาด (ไม่ถอยกลับไปรันแบบไม่ครอบ Sandbox) โดยยังคงคำนวณ `cmd_blake3` จาก `(program, args)` เดิม และเพิ่ม Direct-Child + Process-Group `SIGKILL` ใน `ProcessGroupGuard`
+
+### 16.2 Proof Policy Hardening, Branch Blocking Gates & Fresh Env Fingerprints (Slice 33)
+
+* **Write-Time Proof Guards (`src/core/domain/policy.rs`, `presets.rs`):**
+  * Opt-in `Config.suite_only: bool` บล็อก `arlog_run_proof` แบบ Ad-Hoc ด้วย `ALLOWLIST_DENIED` บังคับใช้ `arlog_run_proof_suite`
+  * `Config.denied_arg_patterns` (`<= 64` รูปแบบ, `<= 128 B`, รองรับทั้ง Exact Token และ Multi-Token Contiguous Window) โดย Presets บล็อกแฟล็ก 0-Test อัตโนมัติ (`Rust`: `--no-run`, `--list`; `Go`: `-run=^$`, `-run ^$`, `-list=.*`, `-list .*`; `Python`: `--collect-only`, `--co`; `Node`: `--listTests`, `--passWithNoTests`)
+* **Branch-Wide Blocking Gate Freeze & Fresh `EnvFingerprint`:**
+  * เมื่อมี Blocking Human Gate (`blocking: true`) ค้างอยู่บน Branch ใด ๆ จะระงับ `COMPLETED` ทุก Task บน Branch นั้น และห้าม Tier-1 `CANCELLED` Task ที่ติด Gate
+  * `EnvironmentProvider::capture_environment_fresh()` Probe Toolchain ใหม่ทุกครั้งที่รัน Proof และตอนตรวจ `require_local_env_proof` ขณะที่การอ่านทั่วไปยังใช้ Cache
+* **Heuristic Audit Flags (`arlog_get_audit_digest`):** `ZERO_TESTS_DETECTED`, `TEST_SUITE_MODIFIED`, และ `ABANDONED_FAILED_TASK` (`MEDIUM`)
+
+### 16.3 Stale-Proof Digest Hardening, Lock-Held Capture & Post-Completion Drift (Slice 34)
+
+* **Expanded `working_tree_digest` (`src/adapters/outbound/git/digest.rs`):**
+  * Hash สถานะ Git Submodule (`<= 64` Submodules ภายใต้ `SUBMODULES\0`; เกินกำหนดตั้ง `digest_truncated = true`)
+  * Dereference Symlink ภายใน `canonical_toplevel` แบบจำกัดความลึก (`<= 4` Hops) เพื่อ Hash ทั้ง Path และเนื้อหาเป้าหมาย; Symlink ชี้ออกนอก Workspace, Dangling หรือ Cyclic จะ Hash เฉพาะ Raw Link Target โดยไม่อ่านไฟล์นอก Repo และแจ้ง `EXTERNAL_SYMLINK_IN_TREE` (`MEDIUM`)
+  * Opt-in `Config.extra_watched_paths` (`<= 64` Relative Paths `<= 256 B`, ห้าม `..`/Absolute, `<= 1 MiB`/ไฟล์, `<= 16 MiB` รวม, มี Absent Marker ชัดเจน) และ Opt-in `Config.require_git_binding: bool`
+* **Lock-Held Capture & Drift Audit:** ย้ายการเก็บ `post_git_state` (หลังรัน Proof) และ Completion Freshness Snapshot เข้าไปใน Exclusive `.arlog/lock` Transaction (`CommandService`) เพื่อปิด Pre-Lock TOCTOU และเพิ่ม `POST_COMPLETION_DRIFT` (`MEDIUM`) เมื่อ Working Tree เปลี่ยนแปลงหลัง Task `COMPLETED` ล่าสุดโดยไม่มี Task `IN_PROGRESS` หรือ Clean Commit มารองรับ
+
+### 16.4 Ledger Prompt-Injection Defense (Slice 35)
+
+* **Invisible Spoof Stripping (`bounds.rs`, `projector/sanitize.rs`, `diagnostics/`):** กรอง Unicode Tag Characters (`U+E0000..=U+E007F`), Zero-Width (`U+200B..=U+200D`, `U+2060..=U+2064`, `U+00AD`, `U+180E`), BiDi Overrides, BOM และ ANSI/VT Escapes ในทุก Projected View และ Audit Summary โดยไม่แตะ Raw `events.jsonl`
+* **Structural Untrusted-Data Framing:** ใส่ `data_trust: "UNTRUSTED_DATA_NOT_INSTRUCTIONS"` ใน YAML Handoff (รวมอยู่ในงบ `MAX_HANDOFF_BYTES` / `max_bytes`), `AuditDigest`, `ProofDetail`, MCP `arlog_get_recent_events`, แบนเนอร์ใน Markdown Report และกฎชัดเจนใน `skills/arlog-ops/SKILL.md` (`<= 5.5 KiB`) + MCP `initialize.instructions` (`<= 2 KiB`)
+
+### 16.5 Remembered Default Sync Remote (`v2.3.1` — Slice 36)
+
+แก้ปัญหาการต้องพิมพ์ `--relay <URL>` ซ้ำและการหลุด Fallback ไป Push ขึ้น Git `origin` โดยไม่ตั้งใจ:
+
+* **Out-of-Workspace Remote Store (`src/adapters/outbound/sync_remote.rs`):** เก็บ `sync_remotes.json` + `sync_remotes.lock` (`0700`/`0600`, `O_NOFOLLOW | O_NONBLOCK`, `fs4` 5s Lock, Atomic Write, `<= 256` Workspaces, `<= 128 KiB`) ไว้ใน `$ARLOG_KEYSTORE_DIR` (`~/.config/arlog/keystore/`) — ห้ามเก็บ URL ของ Relay ไว้ใน `.arlog/` หรือไฟล์ใน Git เด็ดขาด
+* **Pure Precedence Resolver (`src/core/domain/sync_remote.rs`):**
+  * ลำดับความสำคัญคงที่: `CLI (--relay | --remote)` > `ARLOG_RELAY` > `WorkspaceDefault` (ผูกด้วย `blake3("arlog-sync-remote-workspace-v1\0" || canonical_root)`) > `GlobalDefault` > `LegacyGitOrigin` (ถูกบล็อกทันทีเมื่อเปิด `--disable-git-fallback`)
+  * ไฟล์ Config เสีย, Permission ผิด, หรือ `ARLOG_RELAY` ไม่ถูกต้องจะ **Fail Closed ทันที** (`SyncRemoteConfigInvalid`) และไม่ Downgrade ไป Git `origin`
+* **CLI & Safety Semantics:** `arlog sync remote set|show|clear` (`--global`, `--all-workspaces`, `--disable-git-fallback`, `--allow-git-fallback`), `-u` / `--set-default` บน `sync push|pull` (บันทึกหลังสำเร็จเท่านั้น และ Conflict กับ `--dry-run`), `sync watch` และ `machine enroll` สืบทอด Relay Default อัตโนมัติ ส่วน `machine revoke` ยังคงบังคับระบุ `--relay <URL>` อย่างชัดเจนเสมอ
