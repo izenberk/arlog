@@ -8,9 +8,12 @@ use crate::core::domain::bounds::{
     MAX_PROOF_ENV_KEY_BYTES, MAX_PROOF_ENV_PASSED_KEYS, MAX_PROOF_ENV_PASSED_KEYS_BYTES,
     MAX_PROOF_ENV_PASSTHROUGH, MAX_PROOF_SANDBOX_ARG_BYTES, MAX_PROOF_SANDBOX_ARGS,
     MAX_REQUIRED_SUITE_MISSING_REPORTED, MIN_PROOF_ENV_DENY_LITERAL_BYTES, PROOF_CMD_HASH_DOMAIN,
-    is_bidi_char, is_invisible_spoof_char,
+    is_bidi_char, is_invisible_spoof_char, strip_ansi_escapes,
 };
-use crate::core::domain::state::{AllowlistRule, ProofSuiteStep, validate_program_name};
+use crate::core::domain::state::{
+    AllowlistRule, ProofSuiteStep, has_unsafe_windows_path_syntax, is_forbidden_shell_wrapper,
+    validate_program_name,
+};
 use crate::core::ports::Hasher;
 use crate::error::ArlogError;
 
@@ -45,7 +48,18 @@ pub const SAFE_ENV_BASELINE: &[&str] = &[
 
 /// Additional system roots included in the Safe Baseline when running on Windows
 /// (`case_insensitive == true`).
-pub const WINDOWS_SAFE_ENV_BASELINE: &[&str] = &["USERPROFILE", "SYSTEMROOT"];
+pub const WINDOWS_SAFE_ENV_BASELINE: &[&str] = &[
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemDrive",
+];
+
+/// Windows batch wrapper extensions whose execution routes through `cmd.exe`
+/// and therefore requires fail-closed metacharacter rejection before spawning.
+pub const WINDOWS_BATCH_EXTENSIONS: &[&str] = &[".cmd", ".bat"];
 
 /// Non-bypassable Hard Deny List (always matched case-insensitively in both modes).
 pub const HARD_DENY_ENV_KEYS: &[&str] = &[
@@ -197,6 +211,110 @@ impl ProofEnvPolicy {
             passed_keys,
         }
     }
+
+    /// Resolves allowed environment variables for proof execution, injecting
+    /// `NO_COLOR=1` in `Scrub` mode when allowed (not blocked by `extra_deny`)
+    /// and absent from host environment. `Inherit` mode leaves host env unmodified.
+    pub fn resolve_allowed_env_for_proof<V, I>(
+        &self,
+        host_vars: I,
+        case_insensitive: bool,
+    ) -> ResolvedEnv<V>
+    where
+        I: IntoIterator<Item = (String, V)>,
+        V: From<&'static str>,
+    {
+        let mut resolved = self.resolve_allowed_env(host_vars, case_insensitive);
+        if resolved.env_scrubbed && self.is_key_allowed("NO_COLOR", case_insensitive) {
+            let already_present = resolved
+                .pairs
+                .iter()
+                .any(|(k, _)| keys_equal(k, "NO_COLOR", case_insensitive));
+            if !already_present {
+                resolved.pairs.push(("NO_COLOR".to_owned(), V::from("1")));
+                let current_bytes: usize = resolved.passed_keys.iter().map(String::len).sum();
+                if resolved.passed_keys.len() < MAX_PROOF_ENV_PASSED_KEYS
+                    && current_bytes.saturating_add("NO_COLOR".len())
+                        <= MAX_PROOF_ENV_PASSED_KEYS_BYTES
+                {
+                    resolved.passed_keys.push("NO_COLOR".to_owned());
+                    resolved.passed_keys.sort();
+                    resolved.passed_keys.dedup();
+                }
+            }
+        }
+        resolved
+    }
+}
+
+/// Returns `true` when `program` ends with a Windows batch extension (`.cmd` or `.bat`,
+/// ASCII case-insensitive, normalizing trailing dots/whitespace and NTFS ADS streams).
+pub fn is_windows_batch_program(program: &str) -> bool {
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or("");
+    let without_ads = basename.split(':').next().unwrap_or("");
+    let cleaned = without_ads.trim_end_matches(['.', ' ', '\t']);
+    let lower = cleaned.to_ascii_lowercase();
+    WINDOWS_BATCH_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns `true` when `value` contains any `cmd.exe` metacharacter or line/NUL break
+/// that can cause command injection or variable expansion in `.cmd`/`.bat` invocations.
+pub fn contains_cmd_metachar(value: &str) -> bool {
+    value.bytes().any(|b| {
+        matches!(
+            b,
+            b'&' | b'|'
+                | b'^'
+                | b'%'
+                | b'!'
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'\r'
+                | b'\n'
+                | b'\0'
+                | b'`'
+                | b';'
+                | b'('
+                | b')'
+        )
+    })
+}
+
+/// Fail-closed validation for Windows `.cmd`/`.bat` proof invocations.
+/// Native binaries (non-`.cmd`/`.bat`) return `Ok(())` without extra restrictions.
+pub fn validate_windows_batch_invocation(
+    resolved_program: &str,
+    args: &[&str],
+    cmd_display: &str,
+) -> Result<(), ArlogError> {
+    if !is_windows_batch_program(resolved_program) {
+        return Ok(());
+    }
+    if has_unsafe_windows_path_syntax(resolved_program) {
+        return Err(ArlogError::ProofExecutionFailed {
+            cmd: cmd_display.to_owned(),
+            reason: "Windows .cmd/.bat proof invocation rejected: unsafe path syntax (trailing dot, ADS colon, drive-relative, or UNC path)".to_owned(),
+        });
+    }
+    let basename = resolved_program.rsplit(['/', '\\']).next().unwrap_or("");
+    if is_forbidden_shell_wrapper(basename) {
+        return Err(ArlogError::ProofExecutionFailed {
+            cmd: cmd_display.to_owned(),
+            reason: "Windows .cmd/.bat proof invocation rejected: forbidden shell wrapper target"
+                .to_owned(),
+        });
+    }
+    if contains_cmd_metachar(resolved_program) || args.iter().any(|arg| contains_cmd_metachar(arg))
+    {
+        return Err(ArlogError::ProofExecutionFailed {
+            cmd: cmd_display.to_owned(),
+            reason: "Windows .cmd/.bat proof invocation rejected: forbidden cmd.exe metacharacter in program path or arguments".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub fn is_hard_denied_env_key(key: &str) -> bool {
@@ -617,10 +735,11 @@ pub fn command_matches_denied_arg_pattern<'a>(
 /// Pure heuristic detector for test-runner outputs reporting zero executed tests.
 /// Empty outputs (e.g., `cargo fmt --check`, `cargo clippy`) never trigger.
 pub fn output_indicates_zero_tests(output: &str) -> bool {
-    if output.trim().is_empty() {
+    let stripped = strip_ansi_escapes(output);
+    if stripped.trim().is_empty() {
         return false;
     }
-    let lower = output.to_ascii_lowercase();
+    let lower = stripped.to_ascii_lowercase();
 
     // Rust `cargo test`: triggers only if at least one `running 0 tests` appears AND no
     // positive `running <N> test` count appears anywhere in the captured snippet.
@@ -643,18 +762,18 @@ pub fn output_indicates_zero_tests(output: &str) -> bool {
     lower.contains("collected 0 items")
         || lower.contains("no tests ran")
         || lower.contains("[no test files]")
+        || lower.contains("no test files found")
         || lower.contains("no tests to run")
         || lower.contains("no tests found")
         || lower.contains("0 passed, 0 total")
 }
 
-/// Pure heuristic check flagging edits to test-runner manifests or deletions in test files.
-pub fn is_suspicious_test_modification(path: &str, removed_lines: u32) -> bool {
-    let norm = path.replace('\\', "/");
+fn is_test_runner_manifest(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or("");
+    let basename = lower.rsplit('/').next().unwrap_or("").trim();
 
-    let is_runner_manifest = matches!(
+    matches!(
         basename,
         "package.json"
             | "cargo.toml"
@@ -665,14 +784,13 @@ pub fn is_suspicious_test_modification(path: &str, removed_lines: u32) -> bool {
             | "tox.ini"
             | "setup.cfg"
     ) || basename.starts_with("vitest.config.")
-        || basename.starts_with("jest.config.");
-    if is_runner_manifest {
-        return true;
-    }
+        || basename.starts_with("jest.config.")
+}
 
-    if removed_lines == 0 {
-        return false;
-    }
+fn is_test_source_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or("").trim();
 
     lower.starts_with("tests/")
         || lower.contains("/tests/")
@@ -680,10 +798,74 @@ pub fn is_suspicious_test_modification(path: &str, removed_lines: u32) -> bool {
         || lower.contains("/test/")
         || basename.ends_with("_test.go")
         || basename.ends_with("_test.rs")
-        || basename.starts_with("test_") && basename.ends_with(".py")
+        || (basename.starts_with("test_") && basename.ends_with(".py"))
         || basename.ends_with("_test.py")
         || basename.contains(".test.")
         || basename.contains(".spec.")
+}
+
+/// Pure heuristic check flagging edits to test-runner manifests or deletions in test files.
+pub fn is_suspicious_test_modification(path: &str, removed_lines: u32) -> bool {
+    if is_test_runner_manifest(path) {
+        return true;
+    }
+    if removed_lines == 0 {
+        return false;
+    }
+    is_test_source_path(path)
+}
+
+/// Diff-level heuristic for `TEST_SUITE_MODIFIED` audit flags:
+/// 1. Always flags test-runner manifests regardless of `added`/`removed`.
+/// 2. When `removed > 0`, flags test source files iff `removed > added` (net shrinkage)
+///    OR every non-empty path in the diff is a test file (test-only edit with deletions).
+pub fn find_suspicious_test_modification<'a>(
+    primary_path: &'a str,
+    paths: &'a [String],
+    added: u32,
+    removed: u32,
+) -> Option<&'a str> {
+    let mut candidates: Vec<&'a str> = Vec::new();
+    if paths.is_empty() && primary_path.contains(',') {
+        for part in primary_path.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !candidates.contains(&trimmed) {
+                candidates.push(trimmed);
+            }
+        }
+    } else {
+        let trimmed_primary = primary_path.trim();
+        if !trimmed_primary.is_empty() {
+            candidates.push(trimmed_primary);
+        }
+        for p in paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !candidates.contains(&trimmed) {
+                candidates.push(trimmed);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    for &p in &candidates {
+        if is_test_runner_manifest(p) {
+            return Some(p);
+        }
+    }
+    if removed == 0 {
+        return None;
+    }
+    let first_test = candidates
+        .iter()
+        .copied()
+        .find(|&p| is_test_source_path(p))?;
+    let all_tests = candidates.iter().all(|&p| is_test_source_path(p));
+    if removed > added || all_tests {
+        Some(first_test)
+    } else {
+        None
+    }
 }
 
 pub fn validate_extra_watched_paths(paths: &[String]) -> Result<(), ArlogError> {

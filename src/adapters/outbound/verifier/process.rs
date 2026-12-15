@@ -1,5 +1,6 @@
+use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::core::domain::{ProofEnvPolicy, ProofExecutionResult, ProofSandboxConfig};
+use crate::core::domain::{
+    MAX_WINDOWS_PATH_ENTRIES, ProofEnvPolicy, ProofExecutionResult, ProofSandboxConfig,
+    has_unsafe_windows_path_syntax, is_forbidden_shell_wrapper, validate_windows_batch_invocation,
+};
 use crate::core::ports::Redactor;
 use crate::error::ArlogError;
 
@@ -167,6 +171,118 @@ pub(crate) struct SandboxExecSpec<'a> {
     pub proof_sandbox: Option<&'a ProofSandboxConfig>,
 }
 
+/// Normalizes a canonical Windows path for safe `Command::new` / `cmd.exe` dispatch:
+/// strips local drive verbatim prefix `\\?\X:\...` -> `X:\...`, and fails closed on
+/// remote UNC (`\\?\UNC\...` or `\\server\...`) or non-drive verbatim paths.
+pub fn normalize_windows_exec_path(path: &Path, cmd_display: &str) -> Result<PathBuf, ArlogError> {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let lower_rest = rest.to_ascii_lowercase();
+        if lower_rest.starts_with("unc\\") {
+            return Err(ArlogError::ProofExecutionFailed {
+                cmd: cmd_display.to_owned(),
+                reason: "remote UNC path is forbidden for Windows proof execution".to_owned(),
+            });
+        }
+        let bytes = rest.as_bytes();
+        let is_drive_abs = bytes.len() >= 3
+            && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\') | Some(b'/'));
+        if !is_drive_abs {
+            return Err(ArlogError::ProofExecutionFailed {
+                cmd: cmd_display.to_owned(),
+                reason: "unsupported Windows verbatim device path for proof execution".to_owned(),
+            });
+        }
+        return Ok(PathBuf::from(rest));
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err(ArlogError::ProofExecutionFailed {
+            cmd: cmd_display.to_owned(),
+            reason: "remote UNC path is forbidden for Windows proof execution".to_owned(),
+        });
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolves a bare Windows proof program across `path_dirs` (`.exe` -> `.cmd` -> `.bat`),
+/// skipping empty/relative entries and any directory or symlink target inside `workspace_root`
+/// to prevent CWD/workspace binary planting. Bounded to `MAX_WINDOWS_PATH_ENTRIES`.
+pub fn resolve_windows_program_in_paths(
+    program: &str,
+    path_dirs: &[PathBuf],
+    workspace_root: &Path,
+    cmd_display: &str,
+) -> Result<PathBuf, ArlogError> {
+    if has_unsafe_windows_path_syntax(program) {
+        return Err(ArlogError::ProofExecutionFailed {
+            cmd: cmd_display.to_owned(),
+            reason: "unsafe Windows program path syntax (trailing dot, ADS colon, drive-relative, or UNC prefix)".to_owned(),
+        });
+    }
+    if program.contains('/') || program.contains('\\') || program.contains(':') {
+        return normalize_windows_exec_path(Path::new(program), cmd_display);
+    }
+
+    let canonical_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+
+    let candidates: Vec<String> = if Path::new(program).extension().is_some() {
+        vec![program.to_owned()]
+    } else {
+        vec![
+            format!("{program}.exe"),
+            format!("{program}.cmd"),
+            format!("{program}.bat"),
+        ]
+    };
+
+    for dir in path_dirs.iter().take(MAX_WINDOWS_PATH_ENTRIES) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            continue;
+        };
+        if canon_dir.starts_with(&canonical_ws) {
+            continue;
+        }
+
+        for cand_name in &candidates {
+            if is_forbidden_shell_wrapper(cand_name) {
+                continue;
+            }
+            let candidate_path = canon_dir.join(cand_name);
+            let Ok(meta) = fs::metadata(&candidate_path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(canon_file) = fs::canonicalize(&candidate_path) else {
+                continue;
+            };
+            if canon_file.starts_with(&canonical_ws) {
+                continue;
+            }
+            if let Some(file_name) = canon_file.file_name().and_then(|n| n.to_str())
+                && is_forbidden_shell_wrapper(file_name)
+            {
+                continue;
+            }
+            let normalized = normalize_windows_exec_path(&canon_file, cmd_display)?;
+            return Ok(normalized);
+        }
+    }
+
+    Err(ArlogError::ProofExecutionFailed {
+        cmd: cmd_display.to_owned(),
+        reason: "program not found on PATH (searched .exe, .cmd, .bat outside workspace)"
+            .to_owned(),
+    })
+}
+
 pub(crate) fn run_sandboxed<R: Redactor>(
     spec: &SandboxExecSpec<'_>,
     redactor: &R,
@@ -181,18 +297,112 @@ pub(crate) fn run_sandboxed<R: Redactor>(
         source,
     })?;
 
-    let resolved_env = spec.proof_env.resolve_allowed_env(
+    let resolved_env = spec.proof_env.resolve_allowed_env_for_proof(
         std::env::vars_os().filter_map(|(k, v)| k.into_string().ok().map(|key| (key, v))),
         cfg!(windows),
     );
     let env_scrubbed = Some(resolved_env.env_scrubbed);
     let env_passed_keys = resolved_env.passed_keys;
 
+    let (resolved_sandbox_program, resolved_direct_program): (Option<PathBuf>, Option<PathBuf>) =
+        if let Some(sandbox) = spec.proof_sandbox {
+            let mut combined_args: Vec<&str> = Vec::with_capacity(
+                sandbox
+                    .args
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(spec.args.len()),
+            );
+            for arg in &sandbox.args {
+                combined_args.push(arg.as_str());
+            }
+            combined_args.push(spec.program);
+            combined_args.extend_from_slice(spec.args);
+
+            let resolved_sb = {
+                #[cfg(windows)]
+                {
+                    let path_val = resolved_env
+                        .pairs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                        .map(|(_, v)| v.clone())
+                        .or_else(|| std::env::var_os("PATH"));
+                    let path_dirs: Vec<PathBuf> = path_val
+                        .as_deref()
+                        .map(|raw| std::env::split_paths(raw).collect())
+                        .unwrap_or_default();
+                    let resolved_sb = resolve_windows_program_in_paths(
+                        &sandbox.program,
+                        &path_dirs,
+                        spec.workspace_root,
+                        spec.cmd_display,
+                    )?;
+                    let resolved_sb_str = resolved_sb.to_string_lossy();
+                    validate_windows_batch_invocation(
+                        &resolved_sb_str,
+                        &combined_args,
+                        spec.cmd_display,
+                    )?;
+                    Some(resolved_sb)
+                }
+                #[cfg(not(windows))]
+                {
+                    validate_windows_batch_invocation(
+                        &sandbox.program,
+                        &combined_args,
+                        spec.cmd_display,
+                    )?;
+                    None
+                }
+            };
+            validate_windows_batch_invocation(spec.program, spec.args, spec.cmd_display)?;
+            (resolved_sb, None)
+        } else {
+            let resolved_direct = {
+                #[cfg(windows)]
+                {
+                    let path_val = resolved_env
+                        .pairs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                        .map(|(_, v)| v.clone())
+                        .or_else(|| std::env::var_os("PATH"));
+                    let path_dirs: Vec<PathBuf> = path_val
+                        .as_deref()
+                        .map(|raw| std::env::split_paths(raw).collect())
+                        .unwrap_or_default();
+                    let resolved = resolve_windows_program_in_paths(
+                        spec.program,
+                        &path_dirs,
+                        spec.workspace_root,
+                        spec.cmd_display,
+                    )?;
+                    let resolved_str = resolved.to_string_lossy();
+                    validate_windows_batch_invocation(&resolved_str, spec.args, spec.cmd_display)?;
+                    Some(resolved)
+                }
+                #[cfg(not(windows))]
+                {
+                    validate_windows_batch_invocation(spec.program, spec.args, spec.cmd_display)?;
+                    None
+                }
+            };
+            (None, resolved_direct)
+        };
+
     // Scope `Command` so parent write pipe handles drop immediately after `spawn()`.
     let child = {
         let mut cmd = if let Some(sandbox) = spec.proof_sandbox {
-            let mut c = Command::new(&sandbox.program);
+            let mut c = match resolved_sandbox_program.as_deref() {
+                Some(sb_path) => Command::new(sb_path),
+                None => Command::new(&sandbox.program),
+            };
             c.args(&sandbox.args).arg(spec.program).args(spec.args);
+            c
+        } else if let Some(resolved_prog) = resolved_direct_program.as_deref() {
+            let mut c = Command::new(resolved_prog);
+            c.args(spec.args);
             c
         } else {
             let mut c = Command::new(spec.program);

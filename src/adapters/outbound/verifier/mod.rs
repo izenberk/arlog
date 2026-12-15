@@ -2,6 +2,8 @@ mod allowlist;
 mod capture;
 mod process;
 
+pub use process::{normalize_windows_exec_path, resolve_windows_program_in_paths};
+
 use std::path::{Path, PathBuf};
 
 use crate::core::domain::{

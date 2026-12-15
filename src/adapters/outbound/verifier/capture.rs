@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use regex::{NoExpand, Regex};
 use zeroize::Zeroizing;
 
+use crate::core::domain::strip_ansi_escapes;
 use crate::core::ports::Redactor;
 
 use super::{CAPTURE_OVERLAP_BYTES, MAX_PROOF_DRAIN_BYTES};
@@ -14,6 +15,15 @@ const REDACT_MARKER_PREFIX: &str = "[REDACTED:";
 static ORPHANED_PEM_FOOTER: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?m)(?:\A[A-Za-z0-9+/=]{1,}\r?\n)?(?:^(?:[A-Za-z0-9+/=]{4,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[ \t]*)\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    )
+    .ok()
+});
+
+/// Catches an orphaned PEM private-key header + body whose `-----END` footer
+/// was truncated off the back of a capped head buffer.
+static ORPHANED_PEM_HEADER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n(?:[A-Za-z0-9+/=]{1,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[ \t]*))*\z",
     )
     .ok()
 });
@@ -167,7 +177,9 @@ impl BoundedCapture {
         if self.total_bytes <= self.head_raw_cap as u64 {
             // `self.head` holds 100% of raw stream bytes without dropping the middle.
             let raw_all = Zeroizing::new(String::from_utf8_lossy(&self.head).into_owned());
-            let redacted = redactor.sanitize_text(raw_all);
+            let clean_all = Zeroizing::new(strip_ansi_escapes(&raw_all));
+            drop(raw_all);
+            let redacted = redactor.sanitize_text(clean_all);
             if redacted.len() <= cap {
                 return (redacted, false, self.total_bytes, None);
             }
@@ -177,28 +189,79 @@ impl BoundedCapture {
         }
 
         // True overflow: limit head slice to `head_budget + overlap` so head cannot
-        // bleed into bytes already owned by `tail_ring` if head redaction shrinks heavily.
+        // bleed into bytes already owned by `tail_ring` if head redaction shrinks heavily,
+        // and never expose the raw `CAPTURE_OVERLAP_BYTES` cut zone even if ANSI stripping
+        // shrinks the slice below `head_budget` / `tail_budget`.
         let head_slice_cap = (cap / 4).saturating_add(CAPTURE_OVERLAP_BYTES);
         let head_slice = self
             .head
             .get(..head_slice_cap.min(self.head.len()))
             .unwrap_or(&self.head);
         let raw_head = Zeroizing::new(String::from_utf8_lossy(head_slice).into_owned());
-        let redacted_head = redactor.sanitize_text(raw_head);
+        let raw_head_len = raw_head.len();
+        let safe_head_raw_end = floor_char_boundary(
+            &raw_head,
+            raw_head_len.saturating_sub(CAPTURE_OVERLAP_BYTES),
+        );
+        let safe_head_clean_cap =
+            strip_ansi_escapes(raw_head.get(..safe_head_raw_end).unwrap_or("")).len();
+        let clean_head = Zeroizing::new(strip_ansi_escapes(&raw_head));
+        let head_had_ansi = clean_head.len() < raw_head_len;
+        drop(raw_head);
+        let redacted_head = redact_orphaned_pem_header(redactor.sanitize_text(clean_head));
 
         let tail_bytes = self.linearize_tail();
         let trimmed_tail_bytes = skip_leading_utf8_continuations(&tail_bytes, self.tail_wrapped);
         let raw_tail = Zeroizing::new(String::from_utf8_lossy(trimmed_tail_bytes).into_owned());
-        let redacted_tail = redactor.sanitize_text(raw_tail);
+        let raw_tail_len = raw_tail.len();
+        let tail_overlap_clean_skip = if self.tail_wrapped {
+            let overlap_raw_end =
+                ceil_char_boundary(&raw_tail, CAPTURE_OVERLAP_BYTES.min(raw_tail_len));
+            strip_ansi_escapes(raw_tail.get(..overlap_raw_end).unwrap_or("")).len()
+        } else {
+            0
+        };
+        let clean_tail = Zeroizing::new(strip_ansi_escapes(&raw_tail));
+        let tail_had_ansi = clean_tail.len() < raw_tail_len;
+        drop(raw_tail);
+        let redacted_tail = redactor.sanitize_text(clean_tail);
         let redacted_tail = if self.tail_wrapped {
             redact_orphaned_pem_footer(redacted_tail)
         } else {
             redacted_tail
         };
+        let safe_tail_clean_cap = if self.tail_wrapped
+            && tail_had_ansi
+            && !redacted_tail.starts_with(REDACT_MARKER_PREFIX)
+        {
+            Some(redacted_tail.len().saturating_sub(tail_overlap_clean_skip))
+        } else {
+            None
+        };
 
-        let assembled = assemble_truncated(&redacted_head, &redacted_tail, self.total_bytes, cap);
+        let assembled = assemble_truncated_bounded(
+            &redacted_head,
+            &redacted_tail,
+            self.total_bytes,
+            cap,
+            head_had_ansi.then_some(safe_head_clean_cap),
+            safe_tail_clean_cap,
+        );
         let digest = self.hasher.finalize().to_hex().as_str().to_owned();
         (assembled, true, self.total_bytes, Some(digest))
+    }
+}
+
+fn redact_orphaned_pem_header(text: String) -> String {
+    let Some(re) = ORPHANED_PEM_HEADER.as_ref() else {
+        return text;
+    };
+    if !text.contains("-----BEGIN ") {
+        return text;
+    }
+    match re.replace_all(&text, NoExpand("[REDACTED:PRIVATE_KEY]")) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(s) => s,
     }
 }
 
@@ -235,6 +298,24 @@ fn assemble_truncated(
     total_bytes: u64,
     max_output_bytes: usize,
 ) -> String {
+    assemble_truncated_bounded(
+        redacted_head,
+        redacted_tail,
+        total_bytes,
+        max_output_bytes,
+        None,
+        None,
+    )
+}
+
+fn assemble_truncated_bounded(
+    redacted_head: &str,
+    redacted_tail: &str,
+    total_bytes: u64,
+    max_output_bytes: usize,
+    head_safe_cap: Option<usize>,
+    tail_safe_cap: Option<usize>,
+) -> String {
     let prelim_omitted = total_bytes.saturating_sub(max_output_bytes as u64).max(1);
     let prelim_marker = format!("\n... [TRUNCATED {prelim_omitted} bytes] ...\n");
     let content_budget_est = max_output_bytes.saturating_sub(prelim_marker.len());
@@ -244,9 +325,11 @@ fn assemble_truncated(
     let content_budget = max_output_bytes.saturating_sub(marker.len());
     let head_budget = content_budget / 4;
     let tail_budget = content_budget.saturating_sub(head_budget);
+    let effective_head_budget = head_safe_cap.map_or(head_budget, |c| head_budget.min(c));
+    let effective_tail_budget = tail_safe_cap.map_or(tail_budget, |c| tail_budget.min(c));
 
-    let head_part = trim_head_safe(redacted_head, head_budget);
-    let tail_part = trim_tail_safe(redacted_tail, tail_budget);
+    let head_part = trim_head_safe(redacted_head, effective_head_budget);
+    let tail_part = trim_tail_safe(redacted_tail, effective_tail_budget);
 
     let mut out = String::with_capacity(
         head_part
@@ -476,6 +559,72 @@ mod tests {
             snippet_large.matches("UNIQUE_MID_MARKER_999").count(),
             1,
             "marker must not be duplicated across head and tail"
+        );
+    }
+
+    #[test]
+    fn rt_high1_ansi_shrinkage_never_leaks_overlap_secrets_or_pem_header() {
+        let redactor = RegexRedactor::new(&[]).expect("builtin redactor");
+
+        // Attack 1a: Head cut with 600 B ANSI + 3990 B 'A' + ghp_ token straddling byte 4608
+        let mut cap_head = BoundedCapture::new(16_384);
+        let mut stream = Vec::new();
+        for _ in 0..120 {
+            stream.extend_from_slice(b"\x1b[32m");
+        }
+        stream.extend_from_slice(&vec![b'A'; 3_990]);
+        stream.extend_from_slice(b"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        stream.extend_from_slice(&vec![b'B'; 20_000]);
+        let expected_raw_hash = blake3::hash(&stream).to_hex().to_string();
+        assert!(cap_head.push_chunk(&stream));
+        let (snippet, truncated, total_bytes, blake3_opt) = cap_head.finalize(&redactor, 16_384);
+        assert!(truncated);
+        assert_eq!(total_bytes, stream.len() as u64);
+        assert_eq!(blake3_opt.as_deref(), Some(expected_raw_hash.as_str()));
+        assert!(
+            !snippet.contains("ghp_"),
+            "severed ghp_ token leaked across head overlap: {snippet}"
+        );
+
+        // Attack 1b: Orphaned PEM header in head before byte 4608 (END truncated off)
+        let mut cap_pem = BoundedCapture::new(16_384);
+        let mut pem_stream = Vec::new();
+        pem_stream.extend_from_slice(&vec![b'P'; 3_000]);
+        pem_stream.extend_from_slice(b"-----BEGIN RSA PRIVATE KEY-----\n");
+        for _ in 0..40 {
+            pem_stream.extend_from_slice(
+                b"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9876543210+\n",
+            );
+        }
+        pem_stream.extend_from_slice(b"-----END RSA PRIVATE KEY-----\n");
+        pem_stream.extend_from_slice(&vec![b'Q'; 20_000]);
+        assert!(cap_pem.push_chunk(&pem_stream));
+        let (pem_snippet, pem_trunc, _, _) = cap_pem.finalize(&redactor, 16_384);
+        assert!(pem_trunc);
+        assert!(
+            !pem_snippet.contains("MIIEvQIBADAN"),
+            "orphaned PEM header body leaked: {pem_snippet}"
+        );
+
+        // Attack 2: Tail cut where "Bearer " falls just before tail_ring and secret suffix lands at byte 0 of tail_ring
+        let mut cap_tail = BoundedCapture::new(16_384);
+        let tail_cap = (16_384 - (16_384 / 4)) + CAPTURE_OVERLAP_BYTES; // 12,800
+        let mut tail_stream = Vec::new();
+        tail_stream.extend_from_slice(&vec![b'Z'; 10_000]);
+        tail_stream.extend_from_slice(b"Bearer ");
+        let secret_suffix = b"SECRET_TOKEN_1234567890_LEAKED";
+        tail_stream.extend_from_slice(secret_suffix);
+        for _ in 0..200 {
+            tail_stream.extend_from_slice(b"\x1b[32m");
+        }
+        let filler_len = tail_cap - secret_suffix.len() - 1_000;
+        tail_stream.extend_from_slice(&vec![b'T'; filler_len]);
+        assert!(cap_tail.push_chunk(&tail_stream));
+        let (tail_snippet, tail_trunc, _, _) = cap_tail.finalize(&redactor, 16_384);
+        assert!(tail_trunc);
+        assert!(
+            !tail_snippet.contains("SECRET_TOKEN_1234567890_LEAKED"),
+            "severed Bearer suffix leaked across tail overlap: {tail_snippet}"
         );
     }
 }

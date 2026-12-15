@@ -2,7 +2,7 @@ use zeroize::Zeroizing;
 
 use crate::core::domain::{
     AllowlistRule, Config, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS,
-    allowlist_rule_permits_command,
+    allowlist_rule_permits_command, has_unsafe_windows_path_syntax,
 };
 use crate::core::ports::Redactor;
 use crate::error::ArlogError;
@@ -49,11 +49,12 @@ pub(crate) fn validate_exec_inputs(
         || program.contains("..")
         || program.ends_with('/')
         || program.ends_with('\\')
+        || has_unsafe_windows_path_syntax(program)
         || program.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(ArlogError::InvalidInput {
             field: "program",
-            reason: "must be non-empty, <= 128 bytes, without whitespace, control chars, '..', or trailing separator",
+            reason: "must be non-empty, <= 128 bytes, without whitespace, control chars, '..', trailing separator/dot, ADS colon, drive-relative, or UNC prefix",
         });
     }
     if args.len() > MAX_PROOF_ARGS {

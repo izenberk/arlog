@@ -10,6 +10,7 @@ pub const MAX_PROOF_OUTPUT_BYTES: usize = 16_384;
 pub const MIN_GREEN_OUTPUT_MAX_BYTES: usize = 256;
 pub const DEFAULT_PROOF_TIMEOUT_SECS: u64 = 60;
 pub const MAX_PROOF_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_WINDOWS_PATH_ENTRIES: usize = 256;
 pub const LOCK_TIMEOUT_SECS: u64 = 5;
 pub const LOG_ROTATION_BYTES: u64 = 5_242_880;
 pub const MAX_LOG_ROTATION_BYTES: u64 = 104_857_600;
@@ -610,4 +611,132 @@ pub fn truncate_utf8_summary(input: &str, max_bytes: usize) -> Option<String> {
     out.push_str(prefix);
     out.push_str("...");
     Some(out)
+}
+
+/// Consumes CSI parameter (`0x30..=0x3F`), intermediate (`0x20..=0x2F`), and final (`0x40..=0x7E`) bytes.
+/// Leaves `idx` on a valid UTF-8 boundary because every consumed byte is ASCII (`< 0x80`).
+fn consume_ansi_csi_body(bytes: &[u8], mut idx: usize) -> usize {
+    while let Some(&b) = bytes.get(idx) {
+        if (0x30..=0x3F).contains(&b) {
+            idx = idx.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.get(idx) {
+        if (0x20..=0x2F).contains(&b) {
+            idx = idx.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if let Some(&b) = bytes.get(idx)
+        && (0x40..=0x7E).contains(&b)
+    {
+        idx = idx.saturating_add(1);
+    }
+    idx
+}
+
+/// Consumes a string-terminated ANSI/VT sequence body (OSC, DCS, SOS, PM, APC)
+/// until BEL (`0x07`, when `allow_bel`), 7-bit ST (`ESC \`), 8-bit UTF-8 ST (`U+009C`), or EOF.
+fn consume_ansi_string_sequence(bytes: &[u8], mut idx: usize, allow_bel: bool) -> usize {
+    while let Some(&b) = bytes.get(idx) {
+        if allow_bel && b == 0x07 {
+            return idx.saturating_add(1);
+        }
+        if b == 0x1B && bytes.get(idx.saturating_add(1)) == Some(&b'\\') {
+            return idx.saturating_add(2);
+        }
+        if b == 0xC2 && bytes.get(idx.saturating_add(1)) == Some(&0x9C) {
+            return idx.saturating_add(2);
+        }
+        idx = idx.saturating_add(1);
+    }
+    idx
+}
+
+/// Consumes a 7-bit ESC-introduced sequence starting at `esc_idx` (`bytes[esc_idx] == 0x1B`).
+fn consume_ansi_escape_sequence(bytes: &[u8], esc_idx: usize) -> usize {
+    let next_idx = esc_idx.saturating_add(1);
+    let Some(&intro) = bytes.get(next_idx) else {
+        return next_idx;
+    };
+
+    match intro {
+        b'[' => consume_ansi_csi_body(bytes, next_idx.saturating_add(1)),
+        b']' => consume_ansi_string_sequence(bytes, next_idx.saturating_add(1), true),
+        b'P' | b'X' | b'^' | b'_' => {
+            consume_ansi_string_sequence(bytes, next_idx.saturating_add(1), false)
+        }
+        0x20..=0x2F => {
+            let mut idx = next_idx.saturating_add(1);
+            while let Some(&b) = bytes.get(idx) {
+                if (0x20..=0x2F).contains(&b) {
+                    idx = idx.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if let Some(&b) = bytes.get(idx)
+                && (0x30..=0x7E).contains(&b)
+            {
+                idx = idx.saturating_add(1);
+            }
+            idx
+        }
+        0x30..=0x7E => next_idx.saturating_add(1),
+        _ => next_idx,
+    }
+}
+
+/// Pure, single-pass `O(n)` ANSI/VT escape stripper for proof output and zero-test checks.
+/// Strips 7-bit ESC sequences (CSI, OSC, DCS/SOS/PM/APC, nF, 2-byte ESC) and 8-bit C1
+/// sequence introducers (`U+0090`, `U+0098`, `U+009B`, `U+009D`, `U+009E`, `U+009F`)
+/// while preserving all other valid UTF-8 characters (including `\n`, `\r`, `\t`).
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.iter().any(|&b| b == 0x1B || b == 0xC2) {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while let Some(&b) = bytes.get(idx) {
+        if b == 0x1B {
+            idx = consume_ansi_escape_sequence(bytes, idx);
+            continue;
+        }
+        if b == 0xC2
+            && let Some(&next) = bytes.get(idx.saturating_add(1))
+        {
+            match next {
+                0x9B => {
+                    idx = consume_ansi_csi_body(bytes, idx.saturating_add(2));
+                    continue;
+                }
+                0x9D => {
+                    idx = consume_ansi_string_sequence(bytes, idx.saturating_add(2), true);
+                    continue;
+                }
+                0x90 | 0x98 | 0x9E | 0x9F => {
+                    idx = consume_ansi_string_sequence(bytes, idx.saturating_add(2), false);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(rest) = input.get(idx..) else {
+            break;
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx = idx.saturating_add(ch.len_utf8());
+    }
+
+    out
 }

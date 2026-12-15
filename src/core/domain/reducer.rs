@@ -3,7 +3,7 @@ use crate::core::domain::bounds::{
     MAX_TASK_MODIFIED_FILES, truncate_utf8_summary,
 };
 use crate::core::domain::event::{
-    AuthorityTier, Event, EventDetail, ProofStage, TaskClaimAction, TaskStatus,
+    A2HIntent, AuthorityTier, Event, EventDetail, ProofStage, TaskClaimAction, TaskStatus,
 };
 use crate::core::domain::state::{
     PendingHumanGate, RecordedDecision, SessionState, TaskClaim, TaskReclaimRecord, TaskRecord,
@@ -177,18 +177,20 @@ impl SessionState {
                 options,
                 blocking,
             } => {
-                self.pending_gates.insert(
-                    request_id.clone(),
-                    PendingHumanGate {
-                        request_id: request_id.clone(),
-                        task: task.clone(),
-                        intent: *intent,
-                        question: question.clone(),
-                        options: options.clone(),
-                        blocking: *blocking,
-                        requested_seq: event.seq,
-                    },
-                );
+                if !(matches!(intent, A2HIntent::Inform) && !*blocking) {
+                    self.pending_gates.insert(
+                        request_id.clone(),
+                        PendingHumanGate {
+                            request_id: request_id.clone(),
+                            task: task.clone(),
+                            intent: *intent,
+                            question: question.clone(),
+                            options: options.clone(),
+                            blocking: *blocking,
+                            requested_seq: event.seq,
+                        },
+                    );
+                }
                 if *blocking {
                     let record = self
                         .tasks

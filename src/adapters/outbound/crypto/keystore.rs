@@ -15,6 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::outbound::filestore::ARLOG_DIR_NAME;
 use crate::adapters::outbound::filestore::io::sync_dir;
+use crate::adapters::outbound::policy_seal::resolve_user_config_dir_with_legacy;
 use crate::core::domain::{
     ED25519_PUBKEY_BYTES, MAX_KEYSTORE_FILE_BYTES, MAX_RECOVERY_TOKEN_BYTES, MAX_RELAY_TOKEN_BYTES,
     ROOT_TOKEN_PREFIX_PASSPHRASE, ROOT_TOKEN_PREFIX_RAW, WORKSPACE_KEY_BYTES, validate_key_id,
@@ -127,42 +128,21 @@ impl Drop for WorkspaceKeyFile {
 pub struct FileKeystore {
     root: PathBuf,
     workspace_root_canonical: PathBuf,
+    legacy_root: Option<PathBuf>,
+}
+
+pub fn resolve_keystore_dir_with_legacy() -> Result<(PathBuf, Option<PathBuf>), ArlogError> {
+    resolve_user_config_dir_with_legacy(
+        KEYSTORE_ENV_VAR,
+        "keystore",
+        |k| std::env::var(k).ok(),
+        cfg!(windows),
+    )
+    .map_err(|reason| ArlogError::KeystoreSecurityViolation { reason })
 }
 
 pub fn resolve_keystore_dir() -> Result<PathBuf, ArlogError> {
-    if let Ok(explicit) = std::env::var(KEYSTORE_ENV_VAR) {
-        let trimmed = explicit.trim();
-        if trimmed.is_empty() {
-            return Err(ArlogError::KeystoreSecurityViolation {
-                reason: format!("{KEYSTORE_ENV_VAR} is set but empty"),
-            });
-        }
-        return Ok(PathBuf::from(trimmed));
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("arlog").join("keystore"));
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home)
-            .join(".config")
-            .join("arlog")
-            .join("keystore"));
-    }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA")
-        && !appdata.trim().is_empty()
-    {
-        return Ok(PathBuf::from(appdata).join("arlog").join("keystore"));
-    }
-    Err(ArlogError::KeystoreSecurityViolation {
-        reason: format!(
-            "cannot resolve user keystore directory (set {KEYSTORE_ENV_VAR} or HOME/XDG_CONFIG_HOME)"
-        ),
-    })
+    resolve_keystore_dir_with_legacy().map(|(primary, _)| primary)
 }
 
 impl FileKeystore {
@@ -170,6 +150,9 @@ impl FileKeystore {
         keystore_root: PathBuf,
         workspace_root: &Path,
     ) -> Result<Self, ArlogError> {
+        let legacy_root = resolve_keystore_dir_with_legacy()
+            .ok()
+            .and_then(|(primary, legacy)| (primary == keystore_root).then_some(legacy).flatten());
         let (canonical_ks, canonical_ws) =
             validate_keystore_outside_workspace(&keystore_root, workspace_root)?;
         // Also pre-validate `workspaces/` and `roots/` subdirs if they already exist (blocks symlinked subdirs).
@@ -181,7 +164,34 @@ impl FileKeystore {
         Ok(Self {
             root: canonical_ks,
             workspace_root_canonical: canonical_ws,
+            legacy_root,
         })
+    }
+
+    pub fn with_legacy_root(mut self, legacy_root: Option<PathBuf>) -> Self {
+        self.legacy_root = legacy_root;
+        self
+    }
+
+    fn fail_if_legacy_exists(
+        &self,
+        rel_path: &Path,
+        primary_path: &Path,
+    ) -> Result<(), ArlogError> {
+        if let Some(leg_root) = &self.legacy_root {
+            let leg_path = leg_root.join(rel_path);
+            if fs::symlink_metadata(&leg_path).is_ok() {
+                return Err(ArlogError::KeystoreSecurityViolation {
+                    reason: format!(
+                        "legacy Windows keystore found at `{}` while primary keystore at `{}` is missing; move files to `{}` or set `{KEYSTORE_ENV_VAR}`",
+                        leg_path.display(),
+                        primary_path.display(),
+                        self.root.display()
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -248,7 +258,9 @@ impl FileKeystore {
                 }
                 return Ok((signer, false));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.fail_if_legacy_exists(Path::new(DEVICE_KEY_FILE), &dev_path)?;
+            }
             Err(source) => {
                 return Err(ArlogError::Io {
                     context: "stat device key file",
@@ -295,6 +307,7 @@ impl FileKeystore {
         match fs::symlink_metadata(&dev_path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.fail_if_legacy_exists(Path::new(DEVICE_KEY_FILE), &dev_path)?;
                 return Err(ArlogError::MachineNotInitialized);
             }
             Err(source) => {
@@ -434,6 +447,8 @@ impl FileKeystore {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let rel = Path::new(WORKSPACES_DIR).join(format!("{workspace_id}.json"));
+                self.fail_if_legacy_exists(&rel, &path)?;
                 return Err(ArlogError::KeystoreCryptoError {
                     context: "load workspace key",
                     reason: format!(
@@ -560,7 +575,10 @@ impl FileKeystore {
                 let signer = self.load_root_signer(workspace_id, passphrase)?;
                 return Ok((signer, false));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let rel = Path::new(ROOTS_DIR).join(format!("{workspace_id}.json"));
+                self.fail_if_legacy_exists(&rel, &path)?;
+            }
             Err(source) => {
                 return Err(ArlogError::Io {
                     context: "stat workspace root key file",
@@ -644,6 +662,8 @@ impl FileKeystore {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let rel = Path::new(ROOTS_DIR).join(format!("{workspace_id}.json"));
+                self.fail_if_legacy_exists(&rel, &path)?;
                 return Err(ArlogError::KeystoreCryptoError {
                     context: "load workspace root key",
                     reason: format!(

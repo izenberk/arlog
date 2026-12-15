@@ -620,25 +620,59 @@ impl Config {
     }
 }
 
+/// Rejects Windows path syntax tricks that can bypass extension, shell-wrapper, or CWD guards:
+/// trailing dots (`npm.cmd.`), NTFS alternate data streams (`cmd.exe::$DATA`),
+/// drive-relative paths (`C:cmd.exe`), and remote UNC paths (`\\server\share\...`).
+pub fn has_unsafe_windows_path_syntax(program: &str) -> bool {
+    if program.ends_with('.') || program.starts_with("\\\\") || program.starts_with("//") {
+        return true;
+    }
+    let bytes = program.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let valid_drive_prefix = idx == 1
+                && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && matches!(bytes.get(2), Some(b'\\') | Some(b'/'));
+            if !valid_drive_prefix {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_forbidden_shell_wrapper(basename: &str) -> bool {
+    let segment = basename.rsplit(['/', '\\', ':']).next().unwrap_or("");
+    let cleaned = segment.trim_end_matches(['.', ' ', '\t']);
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.is_empty() || FORBIDDEN_SHELL_WRAPPERS.contains(&lower.as_str()) {
+        return true;
+    }
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .or_else(|| lower.strip_suffix(".pif"));
+    stem.is_some_and(|s| FORBIDDEN_SHELL_WRAPPERS.contains(&s))
+}
+
 pub(crate) fn validate_program_name(field: &'static str, program: &str) -> Result<(), ArlogError> {
     if program.is_empty()
         || program.len() > MAX_ID_BYTES
         || program.contains("..")
         || program.ends_with('/')
         || program.ends_with('\\')
+        || has_unsafe_windows_path_syntax(program)
         || program.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(ArlogError::InvalidInput {
             field,
-            reason: "program must be <= 128 bytes without whitespace, control chars, '..', or trailing separator",
+            reason: "program must be <= 128 bytes without whitespace, control chars, '..', trailing separator/dot, ADS colon, drive-relative, or UNC prefix",
         });
     }
-    let basename = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if basename.is_empty() || FORBIDDEN_SHELL_WRAPPERS.contains(&basename.as_str()) {
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or("");
+    if is_forbidden_shell_wrapper(basename) {
         return Err(ArlogError::InvalidInput {
             field,
             reason: "shell and command wrappers are forbidden in proof allowlist",

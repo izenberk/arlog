@@ -36,49 +36,96 @@ pub fn has_explicit_policy_dir_env() -> bool {
 }
 
 pub fn workspace_has_existing_seal_file(workspace_root: &Path) -> bool {
-    let Ok(policy_dir) = resolve_policy_dir() else {
-        return false;
+    let Ok((policy_dir, legacy_dir)) = resolve_policy_dir_with_legacy() else {
+        return has_explicit_policy_dir_env();
     };
     let Ok((_, _, seal_path)) = resolve_validated_seal_path(&policy_dir, workspace_root) else {
         return has_explicit_policy_dir_env();
     };
-    fs::symlink_metadata(&seal_path).is_ok()
+    if fs::symlink_metadata(&seal_path).is_ok() {
+        return true;
+    }
+    if let Some(leg_dir) = legacy_dir
+        && let Ok((_, _, leg_seal_path)) = resolve_validated_seal_path(&leg_dir, workspace_root)
+        && fs::symlink_metadata(&leg_seal_path).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Platform-testable out-of-workspace config directory resolver.
+/// Precedence:
+/// 1. Explicit `override_env_var`
+/// 2. `XDG_CONFIG_HOME/arlog/<subdir>`
+/// 3. On Windows (`is_windows == true`): `APPDATA/arlog/<subdir>` (returning `Some(HOME/.config/arlog/<subdir>)`
+///    as `legacy_dir` when `HOME` is set and distinct), falling back to `HOME/.config/arlog/<subdir>`.
+/// 4. On Unix (`is_windows == false`): `HOME/.config/arlog/<subdir>`.
+pub fn resolve_user_config_dir_with_legacy<F>(
+    override_env_var: &str,
+    subdir: &str,
+    mut get_env: F,
+    is_windows: bool,
+) -> Result<(PathBuf, Option<PathBuf>), String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(explicit) = get_env(override_env_var) {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{override_env_var} is set but empty"));
+        }
+        return Ok((PathBuf::from(trimmed), None));
+    }
+    if let Some(xdg) = get_env("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Ok((PathBuf::from(xdg).join("arlog").join(subdir), None));
+    }
+    if is_windows
+        && let Some(appdata) = get_env("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        let primary = PathBuf::from(appdata).join("arlog").join(subdir);
+        let legacy_base = get_env("HOME")
+            .filter(|h| !h.trim().is_empty())
+            .or_else(|| get_env("USERPROFILE").filter(|u| !u.trim().is_empty()));
+        let legacy = legacy_base
+            .map(|h| PathBuf::from(h).join(".config").join("arlog").join(subdir))
+            .filter(|leg| {
+                !leg.to_string_lossy()
+                    .eq_ignore_ascii_case(&primary.to_string_lossy())
+            });
+        return Ok((primary, legacy));
+    }
+    if let Some(home) = get_env("HOME")
+        && !home.trim().is_empty()
+    {
+        return Ok((
+            PathBuf::from(home)
+                .join(".config")
+                .join("arlog")
+                .join(subdir),
+            None,
+        ));
+    }
+    Err(format!(
+        "cannot resolve out-of-workspace {subdir} directory (set {override_env_var} or APPDATA/HOME/XDG_CONFIG_HOME)"
+    ))
+}
+
+pub fn resolve_policy_dir_with_legacy() -> Result<(PathBuf, Option<PathBuf>), ArlogError> {
+    resolve_user_config_dir_with_legacy(
+        POLICY_DIR_ENV_VAR,
+        "policies",
+        |k| std::env::var(k).ok(),
+        cfg!(windows),
+    )
+    .map_err(|reason| ArlogError::ConfigSealMismatch { reason })
 }
 
 pub fn resolve_policy_dir() -> Result<PathBuf, ArlogError> {
-    if let Ok(explicit) = std::env::var(POLICY_DIR_ENV_VAR) {
-        let trimmed = explicit.trim();
-        if trimmed.is_empty() {
-            return Err(ArlogError::ConfigSealMismatch {
-                reason: format!("{POLICY_DIR_ENV_VAR} is set but empty"),
-            });
-        }
-        return Ok(PathBuf::from(trimmed));
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("arlog").join("policies"));
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home)
-            .join(".config")
-            .join("arlog")
-            .join("policies"));
-    }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA")
-        && !appdata.trim().is_empty()
-    {
-        return Ok(PathBuf::from(appdata).join("arlog").join("policies"));
-    }
-    Err(ArlogError::ConfigSealMismatch {
-        reason: format!(
-            "cannot resolve out-of-workspace policy directory (set {POLICY_DIR_ENV_VAR} or HOME/XDG_CONFIG_HOME)"
-        ),
-    })
+    resolve_policy_dir_with_legacy().map(|(primary, _)| primary)
 }
 
 pub fn compute_workspace_policy_key(
@@ -110,8 +157,8 @@ pub fn verify_workspace_policy_seal(
     raw_config_bytes: &[u8],
 ) -> PolicySealInfo {
     let actual_config_blake3 = blake3::hash(raw_config_bytes).to_hex().to_string();
-    let policy_dir = match resolve_policy_dir() {
-        Ok(dir) => dir,
+    let (policy_dir, legacy_dir) = match resolve_policy_dir_with_legacy() {
+        Ok(dirs) => dirs,
         Err(err) => {
             if has_explicit_policy_dir_env() {
                 return PolicySealInfo {
@@ -129,8 +176,23 @@ pub fn verify_workspace_policy_seal(
             };
         }
     };
+    verify_workspace_policy_seal_with_dirs(
+        workspace_root,
+        raw_config_bytes,
+        &policy_dir,
+        legacy_dir.as_deref(),
+    )
+}
 
-    let (_, _, seal_path) = match resolve_validated_seal_path(&policy_dir, workspace_root) {
+pub fn verify_workspace_policy_seal_with_dirs(
+    workspace_root: &Path,
+    raw_config_bytes: &[u8],
+    policy_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> PolicySealInfo {
+    let actual_config_blake3 = blake3::hash(raw_config_bytes).to_hex().to_string();
+
+    let (_, _, seal_path) = match resolve_validated_seal_path(policy_dir, workspace_root) {
         Ok(resolved) => resolved,
         Err(err) => {
             return PolicySealInfo {
@@ -146,6 +208,23 @@ pub fn verify_workspace_policy_seal(
     let meta = match fs::symlink_metadata(&seal_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(leg_dir) = legacy_dir
+                && let Ok((_, _, leg_seal_path)) =
+                    resolve_validated_seal_path(leg_dir, workspace_root)
+                && fs::symlink_metadata(&leg_seal_path).is_ok()
+            {
+                return PolicySealInfo {
+                    status: PolicySealStatus::InvalidSeal {
+                        reason: format!(
+                            "legacy Windows policy seal found at `{}` while primary seal at `{}` is missing; run `arlog policy seal` or move the seal file to `%APPDATA%\\arlog\\policies`",
+                            leg_seal_path.display(),
+                            seal_path.display()
+                        ),
+                    },
+                    seal_path: Some(seal_path),
+                    actual_config_blake3,
+                };
+            }
             return PolicySealInfo {
                 status: PolicySealStatus::Unsealed,
                 seal_path: Some(seal_path),

@@ -8,8 +8,9 @@ use crate::core::domain::{
     MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
     MachineRegistry, PolicySealStatus, ProofStage, RequiredCompletionSuite, SecurityViolation,
     SessionState, TaskRecord, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, VERIFIER_ACTOR,
-    evaluate_required_suite_coverage, is_suspicious_test_modification, output_indicates_zero_tests,
-    strip_invisible_spoof_chars, truncate_utf8_summary, validate_identifier,
+    evaluate_required_suite_coverage, find_suspicious_test_modification,
+    output_indicates_zero_tests, strip_invisible_spoof_chars, truncate_utf8_summary,
+    validate_identifier,
 };
 use crate::core::ports::{Hasher, NoopSignatureVerifier, SignatureVerifier};
 use crate::core::services::replay::verify_event_chain;
@@ -1133,24 +1134,14 @@ fn collect_test_tampering_flags(scoped: &[&Event], flags: &mut Vec<AuditRiskFlag
             task,
             path,
             paths,
+            added,
             removed,
             ..
         } = &ev.detail
         else {
             continue;
         };
-        let mut hit_path: Option<&str> = None;
-        if !path.is_empty() && is_suspicious_test_modification(path, *removed) {
-            hit_path = Some(path.as_str());
-        }
-        if hit_path.is_none() {
-            for p in paths {
-                if is_suspicious_test_modification(p, *removed) {
-                    hit_path = Some(p.as_str());
-                    break;
-                }
-            }
-        }
+        let hit_path = find_suspicious_test_modification(path, paths, *added, *removed);
         if let Some(p) = hit_path {
             let entry = flagged
                 .entry(task.clone())

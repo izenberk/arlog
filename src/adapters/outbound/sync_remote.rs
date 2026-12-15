@@ -8,8 +8,8 @@ use fs4::fs_std::FileExt;
 
 use crate::adapters::outbound::crypto::keystore::{
     atomic_write_owner_only, ensure_owner_only_dir_safe, is_symlink_loop_io_err,
-    read_owner_only_bounded, reject_leaf_symlink_or_non_dir, validate_existing_dir_safe,
-    validate_keystore_outside_workspace,
+    read_owner_only_bounded, reject_leaf_symlink_or_non_dir, resolve_keystore_dir_with_legacy,
+    validate_existing_dir_safe, validate_keystore_outside_workspace,
 };
 use crate::adapters::outbound::filestore::ARLOG_DIR_NAME;
 use crate::adapters::outbound::relay::parse_relay_url;
@@ -220,10 +220,14 @@ impl Drop for SyncRemoteLockGuard {
 pub struct SyncRemoteStore {
     keystore_root: PathBuf,
     workspace_root_canonical: Option<PathBuf>,
+    legacy_root: Option<PathBuf>,
 }
 
 impl SyncRemoteStore {
     pub fn open(keystore_root: &Path, workspace_root: Option<&Path>) -> Result<Self, ArlogError> {
+        let legacy_root = resolve_keystore_dir_with_legacy()
+            .ok()
+            .and_then(|(primary, legacy)| (primary == keystore_root).then_some(legacy).flatten());
         match workspace_root {
             Some(ws) => {
                 let (canonical_ks, canonical_ws) =
@@ -232,6 +236,7 @@ impl SyncRemoteStore {
                 Ok(Self {
                     keystore_root: canonical_ks,
                     workspace_root_canonical: Some(canonical_ws),
+                    legacy_root,
                 })
             }
             None => {
@@ -241,9 +246,32 @@ impl SyncRemoteStore {
                 Ok(Self {
                     keystore_root: normalized_ks,
                     workspace_root_canonical: None,
+                    legacy_root,
                 })
             }
         }
+    }
+
+    pub fn with_legacy_root(mut self, legacy_root: Option<PathBuf>) -> Self {
+        self.legacy_root = legacy_root;
+        self
+    }
+
+    fn fail_if_legacy_sync_remotes_exists(&self) -> Result<(), ArlogError> {
+        if let Some(leg_root) = &self.legacy_root {
+            let leg_path = leg_root.join(SYNC_REMOTES_FILE);
+            if fs::symlink_metadata(&leg_path).is_ok() {
+                return Err(ArlogError::SyncRemoteConfigInvalid {
+                    reason: format!(
+                        "legacy Windows sync_remotes.json found at `{}` while primary config at `{}` is missing; move files to `{}` or set `ARLOG_KEYSTORE_DIR`",
+                        leg_path.display(),
+                        self.config_path().display(),
+                        self.keystore_root.display()
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -259,6 +287,7 @@ impl SyncRemoteStore {
         match fs::symlink_metadata(&self.keystore_root) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.fail_if_legacy_sync_remotes_exists()?;
                 return Ok(SyncRemotesFile::default());
             }
             Err(source) => {
@@ -409,6 +438,7 @@ impl SyncRemoteStore {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.fail_if_legacy_sync_remotes_exists()?;
                 return Ok(SyncRemotesFile::default());
             }
             Err(source) => {
