@@ -2,7 +2,7 @@
 
 ### 1. State Snapshot
 - **Release / Goal:** **`v2.3.2` Windows & Node Dogfood Hardening Patch Implemented & Red-Team Hardened (`slice-37-v2-3-2-windows-node-hardening`)** — all 5 dogfood fixes from `westride-learn` (Windows 11 + Node 24 + Vitest 5 + Claude Code) implemented, red-team audited (1 Critical, 3 High, 3 Medium, 1 Low — all 8 remediated with regression tests), and verified GREEN.
-- **Git State:** `main` with uncommitted `v2.3.2` patch changes (`Cargo.toml` = `2.3.2`, `docs/briefs/37-v2-3-2-windows-node-hardening.md`, `docs/specs/37-v2-3-2-windows-node-hardening.md`, core/adapter hardening, `tests/v2_3_2_windows_node_hardening.rs`, `docs/HANDOFF.md`).
+- **Git State:** `main` at tag `v2.3.2` (`99f22de`), with follow-up documentation restructure splitting monolithic `README.md` into a concise overview/quickstart + `docs/guides/{mcp-and-security,cross-machine-sync,cli-reference}.md` + `CHANGELOG.md` (synced to `v2.3.2`, Rust `1.88+` MSRV, and exact CLI/MCP behavior).
 - **Ledger Session:** `2026-12-15-001` (parent: `2026-12-11-001`, branch: `main`, goal: `"Ship v2.3.2: Windows/Node Dogfood Hardening Patch"`).
 
 ### 2. Completed & Verified (`v2.3.2` — Slice 37)
@@ -25,11 +25,11 @@
 - **Rejected:** Hardcoding `npm.cmd` in `--preset node`; silent fallback to legacy `%HOME%\.config\arlog` on Windows; lowering preset `green_output_max_bytes` from `16 KiB` in `v2.3.2`.
 
 ### 4. Remaining Follow-Ups
-- **Ship `v2.3.2`:** Commit `v2.3.2`, tag & push `v2.3.2`, run native Windows 11 smoke test (`cargo test --test v2_3_2_windows_node_hardening` + real `npm test` proof in `westride-learn`), and reinstall local binaries (`cargo install --path . --force`).
+- **Post-Release Verification:** Run native Windows 11 smoke test (`cargo test --test v2_3_2_windows_node_hardening` + real `npm test` proof in `westride-learn`) and reinstall local binaries (`cargo install --path . --force`).
 - **Next Minor Feature Slices (`v2.4.0` candidates):**
   - Read-only session inspection (`arlog session list` + `--session <ID>`).
   - Windows CI release target (`x86_64-pc-windows-msvc`) + cross-platform `arlog update`.
   - Tier-2 `arlog suite` CLI and `arlog audit` CLI.
 
 ### 5. Next Exact Step
-Commit & tag `v2.3.2`, verify native Windows `npm test` proof execution on `westride-learn`, then begin `req-analyzer` for `v2.4.0` (`arlog session list` + `--session <ID>` and/or Windows release packaging).
+Commit the documentation restructure (`README.md`, `CHANGELOG.md`, `docs/guides/`, `docs/HANDOFF.md`), verify native Windows `npm test` proof execution on `westride-learn`, then begin `req-analyzer` for `v2.4.0` (`arlog session list` + `--session <ID>` and/or Windows release packaging).
