@@ -80,17 +80,36 @@ impl WorkspaceRuntime {
         root: PathBuf,
         tz_override: Option<i32>,
     ) -> Result<Self, ArlogError> {
+        Self::open_with_options(root, tz_override, None)
+    }
+
+    pub fn open_with_options(
+        root: PathBuf,
+        tz_override: Option<i32>,
+        session_override: Option<&str>,
+    ) -> Result<Self, ArlogError> {
         if !root.join(ARLOG_DIR_NAME).join("HEAD").is_file() {
             return Err(ArlogError::NotInitialized);
         }
 
         let clock = Arc::new(SystemClock::new());
         let hasher = Arc::new(Blake3Hasher);
-        let store = Arc::new(FileStore::new(
-            &root,
-            Arc::clone(&hasher),
-            Arc::clone(&clock),
-        ));
+        let store = match session_override {
+            Some(sid) => Arc::new(FileStore::with_pinned_session(
+                &root,
+                Arc::clone(&hasher),
+                Arc::clone(&clock),
+                sid.to_owned(),
+            )?),
+            None => Arc::new(FileStore::new(
+                &root,
+                Arc::clone(&hasher),
+                Arc::clone(&clock),
+            )),
+        };
+        if session_override.is_some() {
+            let _ = store.pinned_session_location()?;
+        }
 
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
         let (config, applied_config_digest, policy_seal_status, machines_digest, signer) = {

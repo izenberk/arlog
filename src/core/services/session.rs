@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 use crate::core::domain::{
-    AuthorityTier, DEFAULT_BRANCH, Event, EventDetail, MAX_EVENT_BYTES, PendingHumanGate,
-    SCHEMA_VERSION_V1, SessionState, TaskStatus, VERIFIER_ACTOR, validate_identifier,
-    validate_session_id,
+    AuthorityTier, DEFAULT_BRANCH, Event, EventDetail, MAX_EVENT_BYTES, MAX_SESSION_EXPLICIT_IDS,
+    MAX_SESSION_KEEP_LAST, PendingHumanGate, SCHEMA_VERSION_V1, SessionHealth, SessionLifecycleOp,
+    SessionLifecyclePlan, SessionLocation, SessionSelector, SessionState, SessionSummary,
+    TaskStatus, VERIFIER_ACTOR, validate_identifier, validate_iso_date, validate_session_id,
 };
 use crate::core::ports::{Clock, EventSigner, Hasher, NoopEventSigner};
 use crate::error::ArlogError;
@@ -302,4 +303,611 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     input.get(..end).unwrap_or("")
+}
+
+const MAX_BLOCKED_REASON_ENTRIES: usize = 10;
+
+/// Extracts a validated `YYYY-MM-DD` date prefix from a dated session ID (`YYYY-MM-DD-...`).
+/// Non-dated custom session IDs return `None` so `--before` never accidentally selects them.
+pub fn parse_session_date_prefix(session_id: &str) -> Option<&str> {
+    if session_id.len() < 11 || session_id.as_bytes().get(10) != Some(&b'-') {
+        return None;
+    }
+    let prefix = session_id.get(..10)?;
+    validate_iso_date(prefix).ok()?;
+    Some(prefix)
+}
+
+/// Pure, deterministic planner for `arlog session archive` and `arlog session prune`.
+/// Validates selector bounds, active `HEAD` protection, archive-collision rules, and
+/// halted/open/corrupt `--force` gating across the entire batch before any disk mutation.
+pub fn plan_session_lifecycle(
+    sessions: &[SessionSummary],
+    op: SessionLifecycleOp,
+    selector: &SessionSelector,
+    force: bool,
+) -> Result<SessionLifecyclePlan, ArlogError> {
+    let target_location = op.target_location();
+    let verb = op.verb();
+
+    let mut scoped: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.location == target_location)
+        .collect();
+
+    let archived_ids: BTreeSet<&str> = sessions
+        .iter()
+        .filter(|s| s.location == SessionLocation::Archived)
+        .map(|s| s.session_id.as_str())
+        .collect();
+
+    let mut candidates: Vec<&SessionSummary> = Vec::new();
+    let mut skipped_active = false;
+
+    match selector {
+        SessionSelector::Ids(ids) => {
+            if ids.is_empty() {
+                return Err(ArlogError::InvalidInput {
+                    field: "ids",
+                    reason: "must specify at least one session ID or retention selector",
+                });
+            }
+            if ids.len() > MAX_SESSION_EXPLICIT_IDS {
+                return Err(ArlogError::InvalidInput {
+                    field: "ids",
+                    reason: "exceeds maximum of 1024 explicit session IDs per invocation",
+                });
+            }
+            let mut unique_ids: BTreeSet<&str> = BTreeSet::new();
+            for raw_id in ids {
+                validate_session_id(raw_id)?;
+                unique_ids.insert(raw_id.as_str());
+            }
+            for id in unique_ids {
+                let found = scoped
+                    .iter()
+                    .copied()
+                    .find(|s| s.session_id == id)
+                    .ok_or_else(|| ArlogError::SessionNotFound {
+                        session_id: id.to_owned(),
+                    })?;
+                candidates.push(found);
+            }
+        }
+        SessionSelector::KeepLast(keep_n) => {
+            let min_keep = match target_location {
+                SessionLocation::Live => 1,
+                SessionLocation::Archived => 0,
+            };
+            if *keep_n < min_keep || *keep_n > MAX_SESSION_KEEP_LAST {
+                return Err(ArlogError::InvalidInput {
+                    field: "keep_last",
+                    reason: if target_location == SessionLocation::Live {
+                        "must be between 1 and 4096 for live sessions"
+                    } else {
+                        "must be between 0 and 4096 for archived sessions"
+                    },
+                });
+            }
+            // Sort newest lexicographical session_id first.
+            scoped.sort_by(|a, b| b.session_id.cmp(&a.session_id));
+
+            match target_location {
+                SessionLocation::Live => {
+                    let active_count = scoped.iter().filter(|s| s.is_active).count();
+                    let active_in_top_n = scoped.iter().take(*keep_n).any(|s| s.is_active);
+                    if active_count > 0 && !active_in_top_n {
+                        skipped_active = true;
+                    }
+                    let mut remaining_non_active_keep = keep_n.saturating_sub(active_count);
+                    for s in scoped {
+                        if s.is_active {
+                            continue;
+                        }
+                        if remaining_non_active_keep > 0 {
+                            remaining_non_active_keep -= 1;
+                        } else {
+                            candidates.push(s);
+                        }
+                    }
+                }
+                SessionLocation::Archived => {
+                    for s in scoped.into_iter().skip(*keep_n) {
+                        candidates.push(s);
+                    }
+                }
+            }
+        }
+        SessionSelector::BeforeDate(cutoff) => {
+            validate_iso_date(cutoff)?;
+            for s in scoped {
+                if let Some(date_prefix) = parse_session_date_prefix(&s.session_id)
+                    && date_prefix < cutoff.as_str()
+                {
+                    if s.is_active {
+                        skipped_active = true;
+                    } else {
+                        candidates.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+
+    // Pre-flight safety checks across ALL candidates before any filesystem mutation.
+    for s in &candidates {
+        if s.is_active {
+            return Err(ArlogError::SessionLifecycleBlocked {
+                reason: format!("cannot {verb} active HEAD session `{}`", s.session_id),
+            });
+        }
+    }
+
+    if op == SessionLifecycleOp::Archive {
+        for s in &candidates {
+            if archived_ids.contains(s.session_id.as_str()) {
+                return Err(ArlogError::SessionAlreadyArchived {
+                    session_id: s.session_id.clone(),
+                });
+            }
+        }
+    }
+
+    if !force {
+        let mut blocked_details: Vec<String> = Vec::new();
+        let mut total_blocked: usize = 0;
+        for s in &candidates {
+            let mut reasons: Vec<String> = Vec::new();
+            match s.health {
+                SessionHealth::Corrupt => reasons.push("corrupt".to_owned()),
+                SessionHealth::Halted => reasons.push("halted".to_owned()),
+                SessionHealth::Ok => {}
+            }
+            if s.open_tasks > 0 {
+                reasons.push(format!("{} open task(s)", s.open_tasks));
+            }
+            if s.pending_gates > 0 {
+                reasons.push(format!("{} pending gate(s)", s.pending_gates));
+            }
+            if !reasons.is_empty() {
+                total_blocked = total_blocked.saturating_add(1);
+                if blocked_details.len() < MAX_BLOCKED_REASON_ENTRIES {
+                    blocked_details.push(format!("{} ({})", s.session_id, reasons.join(", ")));
+                }
+            }
+        }
+        if total_blocked > 0 {
+            let overflow = total_blocked.saturating_sub(blocked_details.len());
+            let suffix = if overflow > 0 {
+                format!(" (+{overflow} more)")
+            } else {
+                String::new()
+            };
+            return Err(ArlogError::SessionLifecycleBlocked {
+                reason: format!(
+                    "cannot {verb} {total_blocked} session(s) without --force: {}{suffix}",
+                    blocked_details.join("; ")
+                ),
+            });
+        }
+    }
+
+    Ok(SessionLifecyclePlan {
+        op,
+        targets: candidates.into_iter().cloned().collect(),
+        skipped_active,
+    })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn mk_session(
+        id: &str,
+        location: SessionLocation,
+        is_active: bool,
+        health: SessionHealth,
+        open_tasks: usize,
+        pending_gates: usize,
+    ) -> SessionSummary {
+        SessionSummary {
+            session_id: id.to_owned(),
+            location,
+            is_active,
+            parent_session: None,
+            default_branch: Some("main".to_owned()),
+            branch_count: 1,
+            total_events: 2,
+            open_tasks,
+            pending_gates,
+            health,
+            corrupt_reason: (health == SessionHealth::Corrupt).then(|| "bad json".to_owned()),
+            disk_bytes: 512,
+        }
+    }
+
+    #[test]
+    fn iso_date_validation_and_prefix_parsing() {
+        assert!(validate_iso_date("2024-02-29").is_ok()); // leap year
+        assert!(validate_iso_date("2000-02-29").is_ok()); // divisible by 400
+        assert!(validate_iso_date("2026-02-29").is_err()); // non-leap
+        assert!(validate_iso_date("1900-02-29").is_err()); // century non-leap
+        assert!(validate_iso_date("2026-13-01").is_err());
+        assert!(validate_iso_date("2026-04-31").is_err());
+        assert!(validate_iso_date("2026-00-10").is_err());
+        assert!(validate_iso_date("0000-01-01").is_err());
+        assert!(validate_iso_date("2026/01/01").is_err());
+
+        assert_eq!(
+            parse_session_date_prefix("2026-12-24-001"),
+            Some("2026-12-24")
+        );
+        assert_eq!(parse_session_date_prefix("2026-12-24"), None);
+        assert_eq!(parse_session_date_prefix("legacy-s1"), None);
+        assert_eq!(parse_session_date_prefix("2026-02-30-001"), None);
+    }
+
+    #[test]
+    fn keep_last_retains_head_and_newest_sessions() {
+        let sessions = vec![
+            mk_session(
+                "2026-12-20-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-21-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-22-001",
+                SessionLocation::Live,
+                true,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-23-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+        ];
+
+        // keep-last 1 retains only HEAD even though 2026-12-23-001 is lexicographically newer
+        let plan = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::Archive,
+            &SessionSelector::KeepLast(1),
+            false,
+        )
+        .expect("keep-last 1 should succeed");
+        let ids: Vec<&str> = plan.targets.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["2026-12-20-001", "2026-12-21-001", "2026-12-23-001"]
+        );
+        assert!(plan.skipped_active);
+
+        // keep-last 2 retains HEAD + newest non-active (2026-12-23-001)
+        let plan2 = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::PruneLive,
+            &SessionSelector::KeepLast(2),
+            false,
+        )
+        .expect("keep-last 2 should succeed");
+        let ids2: Vec<&str> = plan2
+            .targets
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ids2, vec!["2026-12-20-001", "2026-12-21-001"]);
+    }
+
+    #[test]
+    fn before_date_ignores_custom_ids_and_skips_head() {
+        let sessions = vec![
+            mk_session(
+                "2026-11-01-001",
+                SessionLocation::Live,
+                true,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-11-15-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-01-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "custom-session",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+        ];
+        let plan = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::Archive,
+            &SessionSelector::BeforeDate("2026-12-01".to_owned()),
+            false,
+        )
+        .expect("before selector should succeed");
+        let ids: Vec<&str> = plan.targets.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["2026-11-15-001"]);
+        assert!(plan.skipped_active);
+    }
+
+    #[test]
+    fn safety_gates_block_head_collision_and_unforced_risks() {
+        let sessions = vec![
+            mk_session(
+                "2026-12-20-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-20-001",
+                SessionLocation::Archived,
+                false,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-21-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Halted,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-22-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Ok,
+                1,
+                0,
+            ),
+            mk_session(
+                "2026-12-23-001",
+                SessionLocation::Live,
+                false,
+                SessionHealth::Corrupt,
+                0,
+                0,
+            ),
+            mk_session(
+                "2026-12-24-001",
+                SessionLocation::Live,
+                true,
+                SessionHealth::Ok,
+                0,
+                0,
+            ),
+        ];
+
+        // HEAD blocked even with --force
+        let err = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::PruneLive,
+            &SessionSelector::Ids(vec!["2026-12-24-001".to_owned()]),
+            true,
+        )
+        .expect_err("HEAD must be blocked even with force");
+        assert!(matches!(err, ArlogError::SessionLifecycleBlocked { .. }));
+
+        // Archive collision blocked even with --force
+        let err = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::Archive,
+            &SessionSelector::Ids(vec!["2026-12-20-001".to_owned()]),
+            true,
+        )
+        .expect_err("archive collision must be blocked");
+        assert!(matches!(err, ArlogError::SessionAlreadyArchived { .. }));
+
+        // Halted/open/corrupt blocked without --force
+        let err = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::PruneLive,
+            &SessionSelector::Ids(vec![
+                "2026-12-21-001".to_owned(),
+                "2026-12-22-001".to_owned(),
+                "2026-12-23-001".to_owned(),
+            ]),
+            false,
+        )
+        .expect_err("risky sessions must block without force");
+        assert!(matches!(err, ArlogError::SessionLifecycleBlocked { .. }));
+
+        // Allowed with --force
+        let plan = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::PruneLive,
+            &SessionSelector::Ids(vec![
+                "2026-12-21-001".to_owned(),
+                "2026-12-22-001".to_owned(),
+                "2026-12-23-001".to_owned(),
+            ]),
+            true,
+        )
+        .expect("force should permit pruning halted/open/corrupt historical sessions");
+        assert_eq!(plan.targets.len(), 3);
+
+        // keep-last 0 allowed for PruneArchived, rejected for PruneLive
+        assert!(matches!(
+            plan_session_lifecycle(
+                &sessions,
+                SessionLifecycleOp::PruneLive,
+                &SessionSelector::KeepLast(0),
+                false,
+            ),
+            Err(ArlogError::InvalidInput {
+                field: "keep_last",
+                ..
+            })
+        ));
+        let archived_plan = plan_session_lifecycle(
+            &sessions,
+            SessionLifecycleOp::PruneArchived,
+            &SessionSelector::KeepLast(0),
+            false,
+        )
+        .expect("keep-last 0 allowed for archived");
+        assert_eq!(archived_plan.targets.len(), 1);
+        assert_eq!(archived_plan.targets[0].session_id, "2026-12-20-001");
+    }
+
+    #[test]
+    fn explicit_ids_cap_enforced() {
+        let too_many: Vec<String> = (0..=MAX_SESSION_EXPLICIT_IDS)
+            .map(|i| format!("2026-01-01-{i:04}"))
+            .collect();
+        let err = plan_session_lifecycle(
+            &[],
+            SessionLifecycleOp::Archive,
+            &SessionSelector::Ids(too_many),
+            false,
+        )
+        .expect_err("should enforce MAX_SESSION_EXPLICIT_IDS");
+        assert!(matches!(err, ArlogError::InvalidInput { field: "ids", .. }));
+    }
+
+    #[test]
+    fn rt_property_plan_session_lifecycle_invariants() {
+        let mut seed: u64 = 0x5E55_1040_CAFE_BABE;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for case in 0..120 {
+            let count = ((next_u64() % 12) + 1) as usize;
+            let mut sessions = Vec::new();
+            let active_idx = (next_u64() % count as u64) as usize;
+            for i in 0..count {
+                let day = ((next_u64() % 28) + 1) as u8;
+                let month = ((next_u64() % 12) + 1) as u8;
+                let sid = if next_u64().is_multiple_of(5) {
+                    format!("custom-{case}-{i}")
+                } else {
+                    format!("2026-{month:02}-{day:02}-{i:03}")
+                };
+                let loc = if i == active_idx || !next_u64().is_multiple_of(3) {
+                    SessionLocation::Live
+                } else {
+                    SessionLocation::Archived
+                };
+                let health = match next_u64() % 5 {
+                    0 => SessionHealth::Halted,
+                    1 => SessionHealth::Corrupt,
+                    _ => SessionHealth::Ok,
+                };
+                let open_tasks = if next_u64().is_multiple_of(4) { 1 } else { 0 };
+                let pending_gates = if next_u64().is_multiple_of(4) { 1 } else { 0 };
+                sessions.push(mk_session(
+                    &sid,
+                    loc,
+                    i == active_idx && loc == SessionLocation::Live,
+                    health,
+                    open_tasks,
+                    pending_gates,
+                ));
+                // Occasionally add a duplicate archived entry for collision coverage
+                if loc == SessionLocation::Live && next_u64().is_multiple_of(7) {
+                    sessions.push(mk_session(
+                        &sid,
+                        SessionLocation::Archived,
+                        false,
+                        SessionHealth::Ok,
+                        0,
+                        0,
+                    ));
+                }
+            }
+
+            let archived_ids: BTreeSet<&str> = sessions
+                .iter()
+                .filter(|s| s.location == SessionLocation::Archived)
+                .map(|s| s.session_id.as_str())
+                .collect();
+
+            let ops = [
+                SessionLifecycleOp::Archive,
+                SessionLifecycleOp::PruneLive,
+                SessionLifecycleOp::PruneArchived,
+            ];
+            let selectors = [
+                SessionSelector::KeepLast(1),
+                SessionSelector::KeepLast(3),
+                SessionSelector::BeforeDate("2026-07-01".to_owned()),
+            ];
+
+            for op in ops {
+                for selector in &selectors {
+                    for force in [false, true] {
+                        if let Ok(plan) = plan_session_lifecycle(&sessions, op, selector, force) {
+                            // (a) Never targets active HEAD regardless of force
+                            assert!(plan.targets.iter().all(|t| !t.is_active));
+                            // (b) Archive targets never collide with archived IDs
+                            if op == SessionLifecycleOp::Archive {
+                                assert!(
+                                    plan.targets
+                                        .iter()
+                                        .all(|t| !archived_ids.contains(t.session_id.as_str()))
+                                );
+                            }
+                            // (c) Unforced targets are strictly clean
+                            if !force {
+                                assert!(plan.targets.iter().all(|t| {
+                                    t.health == SessionHealth::Ok
+                                        && t.open_tasks == 0
+                                        && t.pending_gates == 0
+                                }));
+                            }
+                            // (d) Strictly sorted and deduplicated
+                            for pair in plan.targets.windows(2) {
+                                assert!(pair[0].session_id < pair[1].session_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

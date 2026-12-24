@@ -158,6 +158,10 @@ pub enum McpToolErrorCode {
     RelayNotFound,
     SyncRemoteConfigInvalid,
     SyncRemoteNotConfigured,
+    SessionNotFound,
+    SessionAlreadyArchived,
+    SessionLifecycleBlocked,
+    SessionLimitExceeded,
 }
 
 impl McpToolErrorCode {
@@ -218,6 +222,10 @@ impl McpToolErrorCode {
             ArlogError::RelayNotFound { .. } => Self::RelayNotFound,
             ArlogError::SyncRemoteConfigInvalid { .. } => Self::SyncRemoteConfigInvalid,
             ArlogError::SyncRemoteNotConfigured { .. } => Self::SyncRemoteNotConfigured,
+            ArlogError::SessionNotFound { .. } => Self::SessionNotFound,
+            ArlogError::SessionAlreadyArchived { .. } => Self::SessionAlreadyArchived,
+            ArlogError::SessionLifecycleBlocked { .. } => Self::SessionLifecycleBlocked,
+            ArlogError::SessionLimitExceeded { .. } => Self::SessionLimitExceeded,
         }
     }
 }
@@ -551,6 +559,12 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         | ArlogError::SyncRemoteConfigInvalid { .. }
         | ArlogError::SyncRemoteNotConfigured { .. } => {
             "Sync and relay operations are Tier-2 CLI only. Ask a human operator to inspect sync or relay status via CLI."
+        }
+        ArlogError::SessionNotFound { .. }
+        | ArlogError::SessionAlreadyArchived { .. }
+        | ArlogError::SessionLifecycleBlocked { .. }
+        | ArlogError::SessionLimitExceeded { .. } => {
+            "Session lifecycle operations are Tier-2 CLI only. Ask a human operator to run `arlog session list` via CLI."
         }
     }
 }

@@ -249,4 +249,16 @@ pub enum ArlogError {
 
     #[error("sync remote not configured: {reason}")]
     SyncRemoteNotConfigured { reason: String },
+
+    #[error("session `{session_id}` not found")]
+    SessionNotFound { session_id: String },
+
+    #[error("session `{session_id}` is already archived in .arlog/archive/")]
+    SessionAlreadyArchived { session_id: String },
+
+    #[error("session lifecycle operation blocked: {reason}")]
+    SessionLifecycleBlocked { reason: String },
+
+    #[error("session/branch scan limit exceeded ({count} > maximum {max})")]
+    SessionLimitExceeded { count: usize, max: usize },
 }

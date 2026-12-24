@@ -1,7 +1,7 @@
 mod dashboard;
 mod handoff;
 mod markdown;
-mod sanitize;
+pub(crate) mod sanitize;
 mod task_handoff;
 
 use std::cmp::Ordering;

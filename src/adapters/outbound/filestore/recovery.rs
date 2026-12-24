@@ -8,6 +8,7 @@ use crate::adapters::outbound::filestore::segments::{
     MAX_FORK_DEPTH, SegmentAnomaly, TornTailInfo, append_line_with_rotation, list_segments,
     quarantine_and_truncate_tail, scan_segment,
 };
+use crate::adapters::outbound::filestore::sessions::verify_dir_not_symlink;
 use crate::core::domain::{
     BranchMeta, Config, Event, EventDetail, SCHEMA_VERSION_V1, SecurityViolation, SessionState,
     VERIFIER_ACTOR, validate_branch_name,
@@ -346,6 +347,11 @@ pub fn prepare_unhalt_state<H: Hasher>(
     hasher: &H,
 ) -> Result<SessionState, ArlogError> {
     let branch_dir = branches_root.join(branch);
+    if !verify_dir_not_symlink(&branch_dir, branch, "branch directory")? {
+        return Err(ArlogError::BranchNotFound {
+            branch: branch.to_owned(),
+        });
+    }
     let meta: BranchMeta = read_json_file_bounded(
         &branch_dir.join(META_FILE_NAME),
         MAX_METADATA_JSON_BYTES,
@@ -458,7 +464,7 @@ pub fn read_branch_for_audit_diagnosis_with_anomalies<H: Hasher>(
 ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
     validate_branch_name(target_branch)?;
     let branch_dir = branches_root.join(target_branch);
-    if !branch_dir.is_dir() {
+    if !verify_dir_not_symlink(&branch_dir, target_branch, "branch directory")? {
         return Err(ArlogError::BranchNotFound {
             branch: target_branch.to_owned(),
         });
@@ -529,7 +535,7 @@ fn read_full_chain_with_mode<H: Hasher>(
 
         validate_branch_name(&current_branch)?;
         let dir: PathBuf = branches_root.join(&current_branch);
-        if !dir.is_dir() {
+        if !verify_dir_not_symlink(&dir, &current_branch, "branch directory")? {
             return Err(ArlogError::BranchNotFound {
                 branch: current_branch,
             });

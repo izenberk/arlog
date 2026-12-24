@@ -203,6 +203,15 @@ pub(crate) fn handle_session<WOut: Write>(
             let _ = writeln_out(stdout, &summary)?;
             Ok(EXIT_OK)
         }
+        SessionCommand::List(list_args) => {
+            super::sessions::handle_session_list(list_args, rt, branch_override, stdout)
+        }
+        SessionCommand::Archive(archive_args) => {
+            super::sessions::handle_session_archive(archive_args, rt, branch_override, stdout)
+        }
+        SessionCommand::Prune(prune_args) => {
+            super::sessions::handle_session_prune(prune_args, rt, branch_override, stdout)
+        }
     }
 }
 
@@ -482,6 +491,7 @@ pub(crate) fn handle_status<WOut: Write>(
 
     let mut dashboard = rt.projector.to_dashboard_with_options(&state, args.all);
     if !state.halted
+        && rt.store.pinned_session().is_none()
         && let Ok(Some(md_seq)) = rt.store.session_markdown_last_seq(&branch)
         && md_seq < state.last_seq
     {
@@ -917,11 +927,12 @@ pub(crate) fn handle_mcp<RIn: BufRead, WOut: Write, WErr: Write>(
     )
 }
 
-pub(crate) fn open_runtime(
+pub(crate) fn open_runtime_with_session(
     cwd: &Path,
     workspace_override: Option<&Path>,
     tz_override: Option<i32>,
+    session_override: Option<&str>,
 ) -> Result<WorkspaceRuntime, ArlogError> {
     let root = discover_workspace_root(cwd, workspace_override)?;
-    WorkspaceRuntime::open_with_tz_override(root, tz_override)
+    WorkspaceRuntime::open_with_options(root, tz_override, session_override)
 }

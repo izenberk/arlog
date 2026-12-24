@@ -23,6 +23,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub branch: Option<String>,
 
+    /// Target historical or archived session ID for strictly read-only inspection
+    #[arg(long, global = true)]
+    pub session: Option<String>,
+
     /// Display timezone offset (e.g. +07:00, -05:00, UTC; overrides ARLOG_TZ and config.json)
     #[arg(long, global = true, allow_hyphen_values = true)]
     pub tz: Option<String>,
@@ -68,8 +72,10 @@ pub enum Command {
     Allowlist(AllowlistArgs),
     /// Manage out-of-workspace Tier-2 policy seal for .arlog/config.json (Tier 2 HumanCli)
     Policy(PolicyArgs),
-    /// Manage ledger session rollover (Tier 2 HumanCli)
+    /// Manage ledger sessions (rollover, list, archive, prune) (Tier 2 HumanCli)
     Session(SessionArgs),
+    /// Inspect ledger branches for the active or --session target
+    Branch(BranchArgs),
     /// Claim, release, or forcibly reclaim a task on the active branch (Tier 2 HumanCli)
     Claim(ClaimArgs),
     /// Manage per-machine Ed25519 identity and trusted peer registry (Tier 2 HumanCli)
@@ -448,6 +454,116 @@ pub struct SessionArgs {
 pub enum SessionCommand {
     /// Start a fresh genesis-anchored session (YYYY-MM-DD-NNN) and swap .arlog/HEAD atomically
     New(SessionNewArgs),
+    /// List live and/or archived sessions with lineage, health, and sync capacity
+    List(SessionListArgs),
+    /// Move closed historical sessions from .arlog/sessions/ into .arlog/archive/
+    Archive(SessionArchiveArgs),
+    /// Permanently delete selected historical sessions (live or --archived)
+    Prune(SessionPruneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SessionListArgs {
+    /// List only archived sessions in .arlog/archive/
+    #[arg(long, conflicts_with = "all")]
+    pub archived: bool,
+
+    /// List both live (.arlog/sessions/) and archived (.arlog/archive/) sessions
+    #[arg(long, conflicts_with = "archived")]
+    pub all: bool,
+
+    /// Emit session list as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("archive_selector")
+        .required(true)
+        .multiple(false)
+        .args(["ids", "keep_last", "before"])
+))]
+pub struct SessionArchiveArgs {
+    /// Explicit historical session IDs to archive
+    #[arg(value_name = "SESSION_ID")]
+    pub ids: Vec<String>,
+
+    /// Keep the newest N live sessions (HEAD is always retained) and archive older ones (1..=4096)
+    #[arg(long)]
+    pub keep_last: Option<usize>,
+
+    /// Archive live sessions with YYYY-MM-DD prefix strictly before this calendar date
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub before: Option<String>,
+
+    /// Preview matching sessions and run safety checks without mutating disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Allow archiving halted, corrupt, or open-task/pending-gate historical sessions (never affects HEAD)
+    #[arg(long)]
+    pub force: bool,
+
+    /// Emit archive plan/result as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("prune_selector")
+        .required(true)
+        .multiple(false)
+        .args(["ids", "keep_last", "before"])
+))]
+pub struct SessionPruneArgs {
+    /// Prune archived sessions in .arlog/archive/ instead of live sessions in .arlog/sessions/
+    #[arg(long)]
+    pub archived: bool,
+
+    /// Explicit historical session IDs to permanently delete
+    #[arg(value_name = "SESSION_ID")]
+    pub ids: Vec<String>,
+
+    /// Keep the newest N sessions and prune older ones (1..=4096 live, 0..=4096 --archived)
+    #[arg(long)]
+    pub keep_last: Option<usize>,
+
+    /// Prune sessions with YYYY-MM-DD prefix strictly before this calendar date
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub before: Option<String>,
+
+    /// Preview matching sessions and run safety checks without mutating disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Allow pruning halted, corrupt, or open-task/pending-gate historical sessions (never affects HEAD)
+    #[arg(long)]
+    pub force: bool,
+
+    /// Emit prune plan/result as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BranchArgs {
+    #[command(subcommand)]
+    pub command: BranchCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchCommand {
+    /// List branches in the active session (or --session <ID>)
+    List(BranchListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BranchListArgs {
+    /// Emit branch list as pretty JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

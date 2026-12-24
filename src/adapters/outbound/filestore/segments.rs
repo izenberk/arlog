@@ -1,11 +1,11 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
 
-use crate::adapters::outbound::filestore::io::sync_dir;
-use crate::core::domain::{Event, MAX_EVENT_BYTES, validate_serialized_event_size};
+use crate::adapters::outbound::filestore::io::{open_regular_file_nofollow, sync_dir};
+use crate::core::domain::{DEFAULT_BRANCH, Event, MAX_EVENT_BYTES, validate_serialized_event_size};
 use crate::error::ArlogError;
 
 pub const MAX_QUARANTINE_BYTES: usize = 1_048_576;
@@ -72,6 +72,20 @@ pub fn list_segments(branch_dir: &Path) -> Result<Vec<(u64, PathBuf)>, ArlogErro
         if let Some(name_str) = name.to_str()
             && let Some(index) = parse_segment_index(name_str)
         {
+            let ftype = entry.file_type().map_err(|source| ArlogError::Io {
+                context: "stat branch segment entry",
+                source,
+            })?;
+            if ftype.is_symlink() {
+                return Err(ArlogError::CorruptLedger {
+                    branch: DEFAULT_BRANCH.to_owned(),
+                    seq: None,
+                    reason: format!(
+                        "symlink detected at ledger segment `{}`",
+                        entry.path().display()
+                    ),
+                });
+            }
             segments.push((index, entry.path()));
         }
     }
@@ -80,17 +94,7 @@ pub fn list_segments(branch_dir: &Path) -> Result<Vec<(u64, PathBuf)>, ArlogErro
 }
 
 pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, ArlogError> {
-    let file = File::open(path).map_err(|source| ArlogError::Io {
-        context: "open ledger segment",
-        source,
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|source| ArlogError::Io {
-            context: "stat ledger segment",
-            source,
-        })?
-        .len();
+    let (file, file_len) = open_regular_file_nofollow(path, "open ledger segment")?;
 
     let mut reader = BufReader::new(file);
     let mut events = Vec::new();

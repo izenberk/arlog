@@ -40,10 +40,10 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 
 ## Phase 2 — `v2.4.0`: Operator Ergonomics, Inspection & Windows Distribution
 
-### Slice 40 — Historical Session & Branch Lifecycle (`P1`)
-- [ ] `arlog session list` and read-only `--session <ID>` inspection across historical sessions.
-- [ ] `arlog branch list` CLI parity with MCP `arlog_get_branch_state`.
-- [ ] `arlog session archive` / `prune` management before hitting the `MAX_SYNC_SESSIONS` (1,024) sync ceiling.
+### Slice 40 — Historical Session & Branch Lifecycle (`P1`) — **Done (Red-Team Hardened)**
+- [x] `arlog session list` and read-only `--session <ID>` inspection across historical sessions (with transparent `.arlog/archive/` fallback).
+- [x] `arlog branch list` CLI parity with MCP `arlog_get_branch_state`.
+- [x] `arlog session archive` / `prune` management before hitting the `MAX_SYNC_SESSIONS` (1,024) sync ceiling.
 
 ### Slice 41 — CLI Audit & Proof Inspection Parity (`P1`)
 - [ ] `arlog audit` CLI exposing the 30-rule audit engine (`--format json|text`, CI exit codes).

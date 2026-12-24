@@ -323,6 +323,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         F: FnOnce(&LocalWorkspaceSnapshot) -> Result<(SyncPlan, R), ArlogError>,
         P: FnOnce(&Path) -> Result<Q, ArlogError>,
     {
+        self.ensure_not_pinned("sync import")?;
         let (_guard, head, config) = self.lock_and_load_workspace(!dry_run)?;
         let machines = self.read_machine_registry_unlocked()?;
         let local = self.snapshot_local_unlocked(&head, machines)?;
@@ -348,6 +349,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     where
         F: FnOnce(&LocalWorkspaceSnapshot) -> Result<(Vec<SyncPlan>, R), ArlogError>,
     {
+        self.ensure_not_pinned("sync import")?;
         let (_guard, head, config) = self.lock_and_load_workspace(!dry_run)?;
         let machines = self.read_machine_registry_unlocked()?;
         let local = self.snapshot_local_unlocked(&head, machines)?;

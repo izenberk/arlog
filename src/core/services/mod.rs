@@ -31,7 +31,10 @@ pub use replay::{
     AttestationVerificationSummary, replay_state_until, verify_event_attestations,
     verify_event_chain,
 };
-pub use session::{RolloverPlan, plan_session_rollover, plan_session_rollover_with_signer};
+pub use session::{
+    RolloverPlan, parse_session_date_prefix, plan_session_lifecycle, plan_session_rollover,
+    plan_session_rollover_with_signer,
+};
 pub use sync_planner::{
     apply_plan_to_snapshot, derive_autofork_branch_name, plan_sync_import, rebuild_session_state,
 };

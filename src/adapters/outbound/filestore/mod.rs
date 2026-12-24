@@ -3,6 +3,7 @@ pub mod lock;
 pub mod recovery;
 pub mod relay_store;
 pub mod segments;
+pub mod sessions;
 pub mod sync;
 
 pub use relay_store::FileRelayStore;
@@ -48,6 +49,7 @@ const CONFIG_FILE_NAME: &str = "config.json";
 pub const MACHINES_FILE_NAME: &str = "machines.json";
 const QUARANTINE_DIR_NAME: &str = "quarantine";
 pub(crate) const SESSIONS_DIR_NAME: &str = "sessions";
+pub(crate) const ARCHIVE_DIR_NAME: &str = "archive";
 pub(crate) const BRANCHES_DIR_NAME: &str = "branches";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,7 @@ pub struct FileStore<H, C> {
     arlog_dir: PathBuf,
     hasher: H,
     clock: C,
+    pinned_session: Option<String>,
 }
 
 impl<H: Hasher, C: Clock> FileStore<H, C> {
@@ -81,7 +84,39 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             arlog_dir: workspace_root.as_ref().join(ARLOG_DIR_NAME),
             hasher,
             clock,
+            pinned_session: None,
         }
+    }
+
+    /// Creates a strictly read-only `FileStore` pinned to a specific historical or live
+    /// `session_id` (resolving `.arlog/sessions/<ID>` first, then `.arlog/archive/<ID>`).
+    /// All write/mutation methods on a pinned store fail closed with `ArlogError::ReadOnlyMode`.
+    pub fn with_pinned_session(
+        workspace_root: impl AsRef<Path>,
+        hasher: H,
+        clock: C,
+        session_id: String,
+    ) -> Result<Self, ArlogError> {
+        validate_session_id(&session_id)?;
+        Ok(Self {
+            arlog_dir: workspace_root.as_ref().join(ARLOG_DIR_NAME),
+            hasher,
+            clock,
+            pinned_session: Some(session_id),
+        })
+    }
+
+    pub fn pinned_session(&self) -> Option<&str> {
+        self.pinned_session.as_deref()
+    }
+
+    pub(crate) fn ensure_not_pinned(&self, action: &str) -> Result<(), ArlogError> {
+        if self.pinned_session.is_some() {
+            return Err(ArlogError::ReadOnlyMode {
+                action: action.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     pub fn arlog_dir(&self) -> &Path {
@@ -135,6 +170,9 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         &self,
         exclusive: bool,
     ) -> Result<(FileLockGuard, HeadPointer), ArlogError> {
+        if exclusive {
+            self.ensure_not_pinned("acquire exclusive workspace lock")?;
+        }
         if !self.head_path().is_file() {
             return Err(ArlogError::NotInitialized);
         }
@@ -184,12 +222,16 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     }
 
     pub fn save_config(&self, config: &Config) -> Result<(), ArlogError> {
+        self.ensure_not_pinned("save workspace config")?;
         config.validate()?;
         let (_guard, _, _) = self.lock_and_load_workspace(true)?;
         atomic_write_json(&self.config_path(), config, "save workspace config")
     }
 
     pub fn acquire_workspace_lock(&self, exclusive: bool) -> Result<FileLockGuard, ArlogError> {
+        if exclusive {
+            self.ensure_not_pinned("acquire exclusive workspace lock")?;
+        }
         if !self.head_path().is_file() {
             return Err(ArlogError::NotInitialized);
         }
@@ -211,6 +253,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     where
         F: FnOnce(&mut Config) -> Result<R, ArlogError>,
     {
+        self.ensure_not_pinned("update workspace config")?;
         let (_guard, _, mut config) = self.lock_and_load_workspace(true)?;
         let out = f(&mut config)?;
         config.validate()?;
@@ -232,6 +275,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         F: FnOnce(&[u8], &mut Config) -> Result<R, ArlogError>,
         P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
     {
+        self.ensure_not_pinned("update workspace config")?;
         let (_guard, _) = self.lock_and_load_head(true)?;
         let config_path = self.config_path();
         let prior_bytes = read_regular_config_bytes_bounded(&config_path)?;
@@ -320,6 +364,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     }
 
     pub fn save_machine_registry(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
+        self.ensure_not_pinned("save workspace machine registry")?;
         registry.validate()?;
         let (_guard, _, _) = self.lock_and_load_workspace(true)?;
         atomic_write_json(
@@ -333,6 +378,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     where
         F: FnOnce(Option<MachineRegistry>) -> Result<(MachineRegistry, R), ArlogError>,
     {
+        self.ensure_not_pinned("update workspace machine registry")?;
         let (_guard, _, _) = self.lock_and_load_workspace(true)?;
         let path = self.machines_path();
         let current = match fs::symlink_metadata(&path) {
@@ -379,6 +425,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     where
         P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
     {
+        self.ensure_not_pinned("initialize workspace")?;
         config.validate()?;
         if self.head_path().is_file() {
             return Err(ArlogError::AlreadyInitialized);
@@ -474,6 +521,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         actor: &str,
         signer: &A,
     ) -> Result<SessionRolloverResult, ArlogError> {
+        self.ensure_not_pinned("rollover session")?;
         signer.check_ready()?;
         validate_branch_name(source_branch)?;
         validate_identifier("actor", actor)?;
@@ -606,20 +654,47 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             max_num = max_num.max(n);
         }
 
-        let sessions_root = self.arlog_dir.join(SESSIONS_DIR_NAME);
-        if sessions_root.is_dir() {
-            for entry in fs::read_dir(&sessions_root).map_err(|source| ArlogError::Io {
-                context: "scan sessions directory",
-                source,
-            })? {
-                let entry = entry.map_err(|source| ArlogError::Io {
-                    context: "read session entry",
+        let mut entries_scanned: usize = 0;
+        for scan_root in [
+            self.arlog_dir.join(SESSIONS_DIR_NAME),
+            self.arlog_dir.join(ARCHIVE_DIR_NAME),
+        ] {
+            if sessions::verify_dir_not_symlink(
+                &scan_root,
+                DEFAULT_BRANCH,
+                "session allocation directory",
+            )? {
+                for entry in fs::read_dir(&scan_root).map_err(|source| ArlogError::Io {
+                    context: "scan sessions directory",
                     source,
-                })?;
-                if let Some(name) = entry.file_name().to_str()
-                    && let Some(n) = parse_suffix(name)
-                {
-                    max_num = max_num.max(n);
+                })? {
+                    let entry = entry.map_err(|source| ArlogError::Io {
+                        context: "read session entry",
+                        source,
+                    })?;
+                    entries_scanned = entries_scanned.saturating_add(1);
+                    if entries_scanned > crate::core::domain::MAX_SCAN_SESSIONS {
+                        return Err(ArlogError::SessionLimitExceeded {
+                            count: entries_scanned,
+                            max: crate::core::domain::MAX_SCAN_SESSIONS,
+                        });
+                    }
+                    let ftype = entry.file_type().map_err(|source| ArlogError::Io {
+                        context: "stat session entry",
+                        source,
+                    })?;
+                    if ftype.is_symlink() {
+                        return Err(ArlogError::CorruptLedger {
+                            branch: DEFAULT_BRANCH.to_owned(),
+                            seq: None,
+                            reason: format!("symlink detected inside {}", scan_root.display()),
+                        });
+                    }
+                    if let Some(name) = entry.file_name().to_str()
+                        && let Some(n) = parse_suffix(name)
+                    {
+                        max_num = max_num.max(n);
+                    }
                 }
             }
         }
@@ -641,6 +716,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         branch: &str,
         markdown: &str,
     ) -> Result<PathBuf, ArlogError> {
+        self.ensure_not_pinned("write session.md")?;
         validate_branch_name(branch)?;
         let (_guard, head, _) = self.lock_and_load_workspace(false)?;
         let branch_dir = self.branch_dir(&head.session_id, branch);
@@ -666,8 +742,13 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         const LAST_SEQ_PREFIX: &str = "- **Last Seq:** `";
 
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
-        let target = self.branch_dir(&head.session_id, branch).join("session.md");
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        let branch_dir = branches_root.join(branch);
+        if !sessions::verify_dir_not_symlink(&branch_dir, branch, "branch directory")? {
+            return Ok(None);
+        }
+        let target = branch_dir.join("session.md");
         let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -928,6 +1009,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     where
         F: FnOnce(&mut Self::WriteTx<'_>) -> Result<R, ArlogError>,
     {
+        self.ensure_not_pinned("write ledger transaction")?;
         validate_branch_name(branch)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
 
@@ -962,6 +1044,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     where
         F: FnOnce(&mut Self::WriteTx<'_>, SessionState) -> Result<R, ArlogError>,
     {
+        self.ensure_not_pinned("unhalt branch")?;
         validate_branch_name(branch)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
 
@@ -994,8 +1077,9 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     ) -> Result<Vec<Event>, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
 
-        let events = read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)?;
+        let events = read_full_chain(&branches_root, branch, &self.hasher)?;
         let filtered: Vec<Event> = events
             .into_iter()
             .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
@@ -1007,21 +1091,24 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
-        read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_full_chain(&branches_root, branch, &self.hasher)
     }
 
     fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
-        read_full_chain_strict(&self.branches_root(&head.session_id), branch, &self.hasher)
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_full_chain_strict(&branches_root, branch, &self.hasher)
     }
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
 
-        let branch_dir = self.branch_dir(&head.session_id, branch);
-        if !branch_dir.is_dir() {
+        let branch_dir = branches_root.join(branch);
+        if !sessions::verify_dir_not_symlink(&branch_dir, branch, "branch directory")? {
             return Err(ArlogError::BranchNotFound {
                 branch: branch.to_owned(),
             });
@@ -1036,7 +1123,8 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     ) -> Result<(SessionState, Vec<Event>), ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
-        read_branch_for_audit_diagnosis(&self.branches_root(&head.session_id), branch, &self.hasher)
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_branch_for_audit_diagnosis(&branches_root, branch, &self.hasher)
     }
 
     fn read_branch_for_audit_with_anomalies(
@@ -1045,49 +1133,59 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
     ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
-        read_branch_for_audit_diagnosis_with_anomalies(
-            &self.branches_root(&head.session_id),
-            branch,
-            &self.hasher,
-        )
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_branch_for_audit_diagnosis_with_anomalies(&branches_root, branch, &self.hasher)
     }
 
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
         let (_guard, head) = self.lock_and_load_head(false)?;
-        list_branches_in_dir(&self.branches_root(&head.session_id))
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        list_branches_in_dir(&branches_root)
     }
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
         let (_guard, head) = self.lock_and_load_head(false)?;
-        Ok((head.session_id, head.default_branch))
+        let (sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        let default_branch = self.resolve_default_branch_unlocked(&head, &sid, &branches_root)?;
+        Ok((sid, default_branch))
     }
 
     fn active_session_and_branches(&self) -> Result<(String, String, Vec<String>), ArlogError> {
         let (_guard, head) = self.lock_and_load_head(false)?;
-        let branches = list_branches_in_dir(&self.branches_root(&head.session_id))?;
-        Ok((head.session_id, head.default_branch, branches))
+        let (sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        let default_branch = self.resolve_default_branch_unlocked(&head, &sid, &branches_root)?;
+        let branches = list_branches_in_dir(&branches_root)?;
+        Ok((sid, default_branch, branches))
     }
 }
 
 fn list_branches_in_dir(branches_root: &Path) -> Result<Vec<String>, ArlogError> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(branches_root).map_err(|source| ArlogError::Io {
-        context: "list branches directory",
-        source,
-    })? {
-        let entry = entry.map_err(|source| ArlogError::Io {
-            context: "read branch entry",
-            source,
-        })?;
-        let path = entry.path();
-        if path.is_dir()
-            && path.join(META_FILE_NAME).is_file()
-            && let Some(name) = entry.file_name().to_str()
-        {
-            names.push(name.to_owned());
+    let raw_names = sessions::list_branch_names_checked(branches_root, DEFAULT_BRANCH)?;
+    let mut names = Vec::with_capacity(raw_names.len());
+    for name in raw_names {
+        let meta_path = branches_root.join(&name).join(META_FILE_NAME);
+        match fs::symlink_metadata(&meta_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ArlogError::CorruptLedger {
+                        branch: name,
+                        seq: None,
+                        reason: "symlink detected at branch meta.json".to_owned(),
+                    });
+                }
+                if meta.file_type().is_file() {
+                    names.push(name);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ArlogError::Io {
+                    context: "stat branch meta.json",
+                    source,
+                });
+            }
         }
     }
-    names.sort();
     Ok(names)
 }
 

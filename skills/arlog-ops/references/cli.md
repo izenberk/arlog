@@ -8,9 +8,10 @@ Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 Supported on workspace commands:
 - `--workspace <PATH>`: Override workspace root (otherwise searches upward up to 64 levels for `.arlog/`).
 - `--branch <NAME>`: Target branch (`<= 64` B, `[A-Za-z0-9._-]`, no leading `.`/`-`, no trailing `.`, no `..`).
+- `--session <ID>`: Strictly read-only target historical/archived session (resolves `.arlog/sessions/<ID>` then `.arlog/archive/<ID>`). Allowed only on `status` (without `--write-session-md`), `report` (without `--write`), `tail` (without `--follow`), `stats`, `verify`, `replay`, and `branch list`.
 - `--tz <OFFSET>`: Display timezone (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides `ARLOG_TZ` and `.arlog/config.json` `display_tz`).
 
-Restrictions: `--branch` and `--tz` are rejected on `init`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update`, `serve`, `skill print`, and `skill install` unless `--project` is passed; `--branch` is rejected on `allowlist`.
+Restrictions: `--branch` and `--tz` are rejected on `init`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update`, `serve`, `skill print`, and `skill install` unless `--project` is passed; `--branch` is rejected on `allowlist`, `branch list`, and `session list|archive|prune`.
 
 ## Read, Audit & Proof Commands (Safe for CLI Fallback)
 
@@ -31,6 +32,8 @@ tools for those.
   - Verifies BLAKE3 hash chain from `GENESIS` to tip plus Ed25519 event attestations when `.arlog/machines.json` is present.
 - `arlog replay --at <SEQ> [--json]`
   - Deterministically reconstructs branch state at `SEQ`.
+- `arlog branch list [--json]`
+  - Lists branches in the active session (or `--session <ID>`) with default marker, fork origin, tip seq, open tasks/gates, and halted/corrupt status.
 - `arlog prove --task <TASK> [--allow-red] (--suite <NAME> | -- <PROGRAM> [ARGS...])`
   - Executes allowlisted binary/suite directly (zero shell) with `GitStateBinding` and `EnvFingerprint`.
 - `arlog skill print [--cli-ref]`
@@ -49,6 +52,12 @@ tools for those.
   - Inspects policy seal status (`sealed`, `unsealed`, `mismatch`, `invalid_seal`); exits `3` on tamper/invalid seal.
 - `arlog session new [--carry-open] [--actor <ACTOR>]`
   - Carries over active goal, non-waiver Tier-2 decisions, and open tasks (preserving context pointers without stale claims).
+- `arlog session list [--archived | --all] [--json]`
+  - Lists live (`.arlog/sessions/`) and/or archived (`.arlog/archive/`) sessions with `HEAD` marker, parent lineage, branch/event/task/gate summary, health (`ok`, `halted`, `corrupt`), size, and `N / 1,024` live sync capacity.
+- `arlog session archive (<ID>... | --keep-last <1..=4096> | --before <YYYY-MM-DD>) [--dry-run] [--force] [--json]`
+  - Atomically moves closed historical sessions from `.arlog/sessions/` to `.arlog/archive/` (excluded from sync and the `1,024` sync cap; readable via `--session <ID>`). Never archives active `HEAD` or overwrites existing archives; halted/open/corrupt require `--force`.
+- `arlog session prune [--archived] (<ID>... | --keep-last <N> | --before <YYYY-MM-DD>) [--dry-run] [--force] [--json]`
+  - Permanently deletes selected non-active historical sessions from `.arlog/sessions/` (`--keep-last 1..=4096`) or `.arlog/archive/` (`--archived`, `--keep-last 0..=4096`). Never prunes `HEAD`; halted/open/corrupt require `--force`.
 - `arlog claim <TASK> [--release | --reclaim --reason "<TEXT>"] [--actor <ACTOR>]`
 - `arlog goal ("<TEXT>" | --clear)`
 - `arlog decide [--req <ID>] [--task <TASK>] --decision "<TEXT>" --rationale "<TEXT>" [--waive-proof] [--actor <ACTOR>]`

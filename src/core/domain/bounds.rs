@@ -102,6 +102,13 @@ pub const SYNC_BUNDLE_FORMAT_V1: u16 = 1;
 pub const MAX_SYNC_HEADER_BYTES: usize = 4_096;
 pub const MAX_SYNC_SESSIONS: usize = 1_024;
 pub const MAX_SYNC_BRANCHES_PER_SESSION: usize = 256;
+pub const MAX_SCAN_SESSIONS: usize = 4_096;
+pub const MAX_SCAN_BRANCHES_PER_SESSION: usize = MAX_SYNC_BRANCHES_PER_SESSION;
+pub const MAX_SESSION_EXPLICIT_IDS: usize = 1_024;
+pub const MAX_SESSION_KEEP_LAST: usize = MAX_SCAN_SESSIONS;
+pub const MAX_PRUNE_WALK_DEPTH: usize = 16;
+pub const MAX_PRUNE_WALK_ENTRIES: usize = 65_536;
+pub const MAX_CORRUPT_REASON_BYTES: usize = 256;
 pub const MAX_SYNC_EVENTS_PER_BRANCH: usize = 100_000;
 pub const SYNC_BUNDLE_KDF_SALT_BYTES: usize = 16;
 pub const SYNC_BUNDLE_NONCE_BYTES: usize = 24;
@@ -435,6 +442,62 @@ pub fn validate_branch_name(name: &str) -> Result<(), ArlogError> {
 
 pub fn validate_session_id(session_id: &str) -> Result<(), ArlogError> {
     validate_path_segment("session_id", session_id)
+}
+
+/// Validates an exact Gregorian calendar date in `YYYY-MM-DD` format (including leap years).
+pub fn validate_iso_date(date: &str) -> Result<(), ArlogError> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return Err(ArlogError::InvalidInput {
+            field: "before",
+            reason: "must be a valid calendar date in YYYY-MM-DD format",
+        });
+    }
+    let year_str = date.get(0..4).unwrap_or("");
+    let month_str = date.get(5..7).unwrap_or("");
+    let day_str = date.get(8..10).unwrap_or("");
+    if !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ArlogError::InvalidInput {
+            field: "before",
+            reason: "must be a valid calendar date in YYYY-MM-DD format",
+        });
+    }
+    let year: u16 = year_str.parse().map_err(|_| ArlogError::InvalidInput {
+        field: "before",
+        reason: "must be a valid calendar date in YYYY-MM-DD format",
+    })?;
+    let month: u8 = month_str.parse().map_err(|_| ArlogError::InvalidInput {
+        field: "before",
+        reason: "must be a valid calendar date in YYYY-MM-DD format",
+    })?;
+    let day: u8 = day_str.parse().map_err(|_| ArlogError::InvalidInput {
+        field: "before",
+        reason: "must be a valid calendar date in YYYY-MM-DD format",
+    })?;
+    if year == 0 || !(1..=12).contains(&month) {
+        return Err(ArlogError::InvalidInput {
+            field: "before",
+            reason: "must be a valid calendar date in YYYY-MM-DD format",
+        });
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if day == 0 || day > max_day {
+        return Err(ArlogError::InvalidInput {
+            field: "before",
+            reason: "must be a valid calendar date in YYYY-MM-DD format",
+        });
+    }
+    Ok(())
 }
 
 fn validate_path_segment(field: &'static str, name: &str) -> Result<(), ArlogError> {

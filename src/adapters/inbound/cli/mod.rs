@@ -4,6 +4,7 @@ mod handlers;
 mod machine;
 mod policy;
 mod relay;
+mod sessions;
 pub mod skill;
 mod stats;
 mod sync;
@@ -20,10 +21,10 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-use crate::core::domain::parse_tz_offset_secs;
+use crate::core::domain::{parse_tz_offset_secs, validate_session_id};
 use crate::error::ArlogError;
 
-use args::{Cli, Command};
+use args::{BranchArgs, BranchCommand, Cli, Command};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -91,7 +92,17 @@ where
 
     let workspace_override = cli.workspace.as_deref();
     let branch_override = cli.branch.as_deref();
+    let session_override = cli.session.as_deref();
     let tz_flag = cli.tz.as_deref();
+
+    if let Some(sid) = session_override
+        && let Err(err) =
+            validate_session_id(sid).and_then(|()| validate_session_flag_allowed(&cli.command))
+    {
+        let code = map_error_to_exit_code(&err);
+        let _ = writeln!(stderr, "error: {err}");
+        return code;
+    }
 
     let result = match cli.command {
         Command::Init(init_args) => handlers::handle_init(
@@ -193,9 +204,14 @@ where
                 }
             };
         }
-        other => match resolve_cli_or_env_tz(tz_flag)
-            .and_then(|tz_override| handlers::open_runtime(cwd, workspace_override, tz_override))
-        {
+        other => match resolve_cli_or_env_tz(tz_flag).and_then(|tz_override| {
+            handlers::open_runtime_with_session(
+                cwd,
+                workspace_override,
+                tz_override,
+                session_override,
+            )
+        }) {
             Ok(rt) => match other {
                 Command::Goal(a) => handlers::handle_goal(a, &rt, branch_override, stdout),
                 Command::Prove(a) => {
@@ -218,6 +234,7 @@ where
                     allowlist::handle_allowlist(a, &rt, branch_override, stdout, stderr)
                 }
                 Command::Session(a) => handlers::handle_session(a, &rt, branch_override, stdout),
+                Command::Branch(a) => sessions::handle_branch(a, &rt, branch_override, stdout),
                 Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
                 Command::Init(_)
                 | Command::Policy(_)
@@ -242,6 +259,36 @@ where
             let _ = writeln!(stderr, "error: {err}");
             code
         }
+    }
+}
+
+fn validate_session_flag_allowed(cmd: &Command) -> Result<(), ArlogError> {
+    match cmd {
+        Command::Status(args) if args.write_session_md => Err(ArlogError::InvalidInput {
+            field: "session",
+            reason: "`--session` cannot be combined with `--write-session-md` (read-only mode)",
+        }),
+        Command::Status(_) => Ok(()),
+        Command::Report(args) if args.write => Err(ArlogError::InvalidInput {
+            field: "session",
+            reason: "`--session` cannot be combined with `report --write` (read-only mode)",
+        }),
+        Command::Report(_) => Ok(()),
+        Command::Tail(args) if args.follow => Err(ArlogError::InvalidInput {
+            field: "session",
+            reason: "`--session` cannot be combined with `tail --follow` (read-only mode)",
+        }),
+        Command::Tail(_) => Ok(()),
+        Command::Stats(_)
+        | Command::Verify
+        | Command::Replay(_)
+        | Command::Branch(BranchArgs {
+            command: BranchCommand::List(_),
+        }) => Ok(()),
+        _ => Err(ArlogError::InvalidInput {
+            field: "session",
+            reason: "`--session` is only supported on read-only commands (`status`, `report`, `tail`, `stats`, `verify`, `replay`, `branch list`)",
+        }),
     }
 }
 
