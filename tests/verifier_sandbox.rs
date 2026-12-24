@@ -39,26 +39,20 @@ fn is_pid_dead_or_zombie(raw_pid: i32) -> bool {
     let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
         return true;
     };
-    if matches!(
+    let gone = matches!(
         rustix::process::test_kill_process(pid),
         Err(rustix::io::Errno::SRCH)
-    ) {
-        return true;
-    }
+    );
     #[cfg(target_os = "linux")]
-    {
-        match fs::read_to_string(format!("/proc/{raw_pid}/status")) {
-            Err(_) => return true,
-            Ok(status) => {
-                if status.lines().any(|line| {
-                    line.starts_with("State:") && (line.contains("\tZ") || line.contains("\tX"))
-                }) {
-                    return true;
-                }
-            }
-        }
+    if !gone {
+        return match fs::read_to_string(format!("/proc/{raw_pid}/status")) {
+            Err(_) => true,
+            Ok(status) => status.lines().any(|line| {
+                line.starts_with("State:") && (line.contains("\tZ") || line.contains("\tX"))
+            }),
+        };
     }
-    false
+    gone
 }
 
 #[cfg(unix)]

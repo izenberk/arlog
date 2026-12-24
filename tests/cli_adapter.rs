@@ -857,7 +857,15 @@ fn o8_report_branch_override_and_invalid_branch() {
 
     let (code, out, err) = exec_cli(dir.path(), &["--branch", "exp", "md", "--write"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
-    assert!(out.contains("branches/exp/session.md"));
+    let expected_rel = Path::new("branches")
+        .join("exp")
+        .join("session.md")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        out.contains(&expected_rel),
+        "expected stdout to contain `{expected_rel}`, got: {out}"
+    );
     assert!(!main_md.exists());
     let exp_content = fs::read_to_string(&exp_md).unwrap();
     assert!(exp_content.contains("Fork goal"));

@@ -1337,11 +1337,20 @@ fn s15_git_timeout_fails_closed() {
     // Real hanging subprocess hits timeout guard, gets killed & reaped, and fails closed.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        // Write script from a child shell process so the multi-threaded test process never holds
+        // a writable FD to `slow-git` across another test thread's `fork()` (avoids Linux ETXTBSY).
         let script_dir = TempDir::new().expect("script dir");
         let slow_git = script_dir.path().join("slow-git");
-        fs::write(&slow_git, "#!/bin/sh\nsleep 15\n").expect("write slow-git");
-        fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\nsleep 15\\n' > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&slow_git)
+            .status()
+            .expect("create slow-git via sh");
+        assert!(status.success(), "failed to create slow-git script");
 
         let slow_provider =
             GitWorkspaceStateProvider::new(tmp.path(), UntrackedPolicy::IncludeContent)
@@ -1355,10 +1364,13 @@ fn s15_git_timeout_fails_closed() {
             started.elapsed().as_secs() < 5,
             "timeout must abort promptly"
         );
-        assert!(matches!(
-            err,
-            ArlogError::WorkspaceStateUnavailable { ref reason } if reason.contains("timeout")
-        ));
+        assert!(
+            matches!(
+                err,
+                ArlogError::WorkspaceStateUnavailable { ref reason } if reason.contains("timeout")
+            ),
+            "expected timeout WorkspaceStateUnavailable, got: {err:?}"
+        );
     }
 }
 

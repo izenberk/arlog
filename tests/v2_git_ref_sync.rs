@@ -827,14 +827,11 @@ fn o5_adversarial_validation_tree_spoofing_oversize_timeout_and_batch_revocation
     // 6. Timeout & process-group kill on hung git binary (Unix).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let fake_git = root.path().join("fake-git.sh");
-        fs::write(
+        write_exec_script_unix(
             &fake_git,
             "#!/bin/sh\nif [ \"$1\" = \"rev-parse\" ]; then echo .git; exit 0; fi\nif [ \"$1\" = \"remote\" ]; then echo /tmp/fake; exit 0; fi\nsleep 30 &\nsleep 30\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let transport = GitRefSyncTransport::new(ws_a, "origin", 1)
             .unwrap()
@@ -1143,9 +1140,28 @@ fn rt_high2_multi_plan_batch_commit_rollback_restores_head_machines_and_branches
 }
 
 #[cfg(unix)]
+fn write_exec_script_unix(path: &Path, body: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn sh to write script");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(body.as_bytes())
+        .expect("write script body");
+    let status = child.wait().expect("wait sh");
+    assert!(status.success(), "failed to write executable script");
+}
+
+#[cfg(unix)]
 #[test]
 fn rt_high3_cumulative_wall_clock_timeout_across_multi_peer_pull() {
-    use std::os::unix::fs::PermissionsExt;
     let (root, _bare, clones) = init_bare_and_clones(&["ws_a"]);
     let ws_a = &clones[0];
     let ws_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -1155,8 +1171,7 @@ fn rt_high3_cumulative_wall_clock_timeout_across_multi_peer_pull() {
     let script = format!(
         "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"fetch\" ]; then sleep 2; exit 0; fi\n  if [ \"$arg\" = \"ls-remote\" ]; then\n    echo \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/arlog/{ws_id}/machines/m1\"\n    echo \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/arlog/{ws_id}/machines/m2\"\n    echo \"cccccccccccccccccccccccccccccccccccccccc\trefs/arlog/{ws_id}/machines/m3\"\n    exit 0\n  fi\ndone\nexec git \"$@\"\n"
     );
-    fs::write(&slow_git, script).unwrap();
-    fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script_unix(&slow_git, &script);
 
     let transport = GitRefSyncTransport::new(ws_a, "origin", 2)
         .unwrap()

@@ -603,7 +603,7 @@ fn oracle_8_symlink_and_path_traversal_fail_closed() {
     let tmp = new_temp_ws();
     let ws = tmp.path();
 
-    let s1 = init_ws(ws);
+    let _s1 = init_ws(ws);
     let _s2 = rollover(ws);
 
     // Path traversal rejected with EXIT_USAGE (2)
@@ -615,6 +615,7 @@ fn oracle_8_symlink_and_path_traversal_fail_closed() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+        let s1 = _s1;
         let outside_dir = tmp.path().join("outside-secret");
         fs::create_dir(&outside_dir).expect("mkdir outside");
         let secret_file = outside_dir.join("keep.txt");
