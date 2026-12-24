@@ -4,9 +4,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use arlog::adapters::inbound::cli::EXIT_INTEGRITY;
 use arlog::adapters::inbound::cli::skill::{EMBEDDED_ARLOG_CLI_REF, EMBEDDED_ARLOG_OPS_SKILL};
 use arlog::adapters::inbound::cli::workspace::WorkspaceRuntime;
-use arlog::adapters::inbound::cli::{EXIT_ERROR, EXIT_INTEGRITY, EXIT_OK, EXIT_USAGE, run_cli};
+use arlog::adapters::inbound::cli::{EXIT_ERROR, EXIT_OK, EXIT_USAGE, run_cli};
 use arlog::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
 use arlog::core::domain::{
     A2HIntent, AuthorityTier, EventDetail, HumanRequestInput, MAX_EMBEDDED_CLI_REF_BYTES,
