@@ -460,7 +460,9 @@ fn o5_timeout_kills_process_group_and_redacts_partial_output() {
             AllowlistRule {
                 program: "/usr/bin/python3".to_owned(),
                 allowed_arg_prefixes: vec!["-c".to_owned()],
-                timeout_secs: Some(1),
+                // Allow enough headroom for macOS's `/usr/bin/python3` xcrun shim startup
+                // before the timeout fires.
+                timeout_secs: Some(3),
             },
         ],
         builtin_redactor(),
@@ -531,8 +533,8 @@ time.sleep(60)
                 .contains("ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         );
         assert!(
-            elapsed >= Duration::from_millis(2_500) && elapsed < Duration::from_secs(6),
-            "expected ~1s timeout + 2s grace -> SIGKILL, took {elapsed:?}"
+            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_secs(9),
+            "expected ~3s timeout + 2s grace -> SIGKILL, took {elapsed:?}"
         );
         let gc_pid: i32 = fs::read_to_string(dir.path().join("sigign_gc.pid"))
             .expect("sigign grandchild pid")
@@ -806,7 +808,9 @@ fn rt_med2_sigterm_handler_exiting_zero_still_reports_timeout_nonzero() {
         vec![AllowlistRule {
             program: "/usr/bin/python3".to_owned(),
             allowed_arg_prefixes: vec!["-c".to_owned()],
-            timeout_secs: Some(1),
+            // Allow enough headroom for macOS's `/usr/bin/python3` xcrun shim startup
+            // before SIGTERM is sent.
+            timeout_secs: Some(3),
         }],
         builtin_redactor(),
     )
