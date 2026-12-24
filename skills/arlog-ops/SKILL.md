@@ -5,7 +5,7 @@ description: >
   handoffs, milestone logging, claims, OS-verified proofs, gates, and audits.
 ---
 
-# arlog Operations Adapter (v2.3 — Hardened Verification & Relay Sync)
+# arlog Operations Adapter (v2.3)
 
 Operate within Tier-1 (`AgentRecorded`) vs. Tier-2 (`HumanCli`) boundaries.
 CLI reference: `references/cli.md` (`arlog skill print --cli-ref`).
@@ -38,12 +38,12 @@ CLI reference: `references/cli.md` (`arlog skill print --cli-ref`).
 ## 4. Verification Gate, Env Scrubbing & Cross-Machine Proofs
 
 - Never mark `COMPLETED` without OS-verified `GREEN` proof(s) (`verified_by_os: true`) cited by seq (`proof`/`proof_set`) or Tier-2 `human_waiver`.
-- **Suite & Seal:** Check `completion_gate.required_suite`; missing steps fail closed (`REQUIRED_SUITE_INCOMPLETE`). Never edit `.arlog/config.json`—Tier-2 seals block tampered configs (`CONFIG_SEAL_MISMATCH`).
-- **Stale-Proof & Env:** Finish **all** edits (submodules, symlinks, watched paths) before proofs (`STALE_PROOF`). Proofs scrub env by default (`proof_env`); check `env_passed_keys` / `hint` via `arlog_get_proof_detail` on `RED`.
+- **Suite & Seal:** Check `completion_gate.required_suite`; missing steps fail closed (`REQUIRED_SUITE_INCOMPLETE`). Never edit `.arlog/config.json`—Tier-2 seals block tampering (`CONFIG_SEAL_MISMATCH`).
+- **Stale-Proof & Env:** Finish **all** edits (submodules, symlinks, watched paths) before proofs (`STALE_PROOF`). Proofs scrub env by default (`proof_env`); inspect `env_passed_keys` / `hint` via `arlog_get_proof_detail` on `RED`.
 - **Cross-Machine:** Attested remote `GREEN` proofs on matching clean `HEAD` pass unless `require_local_env_proof`, flagging `CROSS_ENV_PROOF_MISMATCH`.
 - Execution is **deny-by-default**, forbids shell wrappers (`sh`, `bash`, `cmd`, `pwsh`, `env`, `xargs`) and zero-test flags (`denied_arg_patterns`), and may enforce `suite_only`; escalate via `arlog allowlist add <P> --prefix <A>`.
 
-## 5. MCP Tools Summary (11 Total; 6 Read-Only; Offline)
+## 5. MCP Tools (11 Total; 6 Read-Only; Offline)
 
 All tools use `deny_unknown_fields`; errors return `{ code, message, remediation }`.
 
@@ -62,7 +62,7 @@ All tools use `deny_unknown_fields`; errors return `{ code, message, remediation
 10. `arlog_request_human`: Submit `INFORM` | `COLLECT` | `AUTHORIZE` | `ESCALATE`.
 11. `arlog_record_decision`: Session-bound Tier-1 soft decision (no gates/waivers).
 
-## 6. Human Escalation Commands (`references/cli.md`)
+## 6. Human Escalation (`references/cli.md`)
 
 - Admin: `arlog allowlist add <P> --prefix <A>`, `arlog policy seal|status`, `arlog session new [--carry-open]`, `arlog claim <T> (--release|--reclaim --reason "<R>")`
 - Sync/relay: `arlog machine init`, `arlog machine enroll`, `arlog key init-root`, `arlog sync remote set|show|clear`, `arlog sync push`, `arlog sync pull`, `arlog sync watch`, `arlog serve run`

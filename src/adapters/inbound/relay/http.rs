@@ -577,6 +577,7 @@ pub fn write_raw_response(
     if !body.is_empty() {
         write_all_bounded(stream, body, deadline, stop)?;
     }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 

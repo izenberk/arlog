@@ -51,6 +51,9 @@ fn o1_windows_path_resolution_order_and_anti_planting() {
     fs::write(dir_a.join("npm.cmd"), "@echo ok").expect("write dir_a npm.cmd");
     fs::write(dir_b.join("npm.exe"), "ok").expect("write dir_b npm.exe");
 
+    let expected_exec =
+        |p: PathBuf| normalize_windows_exec_path(&fs::canonicalize(&p).unwrap(), "test").unwrap();
+
     // Relative "." and workspace_root are skipped; resolves to dir_a/npm.cmd
     let resolved = resolve_windows_program_in_paths(
         "npm",
@@ -59,7 +62,7 @@ fn o1_windows_path_resolution_order_and_anti_planting() {
         "npm test",
     )
     .expect("resolve dir_a/npm.cmd");
-    assert_eq!(resolved, fs::canonicalize(&dir_a).unwrap().join("npm.cmd"));
+    assert_eq!(resolved, expected_exec(dir_a.join("npm.cmd")));
 
     // .exe beats .cmd when in an earlier or same directory
     let resolved_exe = resolve_windows_program_in_paths(
@@ -69,10 +72,7 @@ fn o1_windows_path_resolution_order_and_anti_planting() {
         "npm test",
     )
     .expect("resolve dir_b/npm.exe");
-    assert_eq!(
-        resolved_exe,
-        fs::canonicalize(&dir_b).unwrap().join("npm.exe")
-    );
+    assert_eq!(resolved_exe, expected_exec(dir_b.join("npm.exe")));
 
     // Same directory: .exe beats .cmd beats .bat
     let same = tmp.path().join("same");
@@ -82,13 +82,13 @@ fn o1_windows_path_resolution_order_and_anti_planting() {
     assert_eq!(
         resolve_windows_program_in_paths("tool", std::slice::from_ref(&same), &ws, "tool")
             .expect("cmd beats bat"),
-        fs::canonicalize(&same).unwrap().join("tool.cmd")
+        expected_exec(same.join("tool.cmd"))
     );
     fs::write(same.join("tool.exe"), "exe").expect("exe");
     assert_eq!(
         resolve_windows_program_in_paths("tool", std::slice::from_ref(&same), &ws, "tool")
             .expect("exe beats cmd"),
-        fs::canonicalize(&same).unwrap().join("tool.exe")
+        expected_exec(same.join("tool.exe"))
     );
 
     // Workspace-only PATH fails closed
@@ -356,8 +356,13 @@ fn o4_windows_appdata_precedence_and_legacy_home_fail_closed() {
     // Legacy seal present while primary missing -> InvalidSeal (fail-closed) naming both paths
     let tmp = TempDir::new().expect("tempdir");
     let ws = tmp.path().join("ws");
-    let primary_policies = tmp.path().join("appdata/arlog/policies");
-    let legacy_policies = tmp.path().join("home/.config/arlog/policies");
+    let primary_policies = tmp.path().join("appdata").join("arlog").join("policies");
+    let legacy_policies = tmp
+        .path()
+        .join("home")
+        .join(".config")
+        .join("arlog")
+        .join("policies");
     fs::create_dir_all(&ws).expect("ws");
     fs::create_dir_all(&legacy_policies).expect("legacy");
     let raw_cfg = b"{\"schema_version\":1}";
@@ -367,6 +372,13 @@ fn o4_windows_appdata_precedence_and_legacy_home_fail_closed() {
         arlog::adapters::outbound::policy_seal::compute_workspace_policy_key(&ws).expect("ws key");
     let legacy_seal = legacy_policies.join(format!("{key}.json"));
     fs::write(&legacy_seal, b"{\"format_version\":1}").expect("write legacy seal");
+
+    let expected_legacy_seal = fs::canonicalize(&legacy_seal).expect("canon legacy seal");
+    let expected_primary_policies = fs::canonicalize(tmp.path())
+        .expect("canon tmp")
+        .join("appdata")
+        .join("arlog")
+        .join("policies");
 
     let info = verify_workspace_policy_seal_with_dirs(
         &ws,
@@ -381,11 +393,11 @@ fn o4_windows_appdata_precedence_and_legacy_home_fail_closed() {
                 "got: {reason}"
             );
             assert!(
-                reason.contains(&legacy_seal.display().to_string()),
+                reason.contains(&expected_legacy_seal.display().to_string()),
                 "got: {reason}"
             );
             assert!(
-                reason.contains(&primary_policies.display().to_string()),
+                reason.contains(&expected_primary_policies.display().to_string()),
                 "got: {reason}"
             );
         }
@@ -403,8 +415,13 @@ fn o4_windows_appdata_precedence_and_legacy_home_fail_closed() {
     assert!(matches!(unsealed.status, PolicySealStatus::Unsealed));
 
     // Legacy keystore device.json present while primary missing -> KeystoreSecurityViolation naming both paths
-    let primary_ks = tmp.path().join("appdata/arlog/keystore");
-    let legacy_ks = tmp.path().join("home/.config/arlog/keystore");
+    let primary_ks = tmp.path().join("appdata").join("arlog").join("keystore");
+    let legacy_ks = tmp
+        .path()
+        .join("home")
+        .join(".config")
+        .join("arlog")
+        .join("keystore");
     fs::create_dir_all(&legacy_ks).expect("legacy_ks");
     let legacy_dev = legacy_ks.join("device.json");
     fs::write(&legacy_dev, b"{}").expect("legacy device.json");

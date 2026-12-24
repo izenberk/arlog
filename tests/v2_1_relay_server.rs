@@ -1463,17 +1463,40 @@ fn rt_high2_slow_drip_body_slow_header_and_premature_eof() {
         .unwrap();
     s_drip.write_all(&full[..head_len]).unwrap();
     s_drip.flush().unwrap();
+    // Read the 408 response concurrently while dripping so Windows Winsock does not
+    // discard buffered response bytes with WSAECONNRESET on a late client write.
+    let got_response = Arc::new(AtomicBool::new(false));
+    let got_response_reader = Arc::clone(&got_response);
+    let mut s_drip_reader = s_drip.try_clone().unwrap();
+    let drip_reader = thread::spawn(move || {
+        let mut resp = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match s_drip_reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.extend_from_slice(&chunk[..n]);
+                    got_response_reader.store(true, Ordering::Release);
+                }
+                Err(_) => break,
+            }
+        }
+        resp
+    });
     let drip_start = Instant::now();
     for _ in 0..8 {
+        if got_response.load(Ordering::Acquire) {
+            break;
+        }
         if s_drip.write_all(b"z").is_err() {
             break;
         }
         let _ = s_drip.flush();
         thread::sleep(Duration::from_millis(220));
     }
-    buf.clear();
-    let _ = s_drip.read_to_end(&mut buf);
-    assert_eq!(parse_http_response(&buf).status, 408);
+    let _ = s_drip.shutdown(std::net::Shutdown::Write);
+    let drip_buf = drip_reader.join().expect("drip reader thread");
+    assert_eq!(parse_http_response(&drip_buf).status, 408);
     assert!(drip_start.elapsed() < Duration::from_secs(3));
 
     // 3. Premature EOF mid-body -> 400 Bad Request

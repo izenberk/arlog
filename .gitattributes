@@ -1,0 +1,2 @@
+# Keep embedded skill files on LF across platforms so include_str! byte sizes are identical.
+skills/** text eol=lf

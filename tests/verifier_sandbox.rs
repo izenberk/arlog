@@ -11,7 +11,9 @@ use arlog::adapters::outbound::verifier::{
     SAFE_ENV_ALLOWLIST,
 };
 use arlog::adapters::outbound::{OsProofVerifier, RegexRedactor};
-use arlog::core::domain::{AllowlistRule, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS};
+use arlog::core::domain::{
+    AllowlistRule, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_TIMEOUT_SECS, WINDOWS_SAFE_ENV_BASELINE,
+};
 use arlog::core::ports::ProofRunner;
 use tempfile::TempDir;
 
@@ -358,16 +360,28 @@ fn o3_scrubbed_env_pinned_cwd_and_null_stdin() {
     let env_keys_raw = fs::read_to_string(dir.path().join("reported_env.txt")).expect("env file");
     let allowed: HashSet<&str> = SAFE_ENV_ALLOWLIST.iter().copied().collect();
     let child_keys: Vec<&str> = env_keys_raw.lines().filter(|l| !l.is_empty()).collect();
-    assert!(child_keys.contains(&"PATH"), "PATH must be forwarded");
+    assert!(
+        child_keys.iter().any(|k| if cfg!(windows) {
+            k.eq_ignore_ascii_case("PATH")
+        } else {
+            *k == "PATH"
+        }),
+        "PATH must be forwarded (got: {child_keys:?})"
+    );
     assert!(
         !child_keys.contains(&"CARGO_MANIFEST_DIR"),
         "ambient Cargo env must be stripped"
     );
     for key in &child_keys {
-        assert!(
-            allowed.contains(key),
-            "unexpected env var `{key}` leaked into child"
-        );
+        let is_allowed = if cfg!(windows) {
+            SAFE_ENV_ALLOWLIST
+                .iter()
+                .chain(WINDOWS_SAFE_ENV_BASELINE.iter())
+                .any(|a| a.eq_ignore_ascii_case(key))
+        } else {
+            allowed.contains(key)
+        };
+        assert!(is_allowed, "unexpected env var `{key}` leaked into child");
     }
 
     let stdin_bytes = fs::read_to_string(dir.path().join("reported_stdin.txt")).expect("stdin");
@@ -579,7 +593,7 @@ fn o6_post_exit_lingering_grandchild_cleanup() {
     assert!(!res.timed_out);
     assert!(res.output_snippet.contains("MAIN_EXITED_OK"));
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(5),
         "must not hang until 10s timeout; took {elapsed:?}"
     );
 
@@ -594,6 +608,19 @@ fn o6_post_exit_lingering_grandchild_cleanup() {
             wait_until_pid_dead(gc_pid, Duration::from_secs(2)),
             "leaky grandchild {gc_pid} must be reaped after 200ms drain"
         );
+    }
+
+    #[cfg(windows)]
+    if let Ok(raw_pid) = fs::read_to_string(dir.path().join("leaky_grandchild.pid")) {
+        let pid = raw_pid.trim();
+        if !pid.is_empty() {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 

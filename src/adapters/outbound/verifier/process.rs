@@ -127,6 +127,16 @@ impl ProcessGroupGuard {
         #[cfg(not(unix))]
         {
             if !self.reaped {
+                #[cfg(windows)]
+                {
+                    let pid = self.child.id();
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let _ = self.child.kill();
             }
         }
@@ -436,34 +446,38 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
     let flood_flag = Arc::new(AtomicBool::new(false));
     let reader_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let capture_slot = Arc::new(Mutex::new(Some(BoundedCapture::new(spec.max_output_bytes))));
 
     let reader_flood = Arc::clone(&flood_flag);
     let reader_notify = Arc::clone(&reader_state);
-    let max_output_bytes = spec.max_output_bytes;
+    let reader_capture = Arc::clone(&capture_slot);
     let reader_handle = thread::Builder::new()
         .name("arlog-proof-reader".to_owned())
         .spawn(move || {
             let _notify = NotifyOnDrop {
                 state: reader_notify,
             };
-            let mut capture = BoundedCapture::new(max_output_bytes);
             let mut buf = Zeroizing::new([0u8; CAPTURE_READ_CHUNK_BYTES]);
             loop {
                 match pipe_reader.read(&mut *buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Some(chunk) = buf.get(..n)
-                            && !capture.push_chunk(chunk)
-                        {
-                            reader_flood.store(true, Ordering::Release);
-                            break;
+                        if let Some(chunk) = buf.get(..n) {
+                            let mut guard =
+                                reader_capture.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(capture) = guard.as_mut() else {
+                                break;
+                            };
+                            if !capture.push_chunk(chunk) {
+                                reader_flood.store(true, Ordering::Release);
+                                break;
+                            }
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            capture
         })
         .map_err(|source| ArlogError::Io {
             context: "spawn proof output reader thread",
@@ -475,7 +489,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
     loop {
         if flood_flag.load(Ordering::Acquire) {
-            return abort_on_flood(&mut guard, reader_handle, spec.cmd_display);
+            return abort_on_flood(&mut guard, &reader_state, reader_handle, spec.cmd_display);
         }
 
         match guard.poll_exited_unreaped() {
@@ -484,7 +498,12 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                 // Leader is still an unreaped zombie on Unix, so PGID is kernel-pinned.
                 guard.kill_group_hard();
                 let status = guard.reap_blocking();
-                let capture = join_reader(reader_handle, spec.max_output_bytes);
+                let capture = collect_reader_capture(
+                    &reader_state,
+                    reader_handle,
+                    &capture_slot,
+                    spec.max_output_bytes,
+                );
                 if capture.flood_exceeded() || flood_flag.load(Ordering::Acquire) {
                     return Err(flood_error(spec.cmd_display));
                 }
@@ -517,7 +536,9 @@ pub(crate) fn run_sandboxed<R: Redactor>(
                     return handle_timeout(
                         &mut guard,
                         &flood_flag,
+                        &reader_state,
                         reader_handle,
+                        &capture_slot,
                         spec.cmd_display,
                         spec.max_output_bytes,
                         started,
@@ -532,7 +553,12 @@ pub(crate) fn run_sandboxed<R: Redactor>(
             Err(source) => {
                 guard.kill_group_hard();
                 let _ = guard.reap_blocking();
-                let _ = reader_handle.join();
+                let _ = collect_reader_capture(
+                    &reader_state,
+                    reader_handle,
+                    &capture_slot,
+                    spec.max_output_bytes,
+                );
                 return Err(ArlogError::Io {
                     context: "wait for proof child process",
                     source,
@@ -546,7 +572,9 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 fn handle_timeout<R: Redactor>(
     guard: &mut ProcessGroupGuard,
     flood_flag: &AtomicBool,
-    reader_handle: thread::JoinHandle<BoundedCapture>,
+    reader_state: &(Mutex<bool>, Condvar),
+    reader_handle: thread::JoinHandle<()>,
+    capture_slot: &Mutex<Option<BoundedCapture>>,
     cmd_display: &str,
     max_output_bytes: usize,
     started: Instant,
@@ -560,7 +588,7 @@ fn handle_timeout<R: Redactor>(
 
     while Instant::now() < grace_deadline {
         if flood_flag.load(Ordering::Acquire) {
-            return abort_on_flood(guard, reader_handle, cmd_display);
+            return abort_on_flood(guard, reader_state, reader_handle, cmd_display);
         }
         match guard.poll_exited_unreaped() {
             Ok(true) => break,
@@ -575,7 +603,8 @@ fn handle_timeout<R: Redactor>(
     // Leader has not yet been reaped on Unix, so PGID is still pinned during SIGKILL.
     guard.kill_group_hard();
     let final_status = guard.reap_blocking();
-    let capture = join_reader(reader_handle, max_output_bytes);
+    let capture =
+        collect_reader_capture(reader_state, reader_handle, capture_slot, max_output_bytes);
     if capture.flood_exceeded() || flood_flag.load(Ordering::Acquire) {
         return Err(flood_error(cmd_display));
     }
@@ -606,12 +635,24 @@ fn handle_timeout<R: Redactor>(
 
 fn abort_on_flood(
     guard: &mut ProcessGroupGuard,
-    reader_handle: thread::JoinHandle<BoundedCapture>,
+    reader_state: &(Mutex<bool>, Condvar),
+    reader_handle: thread::JoinHandle<()>,
     cmd_display: &str,
 ) -> Result<ProofExecutionResult, ArlogError> {
     guard.kill_group_hard();
     let _ = guard.reap_blocking();
-    let _ = reader_handle.join();
+    #[cfg(unix)]
+    {
+        let _ = reader_state;
+        let _ = reader_handle.join();
+    }
+    #[cfg(not(unix))]
+    {
+        wait_reader_bounded(reader_state, Duration::from_millis(POST_EXIT_DRAIN_MS));
+        if is_reader_done(reader_state) {
+            let _ = reader_handle.join();
+        }
+    }
     Err(flood_error(cmd_display))
 }
 
@@ -653,13 +694,37 @@ fn sleep_or_wake_on_reader(state: &(Mutex<bool>, Condvar), duration: Duration) {
     }
 }
 
-fn join_reader(
-    handle: thread::JoinHandle<BoundedCapture>,
+#[cfg(not(unix))]
+fn is_reader_done(state: &(Mutex<bool>, Condvar)) -> bool {
+    let (lock, _) = state;
+    *lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn collect_reader_capture(
+    reader_state: &(Mutex<bool>, Condvar),
+    reader_handle: thread::JoinHandle<()>,
+    capture_slot: &Mutex<Option<BoundedCapture>>,
     max_output_bytes: usize,
 ) -> BoundedCapture {
-    handle
-        .join()
-        .unwrap_or_else(|_| BoundedCapture::new(max_output_bytes))
+    #[cfg(unix)]
+    {
+        let _ = reader_state;
+        let _ = reader_handle.join();
+    }
+    #[cfg(not(unix))]
+    {
+        // Give the pipe a brief bounded drain window after process termination, then detach
+        // if an orphaned grandchild on Windows still holds an inherited write handle open.
+        wait_reader_bounded(reader_state, Duration::from_millis(POST_EXIT_DRAIN_MS));
+        if is_reader_done(reader_state) {
+            let _ = reader_handle.join();
+        }
+    }
+    capture_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| BoundedCapture::new(max_output_bytes))
 }
 
 fn status_to_exit_code(status: ExitStatus) -> i32 {

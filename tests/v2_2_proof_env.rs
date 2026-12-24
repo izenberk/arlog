@@ -291,7 +291,14 @@ fn oracle_6_live_process_scrub_passthrough_and_inherit_via_cli_and_mcp() {
         .filter_map(Value::as_str)
         .collect();
     assert!(passed_keys.contains(&"CUSTOM_PASSTHROUGH_VAR"));
-    assert!(passed_keys.contains(&"PATH"));
+    assert!(
+        passed_keys.iter().any(|k| if cfg!(windows) {
+            k.eq_ignore_ascii_case("PATH")
+        } else {
+            *k == "PATH"
+        }),
+        "expected PATH in env_passed_keys, got: {passed_keys:?}"
+    );
     assert!(!passed_keys.contains(&"AWS_SECRET_ACCESS_KEY"));
     assert!(!passed_keys.contains(&"OPENAI_API_KEY"));
     assert!(!passed_keys.contains(&"ARLOG_PASSPHRASE"));
