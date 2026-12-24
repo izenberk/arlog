@@ -218,7 +218,6 @@ fn o2_allowlist_lock_rollback_and_policy_lock_contention() {
     );
 
     let cfg_path = ws.path().join(".arlog/config.json");
-    let before_bytes = fs::read(&cfg_path).expect("read config before");
 
     // Point ARLOG_POLICY_DIR to a regular file -> mandatory auto-seal fails.
     // Note: WorkspaceRuntime checks seal validity up front against ARLOG_POLICY_DIR, so instead
@@ -227,6 +226,7 @@ fn o2_allowlist_lock_rollback_and_policy_lock_contention() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let before_bytes = fs::read(&cfg_path).expect("read config before");
         // Make policy_dir read-only (0500): existing seal is readable & SEALED, but creating the
         // temp file for the new seal fails -> mandatory auto-seal fails -> config.json MUST roll back!
         fs::set_permissions(policy_dir.path(), fs::Permissions::from_mode(0o500))

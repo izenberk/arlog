@@ -1212,15 +1212,10 @@ fn o5_cli_prove_suite_and_report_flags() {
     let (code, _, err) = exec_cli(dir.path(), &["init", "--no-mcp-json"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
 
-    let (ok_prog, ok_args, fail_prog, fail_args): (&str, Vec<&str>, &str, Vec<&str>) =
-        if cfg!(windows) {
-            ("cmd", vec![], "cmd", vec![])
-        } else {
-            ("echo", vec!["SUITE_STEP_OK_OUTPUT"], "false", vec![])
-        };
-
     #[cfg(unix)]
     {
+        let (ok_prog, ok_args, fail_prog, fail_args): (&str, Vec<&str>, &str, Vec<&str>) =
+            ("echo", vec!["SUITE_STEP_OK_OUTPUT"], "false", vec![]);
         fs::write(
             dir.path().join("suite_output.txt"),
             "SUITE_STDOUT_BODY_LINE_1\nSUITE_STDOUT_BODY_LINE_2\n",

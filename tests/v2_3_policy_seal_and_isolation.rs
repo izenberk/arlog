@@ -5,11 +5,15 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use arlog::adapters::outbound::{GitWorkspaceStateProvider, OsProofVerifier, RegexRedactor};
-use arlog::core::domain::{
-    AllowlistRule, Config, ProofSandboxConfig, UntrackedPolicy, canonical_proof_cmd_bytes,
-};
-use arlog::core::ports::{ProofRunner, WorkspaceStateProvider};
+#[cfg(unix)]
+use arlog::adapters::outbound::GitWorkspaceStateProvider;
+use arlog::adapters::outbound::{OsProofVerifier, RegexRedactor};
+use arlog::core::domain::{AllowlistRule, Config, ProofSandboxConfig};
+#[cfg(unix)]
+use arlog::core::domain::{UntrackedPolicy, canonical_proof_cmd_bytes};
+use arlog::core::ports::ProofRunner;
+#[cfg(unix)]
+use arlog::core::ports::WorkspaceStateProvider;
 use arlog::error::ArlogError;
 use serde_json::{Value, json};
 use tempfile::TempDir;

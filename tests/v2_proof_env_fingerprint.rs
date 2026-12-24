@@ -4,14 +4,15 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Instant;
 
 use arlog::adapters::inbound::cli::workspace::WorkspaceRuntime;
 use arlog::adapters::inbound::mcp::{McpServerConfig, serve_mcp_with_config};
 use arlog::adapters::outbound::crypto::{Ed25519EventSigner, Ed25519SignatureVerifier};
-use arlog::adapters::outbound::env::{
-    OsEnvironmentProvider, probe_command_first_line, sanitize_toolchain_line,
-};
+#[cfg(unix)]
+use arlog::adapters::outbound::env::probe_command_first_line;
+use arlog::adapters::outbound::env::{OsEnvironmentProvider, sanitize_toolchain_line};
 use arlog::adapters::outbound::{
     Blake3Hasher, FileStore, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
 };
