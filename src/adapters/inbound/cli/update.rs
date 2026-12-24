@@ -485,6 +485,9 @@ pub(crate) fn handle_update<WOut: Write>(
             "`--tz` cannot be specified with `update`".to_owned(),
         ));
     }
+    if let Some(version) = args.version.as_deref() {
+        validate_release_tag(version)?;
+    }
 
     let target_triple = detect_release_target()?;
     let current_exe = std::env::current_exe().map_err(|err| {
