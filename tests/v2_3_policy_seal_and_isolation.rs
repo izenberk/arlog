@@ -18,6 +18,16 @@ fn arlog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arlog")
 }
 
+fn new_policy_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 fn run_arlog(ws: &Path, policy_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(arlog_bin())
         .env("ARLOG_POLICY_DIR", policy_dir)
@@ -100,7 +110,7 @@ fn parse_tool_payload(resp: &Value) -> (bool, Value) {
 #[test]
 fn o1_o2_o3_policy_seal_lifecycle_and_tamper_blocking() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
 
     // O1: `arlog init` auto-seals into ARLOG_POLICY_DIR
     let init = run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
@@ -270,8 +280,8 @@ fn o1_o2_o3_policy_seal_lifecycle_and_tamper_blocking() {
 #[test]
 fn o4_legacy_unsealed_workspace_warns_via_audit_flag() {
     let ws = TempDir::new().unwrap();
-    let init_policy_dir = TempDir::new().unwrap();
-    let empty_policy_dir = TempDir::new().unwrap();
+    let init_policy_dir = new_policy_dir();
+    let empty_policy_dir = new_policy_dir();
 
     let init = run_arlog(
         ws.path(),
@@ -317,7 +327,7 @@ fn o4_legacy_unsealed_workspace_warns_via_audit_flag() {
 #[test]
 fn o5_policy_dir_containment_and_symlink_rejection() {
     let ws = TempDir::new().unwrap();
-    let ok_policy_dir = TempDir::new().unwrap();
+    let ok_policy_dir = new_policy_dir();
 
     let init = run_arlog(ws.path(), ok_policy_dir.path(), &["init", "--no-mcp-json"]);
     assert!(init.status.success());
@@ -493,7 +503,7 @@ fn o7_git_probe_disables_repo_fsmonitor_and_hooks() {
 #[test]
 fn rt_high2_corrupt_sealed_config_keeps_readonly_audit_alive_and_blocks_allowlist_laundering() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
 
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])

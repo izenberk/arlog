@@ -111,33 +111,15 @@ impl ConnectionPermits {
     }
 
     fn try_acquire_conn(self: &Arc<Self>) -> Option<ConnGuard> {
-        self.active_total
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur < self.max_total {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| ConnGuard {
-                permits: Arc::clone(self),
-            })
+        try_increment_below(&self.active_total, self.max_total).then(|| ConnGuard {
+            permits: Arc::clone(self),
+        })
     }
 
     fn try_acquire_sse(self: &Arc<Self>) -> Option<SseGuard> {
-        self.active_sse
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur < self.max_sse {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| SseGuard {
-                permits: Arc::clone(self),
-            })
+        try_increment_below(&self.active_sse, self.max_sse).then(|| SseGuard {
+            permits: Arc::clone(self),
+        })
     }
 
     fn wait_all_drained(&self, timeout: Duration) {
@@ -164,6 +146,19 @@ impl ConnectionPermits {
 
 struct ConnGuard {
     permits: Arc<ConnectionPermits>,
+}
+
+fn try_increment_below(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 impl Drop for ConnGuard {

@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --all-targets --all-features -- -D warnings
-          cargo test --all-targets
+          cargo test --all-targets --locked
 
   build:
     name: Build (${{ matrix.target }})

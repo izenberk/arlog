@@ -146,7 +146,7 @@ impl OwnerOnlyLockGuard {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x10000); // O_NOFOLLOW
+            opts.custom_flags(0x8000); // O_NOFOLLOW (0o100000)
         }
         #[cfg(target_os = "macos")]
         {

@@ -1,4 +1,4 @@
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -192,18 +192,27 @@ pub fn verify_workspace_policy_seal_with_dirs(
 ) -> PolicySealInfo {
     let actual_config_blake3 = blake3::hash(raw_config_bytes).to_hex().to_string();
 
-    let (_, _, seal_path) = match resolve_validated_seal_path(policy_dir, workspace_root) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            return PolicySealInfo {
-                status: PolicySealStatus::InvalidSeal {
-                    reason: err.to_string(),
-                },
-                seal_path: None,
-                actual_config_blake3,
-            };
-        }
-    };
+    let (_, normalized_policy_dir, seal_path) =
+        match resolve_validated_seal_path(policy_dir, workspace_root) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return PolicySealInfo {
+                    status: PolicySealStatus::InvalidSeal {
+                        reason: err.to_string(),
+                    },
+                    seal_path: None,
+                    actual_config_blake3,
+                };
+            }
+        };
+
+    if let Err(reason) = validate_existing_policy_dir_security(&normalized_policy_dir) {
+        return PolicySealInfo {
+            status: PolicySealStatus::InvalidSeal { reason },
+            seal_path: Some(seal_path),
+            actual_config_blake3,
+        };
+    }
 
     let meta = match fs::symlink_metadata(&seal_path) {
         Ok(m) => m,
@@ -265,7 +274,7 @@ pub fn verify_workspace_policy_seal_with_dirs(
         };
     }
 
-    let raw_seal = match read_regular_file_bounded(&seal_path, MAX_POLICY_SEAL_FILE_BYTES) {
+    let raw_seal = match read_regular_file_bounded(&seal_path, &meta, MAX_POLICY_SEAL_FILE_BYTES) {
         Ok(bytes) => bytes,
         Err(err) => {
             return PolicySealInfo {
@@ -439,6 +448,11 @@ fn validate_policy_dir_outside_workspace(
         });
     }
 
+    // Strip trailing path separators so Unix `lstat()` (`symlink_metadata`) inspects the
+    // symlink itself rather than following it via a trailing `/`.
+    let normalized_input: PathBuf = policy_dir.components().collect();
+    let policy_dir = normalized_input.as_path();
+
     // Reject if the target path itself or any existing parent inside it is a symlink
     // or resolves inside the workspace root.
     let mut existing_prefix = policy_dir.to_path_buf();
@@ -522,15 +536,124 @@ fn ensure_secure_dir_recursive(dir: &Path, canonical_ws: &Path) -> Result<(), Ar
                 .to_owned(),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o022 != 0 {
+            return Err(ArlogError::ConfigSealMismatch {
+                reason: format!(
+                    "policy seal directory has group/world-writable mode {:04o} (expected no 0o022 bits)",
+                    mode
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ArlogError> {
-    let file = File::open(path).map_err(|source| ArlogError::Io {
-        context: "open policy seal file",
+fn validate_existing_policy_dir_security(dir: &Path) -> Result<(), String> {
+    let normalized: PathBuf = dir.components().collect();
+    match fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "policy seal directory must be a real directory (symlinks forbidden)"
+                        .to_owned(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o022 != 0 {
+                    return Err(format!(
+                        "policy seal directory has group/world-writable mode {:04o} (expected no 0o022 bits)",
+                        mode
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to stat policy seal directory: {err}")),
+    }
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    lmeta: &fs::Metadata,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArlogError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
+    }
+
+    let file = opts.open(path).map_err(|source| {
+        if is_symlink_loop_io_err(&source) {
+            ArlogError::ConfigSealMismatch {
+                reason: "policy seal path must be a regular file (symlinks are forbidden)"
+                    .to_owned(),
+            }
+        } else {
+            ArlogError::Io {
+                context: "open policy seal file",
+                source,
+            }
+        }
+    })?;
+    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
+        context: "stat opened policy seal file",
         source,
     })?;
-    let mut out = Vec::new();
+    if !fmeta.is_file() {
+        return Err(ArlogError::ConfigSealMismatch {
+            reason: "policy seal path must be a regular file (symlinks are forbidden)".to_owned(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(ArlogError::ConfigSealMismatch {
+                reason: "policy seal file changed concurrently during open".to_owned(),
+            });
+        }
+        let mode = fmeta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(ArlogError::ConfigSealMismatch {
+                reason: format!(
+                    "policy seal file has overly permissive mode {:04o} (expected 0600)",
+                    mode
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
+
+    if fmeta.len() > max_bytes {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        });
+    }
+
+    let mut out = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|source| ArlogError::Io {
@@ -544,4 +667,20 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Arl
         });
     }
     Ok(out)
+}
+
+fn is_symlink_loop_io_err(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62) // ELOOP
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
 }

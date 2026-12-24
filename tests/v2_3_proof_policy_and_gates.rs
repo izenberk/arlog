@@ -26,6 +26,16 @@ fn arlog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arlog")
 }
 
+fn new_policy_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 fn run_arlog(ws: &Path, policy_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(arlog_bin())
         .env("ARLOG_POLICY_DIR", policy_dir)
@@ -104,7 +114,7 @@ fn parse_tool_payload(resp: &Value) -> (bool, Value) {
 #[test]
 fn o1_suite_only_mode_blocks_adhoc_and_allows_declared_suite() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
             .status
@@ -285,7 +295,7 @@ fn o3_zero_tests_and_test_suite_modified_audit_flags() {
 
     // End-to-end audit digest check via real proof + file_diff
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
             .status
@@ -357,7 +367,7 @@ fn o3_zero_tests_and_test_suite_modified_audit_flags() {
 #[test]
 fn o4_branch_blocking_gate_freeze_and_abandoned_failed_task_flag() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
             .status

@@ -17,6 +17,17 @@ fn arlog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arlog")
 }
 
+fn new_policy_dir() -> TempDir {
+    let dir = TempDir::new().expect("policy tempdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 policy tempdir");
+    }
+    dir
+}
+
 fn run_arlog(ws: &Path, policy_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(arlog_bin())
         .env("ARLOG_POLICY_DIR", policy_dir)
@@ -158,7 +169,7 @@ fn active_branch_events_path(ws: &Path, branch: &str) -> std::path::PathBuf {
 #[test]
 fn o1_mcp_startup_mismatch_then_policy_seal_applies_config_without_restart() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
 
@@ -245,7 +256,7 @@ fn o1_mcp_startup_mismatch_then_policy_seal_applies_config_without_restart() {
 #[test]
 fn o2_mid_session_tamper_then_seal_and_invalid_sealed_json_fails_closed() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
 
@@ -326,7 +337,7 @@ fn o2_mid_session_tamper_then_seal_and_invalid_sealed_json_fails_closed() {
 #[test]
 fn o3_o4_torn_tail_fails_verify_and_flags_audit_on_target_and_ancestor_without_path_leak() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     assert_arlog_ok(ws.path(), policy_dir.path(), &["goal", "Test torn tail"]);
@@ -447,7 +458,7 @@ fn o3_o4_torn_tail_fails_verify_and_flags_audit_on_target_and_ancestor_without_p
 #[test]
 fn o5_filtered_tail_snapshot_tip_prevents_concurrent_event_skip() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     assert_arlog_ok(ws.path(), policy_dir.path(), &["goal", "Snapshot test"]);
@@ -556,7 +567,7 @@ fn o5_filtered_tail_snapshot_tip_prevents_concurrent_event_skip() {
 #[test]
 fn o6_session_rollover_preserves_pre_task_non_blocking_gates_and_drops_closed_task_gates() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
 
@@ -754,7 +765,7 @@ fn o6_session_rollover_preserves_pre_task_non_blocking_gates_and_drops_closed_ta
 #[test]
 fn o7_mcp_session_rollover_read_resync_and_mutate_fail_closed() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     assert_arlog_ok(ws.path(), policy_dir.path(), &["goal", "Session 1"]);
@@ -892,7 +903,7 @@ fn o7_mcp_session_rollover_read_resync_and_mutate_fail_closed() {
 #[test]
 fn rt_high1_failed_readonly_calls_do_not_silently_resync_mcp_branch_state() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     assert_arlog_ok(ws.path(), policy_dir.path(), &["goal", "RT HIGH-1"]);
@@ -1039,7 +1050,7 @@ fn rt_high1_failed_readonly_calls_do_not_silently_resync_mcp_branch_state() {
 #[test]
 fn rt_med2_schema_invalid_sealed_config_fails_closed_without_flipping_seal_status() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
 
@@ -1097,7 +1108,7 @@ fn rt_med2_schema_invalid_sealed_config_fails_closed_without_flipping_seal_statu
 #[test]
 fn rt_low2_grandparent_torn_tail_fails_verify_attestations_and_tight_audit_budget() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     assert_arlog_ok(ws.path(), policy_dir.path(), &["goal", "Root"]);
@@ -1158,7 +1169,7 @@ fn rt_low2_grandparent_torn_tail_fails_verify_attestations_and_tight_audit_budge
 #[test]
 fn rt_edge_filtered_tail_bounds_and_rollover_without_carry_open() {
     let ws = TempDir::new().expect("ws tempdir");
-    let policy_dir = TempDir::new().expect("policy tempdir");
+    let policy_dir = new_policy_dir();
 
     assert_arlog_ok(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"]);
     let rt = WorkspaceRuntime::open(ws.path().to_path_buf()).expect("open runtime");

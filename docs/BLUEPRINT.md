@@ -709,9 +709,9 @@ Orchestrator (Human / Master Agent)
 
 ---
 
-## 16\. การยกระดับ Verification Trust Hardening & Remembered Sync Remotes (`v2.3.0`–`v2.3.1` — Shipped)
+## 16\. การยกระดับ Verification Trust Hardening, Windows Parity & Integrity (`v2.3.0`–`v2.3.3` — Shipped)
 
-`v2.3.0` (Slices 32–35) และ `v2.3.1` (Slice 36) ยังคงยึด **Zero New Crates** (ADR-001 / ADR-0009), `#![forbid(unsafe_code)]`, `panic = "unwind"`, Hexagonal Purity ใน `src/core/`, Offline-Only `arlog mcp`, และ BLAKE3 Backward Compatibility สำหรับ Ledger `v1.0–v2.3` แบบ 100%
+`v2.3.0` (Slices 32–35), `v2.3.1` (Slice 36), `v2.3.2` (Slice 37), และ `v2.3.3` (Slices 38–39) ยังคงยึด **Zero New Crates** (ADR-001 / ADR-0009 / ADR-0010), `#![forbid(unsafe_code)]`, `panic = "unwind"`, Hexagonal Purity ใน `src/core/`, Offline-Only `arlog mcp`, และ BLAKE3 Backward Compatibility สำหรับ Ledger `v1.0–v2.3` แบบ 100%
 
 ### 16.1 Out-of-Workspace Tier-2 Policy Seal & Subprocess/Git-Probe Isolation (Slice 32)
 
@@ -757,3 +757,16 @@ Orchestrator (Human / Master Agent)
   * ลำดับความสำคัญคงที่: `CLI (--relay | --remote)` > `ARLOG_RELAY` > `WorkspaceDefault` (ผูกด้วย `blake3("arlog-sync-remote-workspace-v1\0" || canonical_root)`) > `GlobalDefault` > `LegacyGitOrigin` (ถูกบล็อกทันทีเมื่อเปิด `--disable-git-fallback`)
   * ไฟล์ Config เสีย, Permission ผิด, หรือ `ARLOG_RELAY` ไม่ถูกต้องจะ **Fail Closed ทันที** (`SyncRemoteConfigInvalid`) และไม่ Downgrade ไป Git `origin`
 * **CLI & Safety Semantics:** `arlog sync remote set|show|clear` (`--global`, `--all-workspaces`, `--disable-git-fallback`, `--allow-git-fallback`), `-u` / `--set-default` บน `sync push|pull` (บันทึกหลังสำเร็จเท่านั้น และ Conflict กับ `--dry-run`), `sync watch` และ `machine enroll` สืบทอด Relay Default อัตโนมัติ ส่วน `machine revoke` ยังคงบังคับระบุ `--relay <URL>` อย่างชัดเจนเสมอ
+
+### 16.6 Windows & Node Dogfood Hardening (`v2.3.2` — Slice 37)
+
+ปิดช่องว่างจากการใช้งานจริงบน Windows 11 + Node.js/Vitest โดยคง `.arlog/config.json` ให้พกพาได้ข้าม OS:
+
+* **Windows `.exe` → `.cmd` → `.bat` `PATH` Resolution:** สำหรับชื่อโปรแกรมเปล่าใน Allowlist จะสแกน `PATH` สูงสุด `256` รายการโดยข้าม CWD, Relative Paths, พาธใน Workspace และ Symlink ที่ชี้เข้า Workspace; ทุกการเรียก `.cmd`/`.bat` จะปฏิเสธ `cmd.exe` Metacharacters แบบ Fail-Closed ก่อน Spawn และบล็อก Shell Wrappers ทั้งก่อนและหลัง Resolve
+* **Unified Windows User-State Root & Safe Env:** ลำดับพาธนอก Workspace เป็น `ARLOG_*_DIR` → `XDG_CONFIG_HOME` → `APPDATA` → `HOME` (ตรวจจับไฟล์ Legacy ใน `%HOME%\.config\arlog` หรือ `%USERPROFILE%\.config\arlog` แบบ Fail-Closed) พร้อมขยาย Windows Safe Env Baseline (`USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`, `SystemDrive`) และฉีด `NO_COLOR=1` อัตโนมัติในโหมด `scrub`
+* **Linear ANSI Stripping & Audit Noise Reduction:** ล้าง ANSI CSI/OSC/ESC แบบ `O(n)` ก่อนเก็บ `output_snippet` (คง Raw Bytes ใน `output_blake3`), เพิ่มตัวตรวจจับ Vitest `"no test files found"`, จำกัด `TEST_SUITE_MODIFIED` เฉพาะกรณี `removed > added` / ลบไฟล์เทสต์ล้วน / แก้ Runner Manifest, และไม่ใส่ Non-Blocking `INFORM` ลง `pending_gates`
+
+### 16.7 Core/MCP Integrity, Seal/Lock Hardening & Multi-OS CI (`v2.3.3` — Slices 38–39)
+
+* **Core & MCP Integrity (`Slice 38`):** ติดตาม `applied_config_digest: Option<[u8; 32]>` ใน `WorkspaceRuntime` (`None` บน Fallback) เพื่อให้ `arlog policy seal` มีผลทันทีโดยไม่ต้องรีสตาร์ต MCP; เพิ่ม `read_all_strict` และ `read_branch_for_audit_with_anomalies` เพื่อแจ้ง Unrecovered Torn Tail เป็น `CorruptLedger` บน `verify` และ `CRITICAL` `CHAIN_INTEGRITY_FAILED` บน `audit`; ปิด TOCTOU ของ `tail --follow` ด้วย `get_filtered_events_with_tip`; คง Pre-Task Non-Blocking Gates ระหว่าง `session new --carry-open`; และเพิ่ม `McpBranchState` (Read-Only Auto-Resync / Fail-Closed `SESSION_BRANCH_STALE` บน Blind Write หลัง Session Rollover)
+* **Policy Seal, Locking & Secret-Free Passphrases (`Slice 39`):** เพิ่ม `O_NONBLOCK | O_NOFOLLOW` (แก้ `aarch64` `0x8000`), `dev`/`ino` Continuity, ตรวจ Unix `0600` บนไฟล์ Seal และ Non-`0o022` Non-Symlink (รวม Trailing-Slash) บนโฟลเดอร์ `policies`; ถือ `.arlog/lock` ตลอด `allowlist` Auto-Seal (ตรวจ Seal ซ้ำใต้ Lock และ Rollback `.arlog/config.json` เมื่อ Mandatory Seal ล้มเหลว), `init` Auto-Seal, `policy seal` (Exclusive), `policy status` และ `WorkspaceRuntime` Open/Reload (Shared); เพิ่ม Env Var (`ARLOG_WRAP_PASSPHRASE`, `ARLOG_LOCK_PASSPHRASE` พร้อมใส่ใน `HARD_DENY_ENV_KEYS`), `--*-file` (`<= 4 KiB`, `0600`/`0400` Non-Symlink บน Unix) และ `--*-stdin` พร้อมคง Argv เดิม; เพิ่ม Multi-OS CI (`ubuntu-24.04`, `windows-latest`, `macos-15`, MSRV `1.88.0`) และ MIT `LICENSE`

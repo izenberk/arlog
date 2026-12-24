@@ -1,6 +1,6 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
@@ -29,13 +29,33 @@ use super::sync_remote_config::resolve_workspace_relay_only;
 use super::workspace::discover_workspace_root;
 
 pub const PASSPHRASE_ENV_VAR: &str = "ARLOG_PASSPHRASE";
+pub const WRAP_PASSPHRASE_ENV_VAR: &str = "ARLOG_WRAP_PASSPHRASE";
+pub const LOCK_PASSPHRASE_ENV_VAR: &str = "ARLOG_LOCK_PASSPHRASE";
+pub const MAX_PASSPHRASE_BYTES: usize = 4_096;
 
-pub(crate) fn handle_machine<WOut: Write>(
+pub(crate) struct PassphraseInput {
+    pub value: Option<Zeroizing<String>>,
+    pub file: Option<PathBuf>,
+    pub stdin: bool,
+}
+
+impl PassphraseInput {
+    pub(crate) fn new(value: Option<String>, file: Option<PathBuf>, stdin: bool) -> Self {
+        Self {
+            value: value.map(Zeroizing::new),
+            file,
+            stdin,
+        }
+    }
+}
+
+pub(crate) fn handle_machine<RIn: BufRead, WOut: Write>(
     args: MachineArgs,
     cwd: &Path,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
     tz_flag: Option<&str>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     if branch_override.is_some() {
@@ -57,27 +77,28 @@ pub(crate) fn handle_machine<WOut: Write>(
 
     match args.command {
         MachineCommand::Init(init_args) => {
-            handle_machine_init(init_args, &root, &store, &clock, stdout)
+            handle_machine_init(init_args, &root, &store, &clock, stdin, stdout)
         }
         MachineCommand::List(list_args) => handle_machine_list(list_args, &store, stdout),
         MachineCommand::Trust(trust_args) => {
             handle_machine_trust(trust_args, &store, &clock, stdout)
         }
         MachineCommand::Enroll(enroll_args) => {
-            handle_machine_enroll(enroll_args, &root, &store, stdout)
+            handle_machine_enroll(enroll_args, &root, &store, stdin, stdout)
         }
         MachineCommand::Revoke(revoke_args) => {
-            handle_machine_revoke(revoke_args, &root, &store, &clock, stdout)
+            handle_machine_revoke(revoke_args, &root, &store, &clock, stdin, stdout)
         }
     }
 }
 
-pub(crate) fn handle_key<WOut: Write>(
+pub(crate) fn handle_key<RIn: BufRead, WOut: Write>(
     args: KeyArgs,
     cwd: &Path,
     workspace_override: Option<&Path>,
     branch_override: Option<&str>,
     tz_flag: Option<&str>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     if branch_override.is_some() {
@@ -98,26 +119,29 @@ pub(crate) fn handle_key<WOut: Write>(
 
     match args.command {
         KeyCommand::ExportRecovery(export_args) => {
-            handle_key_export_recovery(export_args, &root, &store, stdout)
+            handle_key_export_recovery(export_args, &root, &store, stdin, stdout)
         }
         KeyCommand::ImportRecovery(import_args) => {
-            handle_key_import_recovery(import_args, &root, &store, stdout)
+            handle_key_import_recovery(import_args, &root, &store, stdin, stdout)
         }
-        KeyCommand::InitRoot(init_args) => handle_key_init_root(init_args, &root, &store, stdout),
+        KeyCommand::InitRoot(init_args) => {
+            handle_key_init_root(init_args, &root, &store, stdin, stdout)
+        }
         KeyCommand::ExportRoot(export_args) => {
-            handle_key_export_root(export_args, &root, &store, stdout)
+            handle_key_export_root(export_args, &root, &store, stdin, stdout)
         }
         KeyCommand::ImportRoot(import_args) => {
-            handle_key_import_root(import_args, &root, &store, stdout)
+            handle_key_import_root(import_args, &root, &store, stdin, stdout)
         }
     }
 }
 
-fn handle_machine_init<WOut: Write>(
+fn handle_machine_init<RIn: BufRead, WOut: Write>(
     args: MachineInitArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
     clock: &SystemClock,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     if let Some(id) = &args.id {
@@ -126,7 +150,12 @@ fn handle_machine_init<WOut: Write>(
     if let Some(label) = &args.name {
         validate_machine_label(label)?;
     }
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
 
     let ks_dir = resolve_keystore_dir()?;
     let keystore = FileKeystore::open_for_workspace(ks_dir, workspace_root)?;
@@ -335,10 +364,11 @@ fn resolve_relay_admin_workspace_id(
     }
 }
 
-fn handle_machine_enroll<WOut: Write>(
+fn handle_machine_enroll<RIn: BufRead, WOut: Write>(
     args: MachineEnrollArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     validate_machine_id(&args.id)?;
@@ -407,7 +437,12 @@ fn handle_machine_enroll<WOut: Write>(
         }
     };
 
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
     let root_signer = keystore.load_root_signer(&workspace_id, passphrase.as_ref())?;
@@ -471,11 +506,12 @@ fn handle_machine_enroll<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_machine_revoke<WOut: Write>(
+fn handle_machine_revoke<RIn: BufRead, WOut: Write>(
     args: MachineRevokeArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
     clock: &SystemClock,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     validate_machine_id(&args.id)?;
@@ -511,7 +547,12 @@ fn handle_machine_revoke<WOut: Write>(
             }
         }
 
-        let passphrase = resolve_optional_passphrase(args.passphrase)?;
+        let passphrase = resolve_optional_passphrase_with_stdin(
+            PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+            PASSPHRASE_ENV_VAR,
+            "passphrase",
+            stdin,
+        )?;
         let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
         let state_store = RelayClientStateStore::open(keystore.root(), workspace_root)?;
         let root_signer = keystore.load_root_signer(&workspace_id, passphrase.as_ref())?;
@@ -631,17 +672,38 @@ fn handle_machine_revoke<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_key_export_recovery<WOut: Write>(
+fn handle_key_export_recovery<RIn: BufRead, WOut: Write>(
     args: KeyExportRecoveryArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
+    if args.passphrase_stdin && args.wrap_passphrase_stdin {
+        return Err(ArlogError::InvalidInput {
+            field: "passphrase",
+            reason: "cannot use both --passphrase-stdin and --wrap-passphrase-stdin",
+        });
+    }
     let Some(reg) = store.load_machine_registry()? else {
         return Err(ArlogError::MachineNotInitialized);
     };
-    let unlock_pass = resolve_optional_passphrase(args.passphrase)?;
-    let wrap_pass = args.wrap_passphrase.map(Zeroizing::new);
+    let unlock_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
+    let wrap_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(
+            args.wrap_passphrase,
+            args.wrap_passphrase_file,
+            args.wrap_passphrase_stdin,
+        ),
+        WRAP_PASSPHRASE_ENV_VAR,
+        "wrap_passphrase",
+        stdin,
+    )?;
 
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let master_key = keystore.load_workspace_key(&reg.workspace_id, unlock_pass.as_ref())?;
@@ -654,87 +716,37 @@ fn handle_key_export_recovery<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_key_import_recovery<WOut: Write>(
+fn handle_key_import_recovery<RIn: BufRead, WOut: Write>(
     args: KeyImportRecoveryArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
-    let token_raw = match (args.token, args.token_file) {
-        (Some(t), None) => Zeroizing::new(t),
-        (None, Some(path)) => {
-            let lmeta = fs::symlink_metadata(&path).map_err(|source| ArlogError::Io {
-                context: "stat recovery token file",
-                source,
-            })?;
-            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file must be a regular non-symlink file",
-                });
-            }
-            if lmeta.len() > MAX_RECOVERY_TOKEN_BYTES as u64 {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file exceeds 512 bytes",
-                });
-            }
-            let file = File::open(&path).map_err(|source| ArlogError::Io {
-                context: "open recovery token file",
-                source,
-            })?;
-            let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-                context: "stat opened recovery token file",
-                source,
-            })?;
-            if !fmeta.is_file() {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file must be a regular file",
-                });
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-                    return Err(ArlogError::InvalidRecoveryToken {
-                        reason: "recovery token file changed concurrently during open",
-                    });
-                }
-            }
-            if fmeta.len() > MAX_RECOVERY_TOKEN_BYTES as u64 {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file exceeds 512 bytes",
-                });
-            }
-            let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
-                usize::try_from(fmeta.len()).unwrap_or(0),
-            ));
-            file.take((MAX_RECOVERY_TOKEN_BYTES as u64).saturating_add(1))
-                .read_to_end(&mut raw_bytes)
-                .map_err(|source| ArlogError::Io {
-                    context: "read recovery token file",
-                    source,
-                })?;
-            if raw_bytes.len() > MAX_RECOVERY_TOKEN_BYTES {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file exceeds 512 bytes",
-                });
-            }
-            let content = std::str::from_utf8(&raw_bytes)
-                .map_err(|_| ArlogError::InvalidRecoveryToken {
-                    reason: "recovery token file is not valid UTF-8",
-                })?
-                .to_owned();
-            Zeroizing::new(content)
-        }
-        _ => {
-            return Err(ArlogError::InvalidInput {
-                field: "token",
-                reason: "provide exactly one of --token or --token-file",
-            });
-        }
-    };
+    if args.passphrase_stdin && args.lock_passphrase_stdin {
+        return Err(ArlogError::InvalidInput {
+            field: "passphrase",
+            reason: "cannot use both --passphrase-stdin and --lock-passphrase-stdin",
+        });
+    }
+    let token_raw = read_token_arg(args.token, args.token_file, MAX_RECOVERY_TOKEN_BYTES)?;
 
-    let token_pass = resolve_optional_passphrase(args.passphrase)?;
-    let lock_pass = args.lock_passphrase.map(Zeroizing::new);
+    let token_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
+    let lock_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(
+            args.lock_passphrase,
+            args.lock_passphrase_file,
+            args.lock_passphrase_stdin,
+        ),
+        LOCK_PASSPHRASE_ENV_VAR,
+        "lock_passphrase",
+        stdin,
+    )?;
     let (workspace_id, master_key) = decode_recovery_token(&token_raw, token_pass.as_ref())?;
 
     if let Some(reg) = store.load_machine_registry()?
@@ -760,16 +772,22 @@ fn handle_key_import_recovery<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_key_init_root<WOut: Write>(
+fn handle_key_init_root<RIn: BufRead, WOut: Write>(
     args: KeyInitRootArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let Some(reg) = store.load_machine_registry()? else {
         return Err(ArlogError::MachineNotInitialized);
     };
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let (signer, created) =
         keystore.init_or_load_root_key(&reg.workspace_id, passphrase.as_ref())?;
@@ -813,17 +831,38 @@ fn handle_key_init_root<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_key_export_root<WOut: Write>(
+fn handle_key_export_root<RIn: BufRead, WOut: Write>(
     args: KeyExportRecoveryArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
+    if args.passphrase_stdin && args.wrap_passphrase_stdin {
+        return Err(ArlogError::InvalidInput {
+            field: "passphrase",
+            reason: "cannot use both --passphrase-stdin and --wrap-passphrase-stdin",
+        });
+    }
     let Some(reg) = store.load_machine_registry()? else {
         return Err(ArlogError::MachineNotInitialized);
     };
-    let unlock_pass = resolve_optional_passphrase(args.passphrase)?;
-    let wrap_pass = args.wrap_passphrase.map(Zeroizing::new);
+    let unlock_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
+    let wrap_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(
+            args.wrap_passphrase,
+            args.wrap_passphrase_file,
+            args.wrap_passphrase_stdin,
+        ),
+        WRAP_PASSPHRASE_ENV_VAR,
+        "wrap_passphrase",
+        stdin,
+    )?;
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let seed = keystore.load_root_seed(&reg.workspace_id, unlock_pass.as_ref())?;
     let token = encode_root_token(&reg.workspace_id, &seed, wrap_pass.as_ref())?;
@@ -834,15 +873,36 @@ fn handle_key_export_root<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_key_import_root<WOut: Write>(
+fn handle_key_import_root<RIn: BufRead, WOut: Write>(
     args: KeyImportRecoveryArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
+    if args.passphrase_stdin && args.lock_passphrase_stdin {
+        return Err(ArlogError::InvalidInput {
+            field: "passphrase",
+            reason: "cannot use both --passphrase-stdin and --lock-passphrase-stdin",
+        });
+    }
     let token_raw = read_token_arg(args.token, args.token_file, MAX_RELAY_TOKEN_BYTES)?;
-    let token_pass = resolve_optional_passphrase(args.passphrase)?;
-    let lock_pass = args.lock_passphrase.map(Zeroizing::new);
+    let token_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
+    let lock_pass = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(
+            args.lock_passphrase,
+            args.lock_passphrase_file,
+            args.lock_passphrase_stdin,
+        ),
+        LOCK_PASSPHRASE_ENV_VAR,
+        "lock_passphrase",
+        stdin,
+    )?;
     let (workspace_id, seed) = decode_root_token(&token_raw, token_pass.as_ref())?;
 
     if let Some(reg) = store.load_machine_registry()?
@@ -889,9 +949,34 @@ fn read_token_arg(
                     reason: "token file exceeds 512 bytes",
                 });
             }
-            let file = File::open(&path).map_err(|source| ArlogError::Io {
-                context: "open token file",
-                source,
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
+            }
+            let file = opts.open(&path).map_err(|source| {
+                if is_symlink_loop_io_err(&source) {
+                    ArlogError::InvalidRecoveryToken {
+                        reason: "token file must be a regular non-symlink file",
+                    }
+                } else {
+                    ArlogError::Io {
+                        context: "open token file",
+                        source,
+                    }
+                }
             })?;
             let fmeta = file.metadata().map_err(|source| ArlogError::Io {
                 context: "stat opened token file",
@@ -944,22 +1029,218 @@ fn read_token_arg(
     }
 }
 
-pub(crate) fn resolve_optional_passphrase(
-    cli_value: Option<String>,
+pub(crate) fn resolve_optional_passphrase_with_stdin<R: BufRead>(
+    input: PassphraseInput,
+    env_var: &'static str,
+    field: &'static str,
+    stdin: &mut R,
 ) -> Result<Option<Zeroizing<String>>, ArlogError> {
-    if let Some(val) = cli_value {
+    let source_count = usize::from(input.value.is_some())
+        + usize::from(input.file.is_some())
+        + usize::from(input.stdin);
+    if source_count > 1 {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "specify at most one passphrase source (value, --*-file, or --*-stdin)",
+        });
+    }
+
+    if let Some(val) = input.value {
         if val.is_empty() {
             return Err(ArlogError::InvalidInput {
-                field: "passphrase",
+                field,
                 reason: "passphrase must not be empty",
             });
         }
-        return Ok(Some(Zeroizing::new(val)));
+        if val.len() > MAX_PASSPHRASE_BYTES {
+            return Err(ArlogError::InvalidInput {
+                field,
+                reason: "passphrase exceeds maximum size of 4096 bytes",
+            });
+        }
+        return Ok(Some(val));
     }
-    if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR)
-        && !env_val.is_empty()
-    {
-        return Ok(Some(Zeroizing::new(env_val)));
+
+    if let Some(path) = input.file {
+        return read_passphrase_file_secure(&path, field).map(Some);
+    }
+
+    if input.stdin {
+        return read_passphrase_stdin_bounded(stdin, field).map(Some);
+    }
+
+    if let Ok(env_val) = std::env::var(env_var) {
+        let env_val = Zeroizing::new(env_val);
+        if !env_val.is_empty() {
+            if env_val.len() > MAX_PASSPHRASE_BYTES {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "environment passphrase exceeds maximum size of 4096 bytes",
+                });
+            }
+            return Ok(Some(env_val));
+        }
     }
     Ok(None)
+}
+
+fn read_passphrase_file_secure(
+    path: &Path,
+    field: &'static str,
+) -> Result<Zeroizing<String>, ArlogError> {
+    let max_u64 = MAX_PASSPHRASE_BYTES as u64;
+    let lmeta = fs::symlink_metadata(path).map_err(|source| ArlogError::Io {
+        context: "stat passphrase file",
+        source,
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase file must be a regular non-symlink file",
+        });
+    }
+    if lmeta.len() > max_u64 {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase file exceeds maximum size of 4096 bytes",
+        });
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
+    }
+
+    let file = opts.open(path).map_err(|source| {
+        if is_symlink_loop_io_err(&source) {
+            ArlogError::InvalidInput {
+                field,
+                reason: "passphrase file must be a regular non-symlink file",
+            }
+        } else {
+            ArlogError::Io {
+                context: "open passphrase file",
+                source,
+            }
+        }
+    })?;
+    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
+        context: "stat opened passphrase file",
+        source,
+    })?;
+    if !fmeta.is_file() {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase file must be a regular file",
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(ArlogError::InvalidInput {
+                field,
+                reason: "passphrase file changed concurrently during open",
+            });
+        }
+        let mode = fmeta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(ArlogError::InvalidInput {
+                field,
+                reason: "passphrase file must have owner-only Unix permissions (0600 or 0400)",
+            });
+        }
+    }
+    if fmeta.len() > max_u64 {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase file exceeds maximum size of 4096 bytes",
+        });
+    }
+
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(fmeta.len()).unwrap_or(0),
+    ));
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|source| ArlogError::Io {
+            context: "read passphrase file",
+            source,
+        })?;
+    parse_bounded_passphrase_bytes(&raw, field)
+}
+
+fn read_passphrase_stdin_bounded<R: BufRead>(
+    stdin: &mut R,
+    field: &'static str,
+) -> Result<Zeroizing<String>, ArlogError> {
+    let max_u64 = MAX_PASSPHRASE_BYTES as u64;
+    let mut raw = Zeroizing::new(Vec::new());
+    stdin
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|source| ArlogError::Io {
+            context: "read passphrase from stdin",
+            source,
+        })?;
+    parse_bounded_passphrase_bytes(&raw, field)
+}
+
+fn parse_bounded_passphrase_bytes(
+    raw: &[u8],
+    field: &'static str,
+) -> Result<Zeroizing<String>, ArlogError> {
+    if raw.len() > MAX_PASSPHRASE_BYTES {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase exceeds maximum size of 4096 bytes",
+        });
+    }
+    let decoded = std::str::from_utf8(raw).map_err(|_| ArlogError::InvalidInput {
+        field,
+        reason: "passphrase must be valid UTF-8",
+    })?;
+    let stripped = if let Some(s) = decoded.strip_suffix("\r\n") {
+        s
+    } else if let Some(s) = decoded.strip_suffix('\n') {
+        s
+    } else {
+        decoded
+    };
+    if stripped.is_empty() || stripped.chars().all(|c| c == '\r' || c == '\n') {
+        return Err(ArlogError::InvalidInput {
+            field,
+            reason: "passphrase must not be empty",
+        });
+    }
+    Ok(Zeroizing::new(stripped.to_owned()))
+}
+
+fn is_symlink_loop_io_err(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62) // ELOOP
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
 }

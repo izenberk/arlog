@@ -71,6 +71,8 @@ pub const HARD_DENY_ENV_KEYS: &[&str] = &[
     "ENV",
     "CDPATH",
     "ARLOG_PASSPHRASE",
+    "ARLOG_WRAP_PASSPHRASE",
+    "ARLOG_LOCK_PASSPHRASE",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

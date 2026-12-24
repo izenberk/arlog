@@ -39,6 +39,13 @@ pub const MAX_TAIL_POLL_MS: u64 = 5_000;
 pub const DEFAULT_HANDOFF_TAIL_LIMIT: usize = 10;
 pub const DEFAULT_CLI_ACTOR: &str = "dev";
 
+pub(crate) struct CliContext<'a> {
+    pub cwd: &'a Path,
+    pub workspace_override: Option<&'a Path>,
+    pub branch_override: Option<&'a str>,
+    pub tz_flag: Option<&'a str>,
+}
+
 pub fn run_cli<I, T, WOut, WErr>(
     args_iter: I,
     cwd: &Path,
@@ -57,7 +64,7 @@ where
 pub fn run_cli_with_stdin<I, T, RIn, WOut, WErr>(
     args_iter: I,
     cwd: &Path,
-    stdin: RIn,
+    mut stdin: RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> u8
@@ -139,6 +146,7 @@ where
             workspace_override,
             branch_override,
             tz_flag,
+            &mut stdin,
             stdout,
         ),
         Command::Key(key_args) => machine::handle_key(
@@ -147,14 +155,18 @@ where
             workspace_override,
             branch_override,
             tz_flag,
+            &mut stdin,
             stdout,
         ),
         Command::Sync(sync_args) => sync::handle_sync(
             sync_args,
-            cwd,
-            workspace_override,
-            branch_override,
-            tz_flag,
+            CliContext {
+                cwd,
+                workspace_override,
+                branch_override,
+                tz_flag,
+            },
+            &mut stdin,
             stdout,
             stderr,
         ),

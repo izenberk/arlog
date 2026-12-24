@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,13 +10,14 @@ use crate::core::domain::{validate_relay_timeout_secs, validate_watch_fallback_s
 use crate::error::ArlogError;
 
 use super::args::SyncWatchArgs;
-use super::machine::resolve_optional_passphrase;
+use super::machine::{PASSPHRASE_ENV_VAR, PassphraseInput, resolve_optional_passphrase_with_stdin};
 use super::sync_remote_config::resolve_workspace_relay_only;
 use super::{EXIT_INTEGRITY, EXIT_OK};
 
-pub(crate) fn handle_sync_watch<WOut: Write, WErr: Write>(
+pub(crate) fn handle_sync_watch<RIn: BufRead, WOut: Write, WErr: Write>(
     args: SyncWatchArgs,
     workspace_root: &Path,
+    stdin: &mut RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
@@ -31,7 +32,12 @@ pub(crate) fn handle_sync_watch<WOut: Write, WErr: Write>(
     config.fallback_poll = Duration::from_secs(args.fallback_secs);
     config.validate()?;
 
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
     let keystore_dir = resolve_keystore_dir()?;
     let watcher = SyncWatcher::open(workspace_root, keystore_dir, config, passphrase.as_ref())?;
     drop(passphrase);

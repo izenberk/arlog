@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -93,44 +93,58 @@ impl WorkspaceRuntime {
         ));
 
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
-        let has_seal = workspace_has_existing_seal_file(&root);
-        let (config, applied_config_digest, policy_seal_status) = match read_regular_file_bounded(
-            &config_path,
-            MAX_CONFIG_JSON_BYTES,
-            "read workspace config",
-            "config.json",
-        ) {
-            Ok(raw_bytes) => {
-                let digest = *blake3::hash(&raw_bytes).as_bytes();
-                let seal_status = verify_workspace_policy_seal(&root, &raw_bytes).status;
-                if seal_status.is_tampered_or_invalid() {
-                    // Never apply tampered/unverified config on startup; build a locked-down
-                    // Config::default() runtime so read-only audit remains operational while all
-                    // Tier-1 mutations and proofs fail closed with CONFIG_SEAL_MISMATCH.
-                    // Keep `applied_config_digest = None` so sealing the unchanged file later
-                    // triggers a full parse and reload on the next MCP call.
-                    (Config::default(), None, seal_status)
-                } else {
-                    let parsed: Config = serde_json::from_slice(&raw_bytes).map_err(|source| {
-                        ArlogError::Serialization {
-                            context: "parse workspace config",
-                            source,
+        let (config, applied_config_digest, policy_seal_status, machines_digest, signer) = {
+            let _guard = store.acquire_workspace_lock(false)?;
+            let has_seal = workspace_has_existing_seal_file(&root);
+            let (config, applied_config_digest, policy_seal_status) =
+                match read_regular_file_bounded(
+                    &config_path,
+                    MAX_CONFIG_JSON_BYTES,
+                    "read workspace config",
+                    "config.json",
+                ) {
+                    Ok(raw_bytes) => {
+                        let digest = *blake3::hash(&raw_bytes).as_bytes();
+                        let seal_status = verify_workspace_policy_seal(&root, &raw_bytes).status;
+                        if seal_status.is_tampered_or_invalid() {
+                            // Never apply tampered/unverified config on startup; build a locked-down
+                            // Config::default() runtime so read-only audit remains operational while all
+                            // Tier-1 mutations and proofs fail closed with CONFIG_SEAL_MISMATCH.
+                            // Keep `applied_config_digest = None` so sealing the unchanged file later
+                            // triggers a full parse and reload on the next MCP call.
+                            (Config::default(), None, seal_status)
+                        } else {
+                            let parsed: Config =
+                                serde_json::from_slice(&raw_bytes).map_err(|source| {
+                                    ArlogError::Serialization {
+                                        context: "parse workspace config",
+                                        source,
+                                    }
+                                })?;
+                            parsed.validate()?;
+                            (parsed, Some(digest), seal_status)
                         }
-                    })?;
-                    parsed.validate()?;
-                    (parsed, Some(digest), seal_status)
-                }
-            }
-            Err(err) if has_seal => (
-                Config::default(),
-                None,
-                PolicySealStatus::InvalidSeal {
-                    reason: format!("sealed .arlog/config.json is unreadable or tampered: {err}"),
-                },
-            ),
-            Err(err) => return Err(err),
+                    }
+                    Err(err) if has_seal => (
+                        Config::default(),
+                        None,
+                        PolicySealStatus::InvalidSeal {
+                            reason: format!(
+                                "sealed .arlog/config.json is unreadable or tampered: {err}"
+                            ),
+                        },
+                    ),
+                    Err(err) => return Err(err),
+                };
+            let (machines_digest, signer) = load_signer_for_workspace(&root, store.arlog_dir())?;
+            (
+                config,
+                applied_config_digest,
+                policy_seal_status,
+                machines_digest,
+                signer,
+            )
         };
-        let (machines_digest, signer) = load_signer_for_workspace(&root, store.arlog_dir())?;
         let effective_tz = resolve_effective_tz_offset(tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
         let required_completion_suite = config.resolved_required_completion_suite();
@@ -226,60 +240,70 @@ impl WorkspaceRuntime {
     /// and rebuilds the redactor, proof verifier, signer, command service, and display projector
     /// when either file changes. Fails closed on any I/O, size, parse, or validation error.
     pub fn reload_config_if_changed(&mut self) -> Result<bool, ArlogError> {
-        let config_path = self.store.arlog_dir().join(CONFIG_FILE_NAME);
-        let was_sealed_or_tampered = !matches!(self.policy_seal_status, PolicySealStatus::Unsealed)
-            || workspace_has_existing_seal_file(&self.root);
-        let raw_bytes = match read_regular_file_bounded(
-            &config_path,
-            MAX_CONFIG_JSON_BYTES,
-            "read workspace config",
-            "config.json",
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) if was_sealed_or_tampered => {
-                self.policy_seal_status = PolicySealStatus::InvalidSeal {
-                    reason: format!("sealed .arlog/config.json is unreadable or tampered: {err}"),
-                };
+        let (raw_bytes, digest, next_seal_status, machines_digest, signer) = {
+            let _guard = self.store.acquire_workspace_lock(false)?;
+            let config_path = self.store.arlog_dir().join(CONFIG_FILE_NAME);
+            let was_sealed_or_tampered =
+                !matches!(self.policy_seal_status, PolicySealStatus::Unsealed)
+                    || workspace_has_existing_seal_file(&self.root);
+            let raw_bytes = match read_regular_file_bounded(
+                &config_path,
+                MAX_CONFIG_JSON_BYTES,
+                "read workspace config",
+                "config.json",
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) if was_sealed_or_tampered => {
+                    self.policy_seal_status = PolicySealStatus::InvalidSeal {
+                        reason: format!(
+                            "sealed .arlog/config.json is unreadable or tampered: {err}"
+                        ),
+                    };
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            let digest = *blake3::hash(&raw_bytes).as_bytes();
+            let next_seal_status = verify_workspace_policy_seal(&self.root, &raw_bytes).status;
+
+            // If the policy seal is mismatched or invalid, NEVER parse/apply the tampered file and
+            // NEVER blind read-only audit tools — keep the last trusted in-memory read-only runtime
+            // while all Tier-1 writes and proof executions fail closed with CONFIG_SEAL_MISMATCH.
+            if next_seal_status.is_tampered_or_invalid() {
+                self.policy_seal_status = next_seal_status;
                 return Ok(false);
             }
-            Err(err) => return Err(err),
-        };
-        let digest = *blake3::hash(&raw_bytes).as_bytes();
-        let next_seal_status = verify_workspace_policy_seal(&self.root, &raw_bytes).status;
 
-        // If the policy seal is mismatched or invalid, NEVER parse/apply the tampered file and
-        // NEVER blind read-only audit tools — keep the last trusted in-memory read-only runtime
-        // while all Tier-1 writes and proof executions fail closed with CONFIG_SEAL_MISMATCH.
-        if next_seal_status.is_tampered_or_invalid() {
-            self.policy_seal_status = next_seal_status;
-            return Ok(false);
-        }
+            let machines_path = self.store.arlog_dir().join(MACHINES_FILE_NAME);
+            let current_machines_digest = match std::fs::symlink_metadata(&machines_path) {
+                Ok(_) => {
+                    let m_bytes = read_regular_file_bounded(
+                        &machines_path,
+                        MAX_MACHINES_JSON_BYTES,
+                        "read workspace machine registry",
+                        "machines.json",
+                    )?;
+                    Some(*blake3::hash(&m_bytes).as_bytes())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(source) => {
+                    return Err(ArlogError::Io {
+                        context: "stat workspace machine registry",
+                        source,
+                    });
+                }
+            };
+            if Some(digest) == self.applied_config_digest
+                && current_machines_digest == self.machines_digest
+            {
+                self.policy_seal_status = next_seal_status;
+                return Ok(false);
+            }
 
-        let machines_path = self.store.arlog_dir().join(MACHINES_FILE_NAME);
-        let current_machines_digest = match std::fs::symlink_metadata(&machines_path) {
-            Ok(_) => {
-                let m_bytes = read_regular_file_bounded(
-                    &machines_path,
-                    MAX_MACHINES_JSON_BYTES,
-                    "read workspace machine registry",
-                    "machines.json",
-                )?;
-                Some(*blake3::hash(&m_bytes).as_bytes())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(ArlogError::Io {
-                    context: "stat workspace machine registry",
-                    source,
-                });
-            }
+            let (machines_digest, signer) =
+                load_signer_for_workspace(&self.root, self.store.arlog_dir())?;
+            (raw_bytes, digest, next_seal_status, machines_digest, signer)
         };
-        if Some(digest) == self.applied_config_digest
-            && current_machines_digest == self.machines_digest
-        {
-            self.policy_seal_status = next_seal_status;
-            return Ok(false);
-        }
 
         let config: Config =
             serde_json::from_slice(&raw_bytes).map_err(|source| ArlogError::Serialization {
@@ -287,8 +311,6 @@ impl WorkspaceRuntime {
                 source,
             })?;
         config.validate()?;
-        let (machines_digest, signer) =
-            load_signer_for_workspace(&self.root, self.store.arlog_dir())?;
         let effective_tz =
             resolve_effective_tz_offset(self.tz_override, config.display_tz.as_deref())?;
         let proof_suites = config.proof_suites.clone();
@@ -508,10 +530,10 @@ fn read_regular_file_bounded(
     // and indefinite blocking on FIFOs / special device files.
     let lmeta =
         std::fs::symlink_metadata(path).map_err(|source| ArlogError::Io { context, source })?;
-    if !lmeta.file_type().is_file() {
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
         return Err(ArlogError::InvalidInput {
             field,
-            reason: "target must be a regular file",
+            reason: "target must be a regular non-symlink file",
         });
     }
     let initial_len = lmeta.len();
@@ -522,7 +544,33 @@ fn read_regular_file_bounded(
         });
     }
 
-    let file = File::open(path).map_err(|source| ArlogError::Io { context, source })?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
+    }
+    let file = opts.open(path).map_err(|source| {
+        if is_symlink_loop_io_err(&source) {
+            ArlogError::InvalidInput {
+                field,
+                reason: "target must be a regular non-symlink file",
+            }
+        } else {
+            ArlogError::Io { context, source }
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|source| ArlogError::Io { context, source })?;
@@ -531,6 +579,16 @@ fn read_regular_file_bounded(
             field,
             reason: "target must be a regular file",
         });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+            return Err(ArlogError::InvalidInput {
+                field,
+                reason: "target file changed concurrently during open",
+            });
+        }
     }
     let file_len = meta.len();
     if file_len > max_bytes {
@@ -551,6 +609,22 @@ fn read_regular_file_bounded(
         });
     }
     Ok(bytes)
+}
+
+fn is_symlink_loop_io_err(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62) // ELOOP
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Discovers the workspace root containing `.arlog/HEAD`.

@@ -18,6 +18,16 @@ fn arlog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arlog")
 }
 
+fn new_policy_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 fn run_arlog(ws: &Path, policy_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(arlog_bin())
         .env("ARLOG_POLICY_DIR", policy_dir)
@@ -151,7 +161,7 @@ fn o2_o3_unicode_spoof_stripping_and_untrusted_data_framing() {
     assert_eq!(strip_invisible_spoof_chars(smuggled), "normaltext");
 
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
             .status

@@ -568,8 +568,16 @@ pub struct MachineInitArgs {
     pub name: Option<String>,
 
     /// Optional passphrase to encrypt the workspace E2EE key at rest (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read passphrase from a regular owner-only file (<= 4 KiB; conflicts with --passphrase/--passphrase-stdin)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read passphrase from stdin (<= 4 KiB; conflicts with --passphrase/--passphrase-file)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -617,8 +625,16 @@ pub struct MachineEnrollArgs {
     pub workspace_id: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace root key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read root-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read root-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Optional explicit monotonic admin_seq (>= 1) override for multi-host root operators
     #[arg(long)]
@@ -656,8 +672,16 @@ pub struct MachineRevokeArgs {
     pub workspace_id: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace root key (or set ARLOG_PASSPHRASE)
-    #[arg(long, requires = "relay", allow_hyphen_values = true)]
+    #[arg(long, requires = "relay", allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read root-key passphrase from a regular owner-only file (<= 4 KiB; requires --relay)
+    #[arg(long, requires = "relay", conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read root-key passphrase from stdin (<= 4 KiB; requires --relay)
+    #[arg(long, requires = "relay", conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Optional explicit monotonic admin_seq (>= 1) override for multi-host root operators
     #[arg(long, requires = "relay")]
@@ -695,8 +719,16 @@ pub enum KeyCommand {
 #[derive(Debug, Args)]
 pub struct KeyInitRootArgs {
     /// Optional passphrase to encrypt the workspace root key at rest (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read root-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read root-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Emit root authority metadata as pretty JSON
     #[arg(long)]
@@ -706,12 +738,28 @@ pub struct KeyInitRootArgs {
 #[derive(Debug, Args)]
 pub struct KeyExportRecoveryArgs {
     /// Passphrase to unlock a passphrase-protected local workspace key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
 
-    /// Optional passphrase to wrap the exported token with Argon2id + XChaCha20-Poly1305
-    #[arg(long, allow_hyphen_values = true)]
+    /// Read unlock passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read unlock passphrase from stdin (<= 4 KiB; conflicts with --wrap-passphrase-stdin)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file", "wrap_passphrase_stdin"])]
+    pub passphrase_stdin: bool,
+
+    /// Optional passphrase to wrap the exported token with Argon2id + XChaCha20-Poly1305 (or set ARLOG_WRAP_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["wrap_passphrase_file", "wrap_passphrase_stdin"])]
     pub wrap_passphrase: Option<String>,
+
+    /// Read wrap passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["wrap_passphrase", "wrap_passphrase_stdin"])]
+    pub wrap_passphrase_file: Option<PathBuf>,
+
+    /// Read wrap passphrase from stdin (<= 4 KiB; conflicts with --passphrase-stdin)
+    #[arg(long, conflicts_with_all = ["wrap_passphrase", "wrap_passphrase_file", "passphrase_stdin"])]
+    pub wrap_passphrase_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -731,12 +779,28 @@ pub struct KeyImportRecoveryArgs {
     pub token_file: Option<PathBuf>,
 
     /// Passphrase to unwrap an `arlog-rec-v2p:` token (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
 
-    /// Optional passphrase to encrypt the imported key at rest in the local keystore
-    #[arg(long, allow_hyphen_values = true)]
+    /// Read token-unwrap passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read token-unwrap passphrase from stdin (<= 4 KiB; conflicts with --lock-passphrase-stdin)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file", "lock_passphrase_stdin"])]
+    pub passphrase_stdin: bool,
+
+    /// Optional passphrase to encrypt the imported key at rest in the local keystore (or set ARLOG_LOCK_PASSPHRASE)
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["lock_passphrase_file", "lock_passphrase_stdin"])]
     pub lock_passphrase: Option<String>,
+
+    /// Read local keystore lock passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["lock_passphrase", "lock_passphrase_stdin"])]
+    pub lock_passphrase_file: Option<PathBuf>,
+
+    /// Read local keystore lock passphrase from stdin (<= 4 KiB; conflicts with --passphrase-stdin)
+    #[arg(long, conflicts_with_all = ["lock_passphrase", "lock_passphrase_file", "passphrase_stdin"])]
+    pub lock_passphrase_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -854,8 +918,16 @@ pub struct SyncPushArgs {
     pub set_default: bool,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read workspace-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read workspace-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Maximum transport timeout in seconds (1..=60)
     #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
@@ -899,8 +971,16 @@ pub struct SyncPullArgs {
     pub workspace_id: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read workspace-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read workspace-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Maximum transport timeout in seconds (1..=60)
     #[arg(long, default_value_t = crate::core::domain::DEFAULT_SYNC_TIMEOUT_SECS)]
@@ -949,8 +1029,16 @@ pub struct SyncWatchArgs {
     pub relay: Option<String>,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key once at startup (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read workspace-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read workspace-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Maximum transport timeout in seconds (1..=60)
     #[arg(long, default_value_t = crate::core::domain::DEFAULT_RELAY_TIMEOUT_SECS)]
@@ -972,8 +1060,16 @@ pub struct SyncExportArgs {
     pub out: PathBuf,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read workspace-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read workspace-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Emit export summary as pretty JSON
     #[arg(long)]
@@ -987,8 +1083,16 @@ pub struct SyncImportArgs {
     pub input: PathBuf,
 
     /// Optional passphrase to unlock a passphrase-protected workspace key (or set ARLOG_PASSPHRASE)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["passphrase_file", "passphrase_stdin"])]
     pub passphrase: Option<String>,
+
+    /// Read workspace-key passphrase from a regular owner-only file (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Read workspace-key passphrase from stdin (<= 4 KiB)
+    #[arg(long, conflicts_with_all = ["passphrase", "passphrase_file"])]
+    pub passphrase_stdin: bool,
 
     /// Verify and plan sync actions without mutating .arlog/
     #[arg(long)]

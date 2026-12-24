@@ -11,7 +11,7 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 
 | Release | Theme | Slices | Status |
 | :--- | :--- | :--- | :--- |
-| **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Planned (Next)** |
+| **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Done** |
 | **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | Planned |
 | **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | Planned |
 
@@ -26,15 +26,15 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] **Rollover non-blocking gate preservation (`session.rs`):** Carry unresolved non-blocking `Clarify`/`Choice` gates in `session new --carry-open` even when no `TaskRecord` exists yet.
 - [x] **MCP `active_branch` rollover resilience (`mcp/server.rs`, `mcp/tools.rs`):** Single-lock `McpBranchState` tracking with commit-on-`Ok` read-only resync and fail-closed `SESSION_BRANCH_STALE` on blind mutations after external session rollover.
 
-### Slice 39 — Security Hardening, Docs Sync & Multi-OS CI (`P0/P1`)
-- [ ] **`policy_seal.rs` & lock hardening:** Add `O_NOFOLLOW`/inode continuity + `0600` read checks to `policy_seal.rs`; hold `.arlog/lock` across `allowlist` auto-seal and `policy seal|status`.
-- [ ] **Secret-free passphrase input (`cli/machine.rs`):** Add env-var / file / stdin alternatives for `--wrap-passphrase` and `--lock-passphrase` to avoid argv exposure.
-- [ ] **Multi-OS PR/push CI (`.github/workflows/ci.yml` + `release.yml`):** Run `fmt`, `clippy`, and `cargo test --all-targets --locked` on `ubuntu-24.04`, `windows-latest`, and `macos-15` for PRs and `main` pushes; add `--locked` to `release.yml` tests.
-- [ ] **Docs & packaging hygiene:**
-  - Fix stale default keystore path and `skill` `--workspace` rules in `skills/arlog-ops/references/cli.md`.
-  - Clarify `USERPROFILE` legacy-only fallback note in `CHANGELOG.md`.
-  - Add `rust-version = "1.88"` (and package metadata) to `Cargo.toml` and add a root `LICENSE` file.
-  - *(Requires human sign-off on `human-owned` files)* Merge Slice 37 into `docs/BLUEPRINT.md`, prune `docs/{briefs,specs}/37-v2-3-2-windows-node-hardening.md`, and update `AGENTS.md` `v1.x` wording to `v2.x`.
+### Slice 39 — Security Hardening, Docs Sync & Multi-OS CI (`P0/P1`) — **Done**
+- [x] **`policy_seal.rs` & lock hardening:** Add `O_NONBLOCK | O_NOFOLLOW`/inode continuity + Unix `0600` seal file and non-`0o022` parent-dir checks to `policy_seal.rs`; hold `.arlog/lock` across `allowlist` auto-seal (with config rollback on mandatory seal failure), `init` auto-seal, and `policy seal|status`.
+- [x] **Secret-free passphrase input (`cli/machine.rs`):** Add env-var / `--*-file` / `--*-stdin` alternatives across `--passphrase`, `--wrap-passphrase`, and `--lock-passphrase` to avoid argv exposure.
+- [x] **Multi-OS PR/push CI (`.github/workflows/ci.yml` + `release.yml`):** Run `fmt` + MSRV `1.88.0` check on `ubuntu-24.04` and `clippy` + `cargo test --all-targets --locked` on `ubuntu-24.04`, `windows-latest`, and `macos-15` for PRs and `main` pushes; add `--locked` to `release.yml` tests.
+- [x] **Docs & packaging hygiene:**
+  - Fix stale default keystore path, `skill` `--workspace` rules, and passphrase flags in `skills/arlog-ops/references/cli.md`.
+  - Clarify `USERPROFILE` legacy-only fallback note and add `v2.3.3` release entry in `CHANGELOG.md`.
+  - Add `version = "2.3.3"`, `rust-version = "1.88"`, and package metadata to `Cargo.toml` and add a root MIT `LICENSE` file.
+  - Fold Slices 37–38 into `docs/BLUEPRINT.md`, prune `docs/{briefs,specs}/37-v2-3-2-windows-node-hardening.md`, and update `AGENTS.md` `v1.x` wording to `v2.x`.
 
 ---
 

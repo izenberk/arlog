@@ -2,13 +2,24 @@
 
 All notable releases of `arlog` are summarized below. Full architecture decisions live in [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) and [`docs/adr/`](docs/adr/).
 
+## `v2.3.3` — 2026-12-24
+
+**Core/MCP Integrity Bugfixes, Seal/Lock Hardening & Multi-OS CI**
+
+- Fixed long-lived MCP config reload after external `arlog policy seal` by tracking `applied_config_digest: Option<[u8; 32]>` (`None` on locked-down fallback) and committing `policy_seal_status` only after full config/machines validation succeeds.
+- Surfaced unrecovered torn-tail segment bytes as fail-closed `CorruptLedger` on `arlog verify`, `arlog_verify_chain`, and attestation verification, and as inline `CRITICAL` `CHAIN_INTEGRITY_FAILED` (`chain_verified = false`, `integrity_ok = false`) in `arlog_get_audit_digest`.
+- Eliminated the filtered `arlog tail --follow` TOCTOU window via single-lock `get_filtered_events_with_tip`, preserved pre-task non-blocking `Clarify`/`Choice` pending gates during `arlog session new --carry-open`, and added session-scoped `McpBranchState` rollover handling (auto-resync on read-only omitted-branch calls; fail-closed `SESSION_BRANCH_STALE` on blind writes).
+- Hardened `policy_seal.rs` with `O_NONBLOCK | O_NOFOLLOW`, `dev`/`ino` continuity, Unix `0600` seal-file and non-`0o022` non-symlink parent-directory checks, and held `.arlog/lock` across `allowlist` auto-seal (rolling back `.arlog/config.json` on mandatory seal failure), `init` auto-seal, `policy seal` (exclusive), and `policy status` (shared).
+- Added secret-free environment variable (`ARLOG_WRAP_PASSPHRASE`, `ARLOG_LOCK_PASSPHRASE`), `--*-file` (`<= 4 KiB`, `0600`/`0400` non-symlink on Unix), and `--*-stdin` passphrase inputs across all passphrase roles while preserving silent argv compatibility.
+- Added multi-OS PR/`main`-push CI (`ubuntu-24.04`, `windows-latest`, `macos-15`, plus Rust `1.88.0` MSRV check), enforced `--locked` tests in `release.yml`, added root MIT `LICENSE` and `Cargo.toml` metadata (`rust-version = "1.88"`), and synchronized `references/cli.md`, `docs/BLUEPRINT.md`, and `AGENTS.md`.
+
 ## `v2.3.2` — 2026-12-15
 
 **Windows & Node Dogfood Hardening Patch**
 
 - Safe Windows `.exe` → `.cmd` → `.bat` `PATH` resolution for bare allowlisted proof programs (skipping CWD/workspace-interior entries and symlinks pointing into the workspace) with fail-closed `cmd.exe` metacharacter validation and forbidden wrapper hardening.
 - Expanded Windows safe environment baseline (`USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`, `SystemDrive`) plus automatic `NO_COLOR=1` injection in scrubbed proofs.
-- Windows out-of-workspace user-state precedence (`ARLOG_*_DIR` → `XDG_CONFIG_HOME` → `APPDATA` → `HOME`/`USERPROFILE`) across policy seal, keystore, and sync remotes with fail-closed legacy `%HOME%\.config\arlog` detection.
+- Windows out-of-workspace user-state precedence (`ARLOG_*_DIR` → `XDG_CONFIG_HOME` → `APPDATA` → `HOME`) across policy seal, keystore, and sync remotes with fail-closed legacy `%HOME%\.config\arlog` (falling back to `%USERPROFILE%\.config\arlog` for legacy-only detection when `%APPDATA%` is active).
 - Pure linear `O(n)` ANSI escape stripping before redaction and output caps (raw bytes remain hashed in `output_blake3`), plus Vitest `"no test files found"` zero-test detection.
 - Narrowed diff-level `TEST_SUITE_MODIFIED` audit heuristic (`removed > added`, test-only deletions, or runner manifest edits).
 - Excluded non-blocking `A2HIntent::Inform` human requests from `SessionState::pending_gates` (events remain persisted in `events.jsonl`).

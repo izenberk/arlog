@@ -1622,8 +1622,8 @@ pub(crate) fn read_owner_only_bounded(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK | O_NOFOLLOW on Linux aarch64.
-        open_opts.custom_flags(0x0800 | 0x10000);
+        // O_NONBLOCK | O_NOFOLLOW (0o100000) on Linux aarch64.
+        open_opts.custom_flags(0x0800 | 0x8000);
     }
     #[cfg(target_os = "macos")]
     {

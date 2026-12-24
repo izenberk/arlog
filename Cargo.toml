@@ -1,7 +1,12 @@
 [package]
 name = "arlog"
-version = "2.3.2"
+version = "2.3.3"
 edition = "2024"
+rust-version = "1.88"
+description = "Local-first, proof-gated execution ledger for humans and AI coding agents"
+license = "MIT"
+repository = "https://github.com/izenberk/arlog"
+readme = "README.md"
 
 [dependencies]
 argon2 = "0.5"

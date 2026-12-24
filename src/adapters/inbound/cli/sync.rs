@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -17,13 +17,13 @@ use crate::core::ports::{Clock, EventSigner};
 use crate::core::services::plan_sync_import;
 use crate::error::ArlogError;
 
-use super::EXIT_OK;
 use super::args::{SyncArgs, SyncCommand, SyncExportArgs, SyncImportArgs};
-use super::machine::resolve_optional_passphrase;
+use super::machine::{PASSPHRASE_ENV_VAR, PassphraseInput, resolve_optional_passphrase_with_stdin};
 use super::sync_remote::{handle_sync_pull, handle_sync_push, handle_sync_status};
 use super::sync_remote_config::handle_sync_remote;
 use super::sync_watch::handle_sync_watch;
 use super::workspace::discover_workspace_root;
+use super::{CliContext, EXIT_OK};
 
 #[derive(Debug, Serialize)]
 struct SyncExportReport {
@@ -50,22 +50,20 @@ struct SyncImportReport {
     outcomes: Vec<BranchSyncSummary>,
 }
 
-pub(crate) fn handle_sync<WOut: Write, WErr: Write>(
+pub(crate) fn handle_sync<RIn: BufRead, WOut: Write, WErr: Write>(
     args: SyncArgs,
-    cwd: &Path,
-    workspace_override: Option<&Path>,
-    branch_override: Option<&str>,
-    tz_flag: Option<&str>,
+    ctx: CliContext<'_>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
-    if branch_override.is_some() {
+    if ctx.branch_override.is_some() {
         return Err(ArlogError::InvalidInput {
             field: "--branch",
             reason: "`--branch` is not applicable to `arlog sync`",
         });
     }
-    if tz_flag.is_some() {
+    if ctx.tz_flag.is_some() {
         return Err(ArlogError::InvalidInput {
             field: "--tz",
             reason: "`--tz` is not applicable to `arlog sync`",
@@ -73,31 +71,40 @@ pub(crate) fn handle_sync<WOut: Write, WErr: Write>(
     }
 
     if let SyncCommand::Remote(remote_args) = args.command {
-        return handle_sync_remote(remote_args, cwd, workspace_override, stdout);
+        return handle_sync_remote(remote_args, ctx.cwd, ctx.workspace_override, stdout);
     }
 
-    let root = discover_workspace_root(cwd, workspace_override)?;
+    let root = discover_workspace_root(ctx.cwd, ctx.workspace_override)?;
     let clock = SystemClock::new();
     let store = FileStore::new(&root, Blake3Hasher, SystemClock::new());
 
     match args.command {
         SyncCommand::Export(export_args) => {
-            handle_sync_export(export_args, &root, &store, &clock, stdout)
+            handle_sync_export(export_args, &root, &store, &clock, stdin, stdout)
         }
-        SyncCommand::Import(import_args) => handle_sync_import(import_args, &root, &store, stdout),
-        SyncCommand::Push(push_args) => handle_sync_push(push_args, &root, &store, &clock, stdout),
-        SyncCommand::Pull(pull_args) => handle_sync_pull(pull_args, &root, &store, stdout, stderr),
+        SyncCommand::Import(import_args) => {
+            handle_sync_import(import_args, &root, &store, stdin, stdout)
+        }
+        SyncCommand::Push(push_args) => {
+            handle_sync_push(push_args, &root, &store, &clock, stdin, stdout)
+        }
+        SyncCommand::Pull(pull_args) => {
+            handle_sync_pull(pull_args, &root, &store, stdin, stdout, stderr)
+        }
         SyncCommand::Status(status_args) => handle_sync_status(status_args, &root, &store, stdout),
-        SyncCommand::Watch(watch_args) => handle_sync_watch(watch_args, &root, stdout, stderr),
+        SyncCommand::Watch(watch_args) => {
+            handle_sync_watch(watch_args, &root, stdin, stdout, stderr)
+        }
         SyncCommand::Remote(_) => unreachable!(),
     }
 }
 
-fn handle_sync_export<WOut: Write>(
+fn handle_sync_export<RIn: BufRead, WOut: Write>(
     args: SyncExportArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
     clock: &SystemClock,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let out_path = args.out;
@@ -130,7 +137,12 @@ fn handle_sync_export<WOut: Write>(
         }
     }
 
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let signer = keystore.load_device_signer()?;
     let local_mid = signer
@@ -225,10 +237,11 @@ fn handle_sync_export<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-fn handle_sync_import<WOut: Write>(
+fn handle_sync_import<RIn: BufRead, WOut: Write>(
     args: SyncImportArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let wire = read_bundle_file_bounded(&args.input)?;
@@ -249,7 +262,12 @@ fn handle_sync_import<WOut: Write>(
         verify_bundle_signature(&pre_parsed, &local_reg)?;
     }
 
-    let passphrase = resolve_optional_passphrase(args.passphrase)?;
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin),
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
+    )?;
     let keystore = FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
     let master_key = keystore.load_workspace_key(&bundle_workspace_id, passphrase.as_ref())?;
     let local_machine_id = match keystore.load_device_signer() {
@@ -414,8 +432,8 @@ fn read_bundle_file_bounded(path: &Path) -> Result<Vec<u8>, ArlogError> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK | O_NOFOLLOW on Linux aarch64.
-        open_opts.custom_flags(0x0800 | 0x10000);
+        // O_NONBLOCK | O_NOFOLLOW (0o100000) on Linux aarch64.
+        open_opts.custom_flags(0x0800 | 0x8000);
     }
     #[cfg(target_os = "macos")]
     {

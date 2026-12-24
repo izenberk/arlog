@@ -16,6 +16,16 @@ fn arlog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arlog")
 }
 
+fn new_policy_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 fn git_cmd(ws: &Path, args: &[&str]) {
     let out = Command::new("git")
         .env("GIT_AUTHOR_NAME", "Test User")
@@ -294,7 +304,7 @@ fn o3_submodule_commit_change_updates_digest() {
 #[test]
 fn o4_require_git_binding_fails_closed_outside_git_repo() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
             .status
@@ -352,7 +362,7 @@ fn o4_require_git_binding_fails_closed_outside_git_repo() {
 #[test]
 fn o5_post_completion_drift_detection_and_suppression() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     init_git_repo(ws.path());
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])
@@ -560,7 +570,7 @@ fn rt_high3_and_high4_dirty_submodule_and_tracked_clean_symlink_update_digest() 
 #[test]
 fn rt_med2_post_completion_proof_cannot_erase_drift_and_clean_commit_suppresses() {
     let ws = TempDir::new().unwrap();
-    let policy_dir = TempDir::new().unwrap();
+    let policy_dir = new_policy_dir();
     init_git_repo(ws.path());
     assert!(
         run_arlog(ws.path(), policy_dir.path(), &["init", "--no-mcp-json"])

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use crate::error::ArlogError;
 
 use super::EXIT_OK;
 use super::args::{SyncPullArgs, SyncPushArgs, SyncStatusArgs};
-use super::machine::resolve_optional_passphrase;
+use super::machine::{PASSPHRASE_ENV_VAR, PassphraseInput, resolve_optional_passphrase_with_stdin};
 use super::sync::format_branch_outcome;
 use super::sync_remote_config::{
     persist_workspace_default_target, preflight_workspace_default_target,
@@ -80,11 +80,12 @@ struct SyncStatusReport {
     refs: Vec<RemoteMachineRefStatus>,
 }
 
-pub(crate) fn handle_sync_push<WOut: Write>(
+pub(crate) fn handle_sync_push<RIn: BufRead, WOut: Write>(
     args: SyncPushArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
     clock: &SystemClock,
+    stdin: &mut RIn,
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let resolved = resolve_workspace_sync_target(
@@ -99,11 +100,19 @@ pub(crate) fn handle_sync_push<WOut: Write>(
         None
     };
 
+    let passphrase_input =
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin);
+
     let report = match resolved.target {
         SyncTarget::Relay { url: relay_url } => {
             let endpoint = parse_relay_url(&relay_url)?;
             validate_relay_timeout_secs(args.timeout)?;
-            let passphrase = resolve_optional_passphrase(args.passphrase)?;
+            let passphrase = resolve_optional_passphrase_with_stdin(
+                passphrase_input,
+                PASSPHRASE_ENV_VAR,
+                "passphrase",
+                stdin,
+            )?;
             let keystore =
                 FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
             let signer = Arc::new(keystore.load_device_signer()?);
@@ -130,7 +139,12 @@ pub(crate) fn handle_sync_push<WOut: Write>(
             validate_git_remote_name(&remote)?;
             validate_sync_timeout_secs(args.timeout)?;
             let transport = GitRefSyncTransport::new(workspace_root, remote, args.timeout)?;
-            let passphrase = resolve_optional_passphrase(args.passphrase)?;
+            let passphrase = resolve_optional_passphrase_with_stdin(
+                passphrase_input,
+                PASSPHRASE_ENV_VAR,
+                "passphrase",
+                stdin,
+            )?;
             let keystore =
                 FileKeystore::open_for_workspace(resolve_keystore_dir()?, workspace_root)?;
             let signer = keystore.load_device_signer()?;
@@ -267,10 +281,11 @@ fn emit_push_report<WOut: Write>(
     Ok(EXIT_OK)
 }
 
-pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
+pub(crate) fn handle_sync_pull<RIn: BufRead, WOut: Write, WErr: Write>(
     args: SyncPullArgs,
     workspace_root: &Path,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
@@ -292,6 +307,9 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
     } else {
         None
     };
+
+    let passphrase_input =
+        PassphraseInput::new(args.passphrase, args.passphrase_file, args.passphrase_stdin);
 
     let report = match resolved.target {
         SyncTarget::Relay { url: relay_url } => {
@@ -315,9 +333,10 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
                 local_machine_id,
                 args.machine,
                 args.workspace_id,
-                args.passphrase,
+                passphrase_input,
                 args.dry_run,
                 store,
+                stdin,
                 stderr,
             )?
         }
@@ -336,9 +355,10 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
                 local_machine_id,
                 args.machine,
                 args.workspace_id,
-                args.passphrase,
+                passphrase_input,
                 args.dry_run,
                 store,
+                stdin,
                 stderr,
             )?
         }
@@ -352,15 +372,16 @@ pub(crate) fn handle_sync_pull<WOut: Write, WErr: Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_sync_pull_with_transport<T: SyncTransport, WErr: Write>(
+fn handle_sync_pull_with_transport<T: SyncTransport, RIn: BufRead, WErr: Write>(
     transport: &T,
     keystore: &FileKeystore,
     local_machine_id: Option<String>,
     machine_filter: Option<String>,
     workspace_id_flag: Option<String>,
-    passphrase_flag: Option<String>,
+    passphrase_input: PassphraseInput,
     dry_run: bool,
     store: &FileStore<Blake3Hasher, SystemClock>,
+    stdin: &mut RIn,
     stderr: &mut WErr,
 ) -> Result<SyncPullReport, ArlogError> {
     let local_registry = store.load_machine_registry()?;
@@ -378,6 +399,13 @@ fn handle_sync_pull_with_transport<T: SyncTransport, WErr: Write>(
         local_registry.is_some(),
         local_machine_id.as_deref(),
         transport.remote_name(),
+    )?;
+
+    let passphrase = resolve_optional_passphrase_with_stdin(
+        passphrase_input,
+        PASSPHRASE_ENV_VAR,
+        "passphrase",
+        stdin,
     )?;
 
     if target_refs.is_empty() {
@@ -501,7 +529,6 @@ fn handle_sync_pull_with_transport<T: SyncTransport, WErr: Write>(
             .then_with(|| a.remote_ref.machine_id.cmp(&b.remote_ref.machine_id))
     });
 
-    let passphrase = resolve_optional_passphrase(passphrase_flag)?;
     let master_key = keystore.load_workspace_key(&workspace_id, passphrase.as_ref())?;
 
     let (plans, headers): (Vec<_>, Vec<SyncBundleHeader>) =

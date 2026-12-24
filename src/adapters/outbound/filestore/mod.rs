@@ -8,6 +8,7 @@ pub mod sync;
 pub use relay_store::FileRelayStore;
 
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -188,6 +189,22 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         atomic_write_json(&self.config_path(), config, "save workspace config")
     }
 
+    pub fn acquire_workspace_lock(&self, exclusive: bool) -> Result<FileLockGuard, ArlogError> {
+        if !self.head_path().is_file() {
+            return Err(ArlogError::NotInitialized);
+        }
+        let timeout_secs = self.lock_timeout_hint();
+        let guard = if exclusive {
+            FileLockGuard::acquire_exclusive(&self.lock_path(), timeout_secs)?
+        } else {
+            FileLockGuard::acquire_shared(&self.lock_path(), timeout_secs)?
+        };
+        if !self.head_path().is_file() {
+            return Err(ArlogError::NotInitialized);
+        }
+        Ok(guard)
+    }
+
     /// Atomically reads, mutates, validates, and writes `.arlog/config.json`
     /// under a single exclusive `.arlog/lock` acquisition.
     pub fn update_config<F, R>(&self, f: F) -> Result<R, ArlogError>
@@ -199,6 +216,72 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         config.validate()?;
         atomic_write_json(&self.config_path(), &config, "save workspace config")?;
         Ok(out)
+    }
+
+    /// Atomically reads, mutates, validates, writes `.arlog/config.json`, and runs
+    /// `post_write` (such as policy auto-sealing) while holding a single exclusive
+    /// `.arlog/lock`. `mutate` receives the exact locked `prior_bytes` so callers can
+    /// verify the pre-existing policy seal under the exclusive lock before mutating.
+    /// If `post_write` fails, atomically restores `prior_bytes` before releasing the lock.
+    pub fn update_config_with_post_hook<F, P, R, POut>(
+        &self,
+        mutate: F,
+        post_write: P,
+    ) -> Result<(R, POut), ArlogError>
+    where
+        F: FnOnce(&[u8], &mut Config) -> Result<R, ArlogError>,
+        P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
+    {
+        let (_guard, _) = self.lock_and_load_head(true)?;
+        let config_path = self.config_path();
+        let prior_bytes = read_regular_config_bytes_bounded(&config_path)?;
+        let mut config: Config =
+            serde_json::from_slice(&prior_bytes).map_err(|source| ArlogError::Serialization {
+                context: "read workspace config",
+                source,
+            })?;
+        config.validate()?;
+
+        let out = mutate(&prior_bytes, &mut config)?;
+        config.validate()?;
+
+        let new_bytes =
+            serde_json::to_vec_pretty(&config).map_err(|source| ArlogError::Serialization {
+                context: "save workspace config",
+                source,
+            })?;
+        if (new_bytes.len() as u64) > MAX_METADATA_JSON_BYTES {
+            return Err(ArlogError::PayloadLimitExceeded {
+                size_bytes: new_bytes.len(),
+                max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
+            });
+        }
+
+        atomic_write_bytes(
+            self.arlog_dir(),
+            &config_path,
+            &new_bytes,
+            "save workspace config",
+        )?;
+
+        match post_write(&new_bytes) {
+            Ok(post_out) => Ok((out, post_out)),
+            Err(post_err) => {
+                if let Err(rb_err) = atomic_write_bytes(
+                    self.arlog_dir(),
+                    &config_path,
+                    &prior_bytes,
+                    "rollback workspace config",
+                ) {
+                    return Err(ArlogError::ConfigSealMismatch {
+                        reason: format!(
+                            "{post_err}; additionally failed to restore previous .arlog/config.json: {rb_err}"
+                        ),
+                    });
+                }
+                Err(post_err)
+            }
+        }
     }
 
     pub(crate) fn read_machine_registry_unlocked(
@@ -283,6 +366,19 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     }
 
     pub fn init_with_config(&self, config: &Config) -> Result<(), ArlogError> {
+        self.init_with_config_and_post_hook(config, |_| Ok(()))
+    }
+
+    /// Initializes `.arlog/` with `config` and runs `post_write(&serialized_config_bytes)`
+    /// while holding the same contiguous exclusive `.arlog/lock`.
+    pub fn init_with_config_and_post_hook<P, POut>(
+        &self,
+        config: &Config,
+        post_write: P,
+    ) -> Result<POut, ArlogError>
+    where
+        P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
+    {
         config.validate()?;
         if self.head_path().is_file() {
             return Err(ArlogError::AlreadyInitialized);
@@ -339,13 +435,24 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         })?;
         sync_dir(&main_dir)?;
 
-        atomic_write_json(&self.config_path(), config, "write workspace config")?;
+        let config_bytes =
+            serde_json::to_vec_pretty(config).map_err(|source| ArlogError::Serialization {
+                context: "write workspace config",
+                source,
+            })?;
+        atomic_write_bytes(
+            self.arlog_dir(),
+            &self.config_path(),
+            &config_bytes,
+            "write workspace config",
+        )?;
         let head = HeadPointer {
             schema_version: SCHEMA_VERSION_V1,
             session_id,
             default_branch: DEFAULT_BRANCH.to_owned(),
         };
-        atomic_write_json(&self.head_path(), &head, "write HEAD pointer")
+        atomic_write_json(&self.head_path(), &head, "write HEAD pointer")?;
+        post_write(&config_bytes)
     }
 
     /// Creates a new genesis-anchored session (`YYYY-MM-DD-NNN`) with `parent_session`
@@ -982,4 +1089,109 @@ fn list_branches_in_dir(branches_root: &Path) -> Result<Vec<String>, ArlogError>
     }
     names.sort();
     Ok(names)
+}
+
+fn read_regular_config_bytes_bounded(config_path: &Path) -> Result<Vec<u8>, ArlogError> {
+    let lmeta = fs::symlink_metadata(config_path).map_err(|source| ArlogError::Io {
+        context: "stat workspace config",
+        source,
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(ArlogError::InvalidInput {
+            field: "config.json",
+            reason: "workspace config must be a regular non-symlink file",
+        });
+    }
+    if lmeta.len() > MAX_METADATA_JSON_BYTES {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(lmeta.len()).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
+    }
+    let file = opts.open(config_path).map_err(|source| {
+        if is_symlink_loop_io_err(&source) {
+            ArlogError::InvalidInput {
+                field: "config.json",
+                reason: "workspace config must be a regular non-symlink file",
+            }
+        } else {
+            ArlogError::Io {
+                context: "open workspace config",
+                source,
+            }
+        }
+    })?;
+    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
+        context: "stat opened workspace config",
+        source,
+    })?;
+    if !fmeta.is_file() {
+        return Err(ArlogError::InvalidInput {
+            field: "config.json",
+            reason: "workspace config must be a regular file",
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(ArlogError::InvalidInput {
+                field: "config.json",
+                reason: "workspace config changed concurrently during open",
+            });
+        }
+    }
+    if fmeta.len() > MAX_METADATA_JSON_BYTES {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+    file.take(MAX_METADATA_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ArlogError::Io {
+            context: "read workspace config",
+            source,
+        })?;
+    if (bytes.len() as u64) > MAX_METADATA_JSON_BYTES {
+        return Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: bytes.len(),
+            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(bytes)
+}
+
+fn is_symlink_loop_io_err(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62) // ELOOP
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
 }
