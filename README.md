@@ -91,8 +91,9 @@ arlog status                    # Inspect the Human Control Dashboard
 
 ### Architecture & Design Docs
 
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Upcoming release roadmap (`v2.3.3` – `v2.5.0`, backed by [`ADR-0010`](docs/adr/0010-v2-3-3-to-v2-5-roadmap.md))
 - [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) — Hexagonal architecture specification (`src/core/` has zero OS/filesystem/process/network dependencies, statically wired to `src/adapters/` in `src/main.rs`)
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (including [`ADR-0008`](docs/adr/0008-v2-cross-machine-architecture.md) and [`ADR-0009`](docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md))
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (including [`ADR-0008`](docs/adr/0008-v2-cross-machine-architecture.md), [`ADR-0009`](docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md), and [`ADR-0010`](docs/adr/0010-v2-3-3-to-v2-5-roadmap.md))
 
 ---
 

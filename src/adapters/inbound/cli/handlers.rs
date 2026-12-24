@@ -555,9 +555,9 @@ pub(crate) fn handle_tail<WOut: Write>(
         TailFormat::Text
     };
     let branch = rt.resolve_branch(branch_override)?;
-    let initial = rt
-        .query
-        .get_filtered_events(&branch, &filter, args.limit, args.since_seq)?;
+    let (initial, scanned_tip_seq) =
+        rt.query
+            .get_filtered_events_with_tip(&branch, &filter, args.limit, args.since_seq)?;
 
     if format == TailFormat::Csv
         && matches!(
@@ -568,7 +568,7 @@ pub(crate) fn handle_tail<WOut: Write>(
         return Ok(EXIT_OK);
     }
 
-    let mut last_seen_seq = args.since_seq.unwrap_or(0);
+    let mut last_seen_seq = args.since_seq.unwrap_or(0).max(scanned_tip_seq);
     for event in &initial {
         last_seen_seq = last_seen_seq.max(event.seq);
         if matches!(
@@ -581,12 +581,6 @@ pub(crate) fn handle_tail<WOut: Write>(
 
     if !args.follow {
         return Ok(EXIT_OK);
-    }
-
-    if !filter.is_empty()
-        && let Ok(state) = rt.query.get_state(&branch)
-    {
-        last_seen_seq = last_seen_seq.max(state.last_seq);
     }
 
     let sleep_dur = Duration::from_millis(args.poll_ms);

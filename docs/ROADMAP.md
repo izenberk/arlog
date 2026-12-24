@@ -1,0 +1,86 @@
+# arlog Roadmap (`v2.3.3` – `v2.5.0`)
+
+Living implementation roadmap derived from the post-`v2.3.2` codebase, security, documentation, and CI audit.
+Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-roadmap.md`](adr/0010-v2-3-3-to-v2-5-roadmap.md).
+
+> **Process Rule:** Every slice follows `req-analyzer` → `jit-spec` (human `LOCKED` sign-off) → `spec-implement` → `redteam-review` with full quality gates (`fmt` + `clippy -D warnings` + `cargo test --all-targets --locked`) and OS-verified `arlog` proofs.
+
+---
+
+## Release Overview
+
+| Release | Theme | Slices | Status |
+| :--- | :--- | :--- | :--- |
+| **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Planned (Next)** |
+| **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | Planned |
+| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | Planned |
+
+---
+
+## Phase 1 — `v2.3.3`: Stability, Integrity & CI Hardening Patch
+
+### Slice 38 — Core & MCP Integrity Bugfixes (`P0`) — **Done (Red-Team Hardened)**
+- [x] **MCP post-seal config reload (`workspace.rs`):** Track `applied_config_digest: Option<[u8; 32]>` (`None` on `Config::default()` fallback) and commit `policy_seal_status` only after validation succeeds so `arlog policy seal` applies the newly trusted `.arlog/config.json` without restarting MCP.
+- [x] **Torn-tail detection on read/verify (`recovery.rs`, `query.rs`, `audit.rs`):** Fail `arlog verify`, `arlog_verify_chain`, and `verify_attestations` and flag `arlog_get_audit_digest` whenever `LocalBranchScan.torn_tail.is_some()` (matching `unhalt`).
+- [x] **Filtered `tail --follow` TOCTOU fix (`handlers.rs`, `query.rs`):** Return `(events, scanned_tip_seq)` from a single snapshot in `get_filtered_events_with_tip` so concurrent appends are never skipped.
+- [x] **Rollover non-blocking gate preservation (`session.rs`):** Carry unresolved non-blocking `Clarify`/`Choice` gates in `session new --carry-open` even when no `TaskRecord` exists yet.
+- [x] **MCP `active_branch` rollover resilience (`mcp/server.rs`, `mcp/tools.rs`):** Single-lock `McpBranchState` tracking with commit-on-`Ok` read-only resync and fail-closed `SESSION_BRANCH_STALE` on blind mutations after external session rollover.
+
+### Slice 39 — Security Hardening, Docs Sync & Multi-OS CI (`P0/P1`)
+- [ ] **`policy_seal.rs` & lock hardening:** Add `O_NOFOLLOW`/inode continuity + `0600` read checks to `policy_seal.rs`; hold `.arlog/lock` across `allowlist` auto-seal and `policy seal|status`.
+- [ ] **Secret-free passphrase input (`cli/machine.rs`):** Add env-var / file / stdin alternatives for `--wrap-passphrase` and `--lock-passphrase` to avoid argv exposure.
+- [ ] **Multi-OS PR/push CI (`.github/workflows/ci.yml` + `release.yml`):** Run `fmt`, `clippy`, and `cargo test --all-targets --locked` on `ubuntu-24.04`, `windows-latest`, and `macos-15` for PRs and `main` pushes; add `--locked` to `release.yml` tests.
+- [ ] **Docs & packaging hygiene:**
+  - Fix stale default keystore path and `skill` `--workspace` rules in `skills/arlog-ops/references/cli.md`.
+  - Clarify `USERPROFILE` legacy-only fallback note in `CHANGELOG.md`.
+  - Add `rust-version = "1.88"` (and package metadata) to `Cargo.toml` and add a root `LICENSE` file.
+  - *(Requires human sign-off on `human-owned` files)* Merge Slice 37 into `docs/BLUEPRINT.md`, prune `docs/{briefs,specs}/37-v2-3-2-windows-node-hardening.md`, and update `AGENTS.md` `v1.x` wording to `v2.x`.
+
+---
+
+## Phase 2 — `v2.4.0`: Operator Ergonomics, Inspection & Windows Distribution
+
+### Slice 40 — Historical Session & Branch Lifecycle (`P1`)
+- [ ] `arlog session list` and read-only `--session <ID>` inspection across historical sessions.
+- [ ] `arlog branch list` CLI parity with MCP `arlog_get_branch_state`.
+- [ ] `arlog session archive` / `prune` management before hitting the `MAX_SYNC_SESSIONS` (1,024) sync ceiling.
+
+### Slice 41 — CLI Audit & Proof Inspection Parity (`P1`)
+- [ ] `arlog audit` CLI exposing the 30-rule audit engine (`--format json|text`, CI exit codes).
+- [ ] `arlog proof-detail` / `arlog show <seq>` for bounded proof output slicing and `env_passed_keys` inspection.
+- [ ] Add `EventFilter` (`type`, `task`, `actor`, `stage`) to MCP `arlog_get_recent_events`.
+
+### Slice 42 — Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (`P1/P2`)
+- [ ] Tier-2 `arlog suite` / policy configuration commands with atomic lock + auto-seal.
+- [ ] Expand `init --preset` for `pnpm`/`yarn`/`bun` (Node) and `uv`/`mypy` (Python).
+- [ ] Wire cooperative `SIGINT`/`SIGTERM` shutdown into `arlog serve`, `arlog sync watch`, and `arlog tail --follow` (preserving connection drain and `Zeroizing` drop guards).
+- [ ] Dogfood follow-ups: `digest_truncated` path diagnostics, cross-task clean-tree proof reuse, and non-code task proof waiver design.
+
+### Slice 43 — Windows Release Packaging & Cross-Platform `arlog update` (`P1`)
+- [ ] Add `x86_64-pc-windows-msvc` `.zip` build & checksum artifacts to `.github/workflows/release.yml`.
+- [ ] Add PowerShell installer (`install.ps1`).
+- [ ] Amend `ADR-0004` and extend `arlog update` for Windows (`arlog.exe` safe swap, `.zip` extraction, SHA-256 verification).
+- [ ] Complete native Windows 11 smoke test (`westride-learn` live `npm test` proof + `v2_3_2_windows_node_hardening`).
+
+---
+
+## Phase 3 — `v2.5.0`: Core Scaling & Architecture Consolidation
+
+### Slice 44 — Incremental Filestore & Single-Pass Verification (`P1/P2`)
+- [ ] Verified tip checkpointing so normal appends (`with_write_tx`) and `load_state` verify only delta tail bytes (eliminating `O(N^2)` append scaling), reserving full-chain verification for `verify`, `unhalt`, and anomaly recovery.
+- [ ] Remove `2x` `Event` heap cloning in `read_full_chain` (`recovery.rs`).
+- [ ] Combine `verify_chain` + `verify_attestations` into a single ledger read pass.
+- [ ] Backward-segment scanning for `read_recent` and `read_event(seq)`.
+- [ ] Single-lock snapshot for `render_markdown_report`, skip `read_full_chain` on `session new` when `!carry_open`, and remove double config parsing in `lock_and_load_workspace`.
+
+### Slice 45 — Cross-Platform Portability & Modularity Refactor (`P2`)
+- [ ] Consolidate 4× hardcoded `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` helpers onto a shared `rustix`-based Unix secure-file module (fixing BSD & non-`x86_64`/`aarch64` Linux).
+- [ ] Consolidate 3× duplicated process-group RAII guards (`verifier/process.rs`, `git/process.rs`, `env.rs`) and add Windows Job Object child-tree cleanup on timeout/flood kill.
+- [ ] Reconcile `CommandPort` / `QueryPort` with actual services, replace telescoping `CommandService`/`audit` signatures with context/options structs, and split oversized modules (`command.rs`, `watch.rs`, `keystore.rs`, `audit.rs`).
+
+---
+
+## Explicitly Out of Scope / Deferred
+- Remote async MCP server (`ADR-0008 §14.3` — `arlog mcp` stays 100% offline/stdio).
+- Built-in TLS termination / HTTP2 in `arlog serve` (`ADR-0009` — private LAN/VPN/reverse-proxy only).
+- 3-seat orchestration (`ADR-0007` — permanently archived at `archive/v1.3-orchestration`).

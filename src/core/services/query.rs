@@ -11,8 +11,7 @@ use crate::error::ArlogError;
 
 use super::diagnostics::{
     AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, LedgerStats,
-    ProofDetail, ProofDetailRequest, build_audit_digest, build_audit_digest_with_attestation,
-    build_audit_digest_with_context, build_audit_digest_with_extra_context, compute_ledger_stats,
+    ProofDetail, ProofDetailRequest, build_audit_digest_with_extra_context, compute_ledger_stats,
     extract_proof_detail, filter_recent_events,
 };
 use super::replay::{
@@ -50,13 +49,13 @@ where
         self
     }
 
-    pub fn get_filtered_events(
+    pub fn get_filtered_events_with_tip(
         &self,
         branch: &str,
         filter: &EventFilter,
         limit: usize,
         since_seq: Option<u64>,
-    ) -> Result<Vec<Event>, ArlogError> {
+    ) -> Result<(Vec<Event>, u64), ArlogError> {
         validate_branch_name(branch)?;
         if limit == 0 || limit > MAX_RECENT_EVENTS_LIMIT {
             return Err(ArlogError::InvalidInput {
@@ -65,12 +64,29 @@ where
             });
         }
         filter.validate()?;
-        if filter.is_empty() {
-            return self.store.read_recent(branch, limit, since_seq);
-        }
         let events = self.store.read_all(branch)?;
+        let scanned_tip_seq = events.last().map_or(0, |ev| ev.seq);
+        if filter.is_empty() {
+            let filtered: Vec<Event> = events
+                .into_iter()
+                .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
+                .collect();
+            let skip = filtered.len().saturating_sub(limit);
+            return Ok((filtered.into_iter().skip(skip).collect(), scanned_tip_seq));
+        }
         let matched = filter_recent_events(&events, filter, limit, since_seq)?;
-        Ok(matched.into_iter().cloned().collect())
+        Ok((matched.into_iter().cloned().collect(), scanned_tip_seq))
+    }
+
+    pub fn get_filtered_events(
+        &self,
+        branch: &str,
+        filter: &EventFilter,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        self.get_filtered_events_with_tip(branch, filter, limit, since_seq)
+            .map(|(events, _)| events)
     }
 
     pub fn get_ledger_stats(
@@ -104,9 +120,15 @@ where
         branch: &str,
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
-        validate_branch_name(branch)?;
-        let (state, events) = self.store.read_branch_for_audit(branch)?;
-        build_audit_digest(&state, &events, &self.hasher, req)
+        self.get_audit_digest_with_extra_context(
+            branch,
+            None,
+            &crate::core::ports::NoopSignatureVerifier,
+            None,
+            None,
+            &AuditExtraContext::default(),
+            req,
+        )
     }
 
     pub fn get_audit_digest_with_attestation<V: SignatureVerifier>(
@@ -116,14 +138,13 @@ where
         sig_verifier: &V,
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
-        validate_branch_name(branch)?;
-        let (state, events) = self.store.read_branch_for_audit(branch)?;
-        build_audit_digest_with_attestation(
-            &state,
-            &events,
-            &self.hasher,
+        self.get_audit_digest_with_extra_context(
+            branch,
             registry,
             sig_verifier,
+            None,
+            None,
+            &AuditExtraContext::default(),
             req,
         )
     }
@@ -136,15 +157,13 @@ where
         local_env: Option<&EnvFingerprint>,
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
-        validate_branch_name(branch)?;
-        let (state, events) = self.store.read_branch_for_audit(branch)?;
-        build_audit_digest_with_context(
-            &state,
-            &events,
-            &self.hasher,
+        self.get_audit_digest_with_extra_context(
+            branch,
             registry,
             sig_verifier,
             local_env,
+            None,
+            &AuditExtraContext::default(),
             req,
         )
     }
@@ -182,7 +201,12 @@ where
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
         validate_branch_name(branch)?;
-        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        let (state, events, torn_tail_reason) =
+            self.store.read_branch_for_audit_with_anomalies(branch)?;
+        let mut effective_extra = extra.clone();
+        if effective_extra.torn_tail_reason.is_none() {
+            effective_extra.torn_tail_reason = torn_tail_reason;
+        }
         build_audit_digest_with_extra_context(
             &state,
             &events,
@@ -191,7 +215,7 @@ where
             sig_verifier,
             local_env,
             required_suite,
-            extra,
+            &effective_extra,
             req,
         )
     }
@@ -203,7 +227,7 @@ where
         sig_verifier: &V,
     ) -> Result<AttestationVerificationSummary, ArlogError> {
         validate_branch_name(branch)?;
-        let events = self.store.read_all(branch)?;
+        let events = self.store.read_all_strict(branch)?;
         verify_event_attestations(branch, &events, registry, sig_verifier)
     }
 
@@ -358,7 +382,7 @@ where
 
     fn verify_chain(&self, branch: &str) -> Result<u64, ArlogError> {
         validate_branch_name(branch)?;
-        let events = self.store.read_all(branch)?;
+        let events = self.store.read_all_strict(branch)?;
         verify_event_chain(branch, &events, &self.hasher)
     }
 

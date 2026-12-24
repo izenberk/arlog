@@ -12,7 +12,7 @@ use crate::core::domain::{
     MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage, TaskClaimAction, TaskStatus,
     UNTRUSTED_DATA_TRUST_LABEL,
 };
-use crate::core::ports::{CommandPort, QueryPort};
+use crate::core::ports::{CommandPort, LedgerStore, QueryPort};
 use crate::core::services::{AuditDigestRequest, AuditExtraContext, ProofDetailRequest};
 use crate::error::ArlogError;
 
@@ -20,6 +20,11 @@ use super::protocol::ProtocolError;
 use super::{
     DEFAULT_MCP_HANDOFF_TAIL, DEFAULT_MCP_RECENT_LIMIT, ERR_INVALID_PARAMS, MAX_PROOF_ARGS,
 };
+
+pub struct McpBranchState {
+    pub session_id: String,
+    pub active_branch: String,
+}
 
 pub enum ToolDispatchOutcome {
     Ok(String),
@@ -397,13 +402,77 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
     )
 }
 
+fn is_known_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "arlog_get_state"
+            | "arlog_get_recent_events"
+            | "arlog_append_event"
+            | "arlog_run_proof"
+            | "arlog_run_proof_suite"
+            | "arlog_request_human"
+            | "arlog_record_decision"
+            | "arlog_verify_chain"
+            | "arlog_get_branch_state"
+            | "arlog_get_audit_digest"
+            | "arlog_get_proof_detail"
+    )
+}
+
+struct ResolvedMcpBranch {
+    effective_branch: String,
+    commit_on_ok: Option<McpBranchState>,
+}
+
+fn resolve_mcp_branch_for_rollover(
+    branch_state: &McpBranchState,
+    rt: &WorkspaceRuntime,
+    is_mutating: bool,
+    is_branch_omitted: bool,
+) -> Result<ResolvedMcpBranch, ArlogError> {
+    let (cur_session, default_branch, branches) = rt.store.active_session_and_branches()?;
+    if cur_session == branch_state.session_id || !is_branch_omitted {
+        return Ok(ResolvedMcpBranch {
+            effective_branch: branch_state.active_branch.clone(),
+            commit_on_ok: None,
+        });
+    }
+
+    if branches.iter().any(|b| b == &branch_state.active_branch) {
+        return Ok(ResolvedMcpBranch {
+            effective_branch: branch_state.active_branch.clone(),
+            commit_on_ok: Some(McpBranchState {
+                session_id: cur_session,
+                active_branch: branch_state.active_branch.clone(),
+            }),
+        });
+    }
+
+    if !is_mutating {
+        return Ok(ResolvedMcpBranch {
+            effective_branch: default_branch.clone(),
+            commit_on_ok: Some(McpBranchState {
+                session_id: cur_session,
+                active_branch: default_branch,
+            }),
+        });
+    }
+
+    Err(ArlogError::SessionBranchStale {
+        old_session: branch_state.session_id.clone().into_boxed_str(),
+        new_session: cur_session.into_boxed_str(),
+        branch: branch_state.active_branch.clone().into_boxed_str(),
+        default_branch: default_branch.into_boxed_str(),
+    })
+}
+
 pub fn dispatch_tool_call(
     tool_name: &str,
     raw_arguments: Option<&Value>,
     default_actor: &str,
     default_model_id: Option<&str>,
     read_only: bool,
-    active_branch: &mut String,
+    branch_state: &mut McpBranchState,
     rt: &mut WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
     if read_only && is_mutating_tool(tool_name) {
@@ -428,7 +497,27 @@ pub fn dispatch_tool_call(
         ));
     }
 
-    match tool_name {
+    if !is_known_tool(tool_name) {
+        return ToolDispatchOutcome::ProtocolError(ProtocolError::new(
+            None,
+            ERR_INVALID_PARAMS,
+            format!("unknown tool `{tool_name}`"),
+        ));
+    }
+
+    let is_branch_omitted = matches!(args_val.get("branch"), None | Some(Value::Null));
+    let resolved = match resolve_mcp_branch_for_rollover(
+        branch_state,
+        rt,
+        is_mutating_tool(tool_name),
+        is_branch_omitted,
+    ) {
+        Ok(r) => r,
+        Err(err) => return ToolDispatchOutcome::ToolError(err),
+    };
+
+    let active_branch = resolved.effective_branch.as_str();
+    let outcome = match tool_name {
         "arlog_get_state" => handle_get_state(args_val, active_branch, rt),
         "arlog_get_recent_events" => handle_get_recent_events(args_val, active_branch, rt),
         "arlog_append_event" => {
@@ -443,7 +532,15 @@ pub fn dispatch_tool_call(
             handle_record_decision(args_val, default_actor, default_model_id, active_branch, rt)
         }
         "arlog_verify_chain" => handle_verify_chain(args_val, active_branch, rt),
-        "arlog_get_branch_state" => handle_get_branch_state(args_val, active_branch, rt),
+        "arlog_get_branch_state" => {
+            return handle_get_branch_state(
+                args_val,
+                branch_state,
+                &resolved.effective_branch,
+                resolved.commit_on_ok,
+                rt,
+            );
+        }
         "arlog_get_audit_digest" => handle_get_audit_digest(args_val, active_branch, rt),
         "arlog_get_proof_detail" => handle_get_proof_detail(args_val, active_branch, rt),
         _ => ToolDispatchOutcome::ProtocolError(ProtocolError::new(
@@ -451,7 +548,15 @@ pub fn dispatch_tool_call(
             ERR_INVALID_PARAMS,
             format!("unknown tool `{tool_name}`"),
         )),
+    };
+
+    if matches!(outcome, ToolDispatchOutcome::Ok(_))
+        && let Some(next_state) = resolved.commit_on_ok
+    {
+        *branch_state = next_state;
     }
+
+    outcome
 }
 
 /// Deserializes by shared borrow so the caller's `ZeroizingValue` retains full ownership
@@ -937,14 +1042,16 @@ fn handle_verify_chain(
 
 fn handle_get_branch_state(
     raw: &Value,
-    active_branch: &mut String,
+    branch_state: &mut McpBranchState,
+    default_target_branch: &str,
+    commit_on_ok: Option<McpBranchState>,
     rt: &WorkspaceRuntime,
 ) -> ToolDispatchOutcome {
     let args: GetBranchStateArgs = match parse_args(raw) {
         Ok(a) => a,
         Err(out) => return out,
     };
-    let target_branch = args.branch.as_deref().unwrap_or(active_branch.as_str());
+    let target_branch = args.branch.as_deref().unwrap_or(default_target_branch);
 
     let state = match rt.query.get_state(target_branch) {
         Ok(s) => s,
@@ -956,12 +1063,15 @@ fn handle_get_branch_state(
     };
 
     if args.switch {
-        *active_branch = target_branch.to_owned();
+        branch_state.active_branch = target_branch.to_owned();
+        branch_state.session_id = state.session_id.clone();
+    } else if let Some(next_state) = commit_on_ok {
+        *branch_state = next_state;
     }
 
     encode_json_result(
         &json!({
-            "active_branch": active_branch.as_str(),
+            "active_branch": branch_state.active_branch.as_str(),
             "switched": args.switch,
             "branches": branches,
             "state": state,
@@ -1000,6 +1110,7 @@ fn handle_get_audit_digest(
         live_git_state,
         external_symlinks,
         live_git_error,
+        torn_tail_reason: None,
     };
     match rt.query.get_audit_digest_with_extra_context(
         branch,

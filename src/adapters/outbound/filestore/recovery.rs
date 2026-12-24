@@ -411,7 +411,28 @@ pub fn read_full_chain<H: Hasher>(
     target_branch: &str,
     hasher: &H,
 ) -> Result<Vec<Event>, ArlogError> {
-    read_full_chain_with_mode(branches_root, target_branch, hasher, true)
+    let (events, _torn_tail) =
+        read_full_chain_with_mode(branches_root, target_branch, hasher, true)?;
+    Ok(events)
+}
+
+/// Reads the full branch event chain and fails closed if any unrecovered torn tail exists
+/// on the target branch or any ancestor branch in its fork ancestry.
+pub fn read_full_chain_strict<H: Hasher>(
+    branches_root: &Path,
+    target_branch: &str,
+    hasher: &H,
+) -> Result<Vec<Event>, ArlogError> {
+    let (events, torn_tail) =
+        read_full_chain_with_mode(branches_root, target_branch, hasher, true)?;
+    if let Some(reason) = torn_tail {
+        return Err(ArlogError::CorruptLedger {
+            branch: target_branch.to_owned(),
+            seq: events.last().map(|e| e.seq.saturating_add(1)),
+            reason,
+        });
+    }
+    Ok(events)
 }
 
 /// Read branch state and full ancestry event list for read-only audit diagnosis.
@@ -423,6 +444,18 @@ pub fn read_branch_for_audit_diagnosis<H: Hasher>(
     target_branch: &str,
     hasher: &H,
 ) -> Result<(SessionState, Vec<Event>), ArlogError> {
+    let (state, events, _torn_tail) =
+        read_branch_for_audit_diagnosis_with_anomalies(branches_root, target_branch, hasher)?;
+    Ok((state, events))
+}
+
+/// Same as `read_branch_for_audit_diagnosis`, also returning an optional sanitized description
+/// of any unrecovered torn tail detected across the branch or its fork ancestry.
+pub fn read_branch_for_audit_diagnosis_with_anomalies<H: Hasher>(
+    branches_root: &Path,
+    target_branch: &str,
+    hasher: &H,
+) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
     validate_branch_name(target_branch)?;
     let branch_dir = branches_root.join(target_branch);
     if !branch_dir.is_dir() {
@@ -442,7 +475,8 @@ pub fn read_branch_for_audit_diagnosis<H: Hasher>(
     )?;
     validate_state_matches_meta(&meta, &state)?;
 
-    let events = read_full_chain_with_mode(branches_root, target_branch, hasher, false)?;
+    let (events, torn_tail) =
+        read_full_chain_with_mode(branches_root, target_branch, hasher, false)?;
     if !state.halted {
         for ev in &events {
             if ev.seq > state.last_seq {
@@ -450,7 +484,19 @@ pub fn read_branch_for_audit_diagnosis<H: Hasher>(
             }
         }
     }
-    Ok((state, events))
+    Ok((state, events, torn_tail))
+}
+
+fn format_torn_tail_reason(branch: &str, info: &TornTailInfo) -> String {
+    let seg_name = info
+        .segment_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("events.jsonl");
+    format!(
+        "unrecovered torn tail on branch `{branch}` in `{seg_name}` ({} trailing bytes at offset {})",
+        info.tail_len_bytes, info.valid_prefix_bytes
+    )
 }
 
 fn read_full_chain_with_mode<H: Hasher>(
@@ -458,11 +504,12 @@ fn read_full_chain_with_mode<H: Hasher>(
     target_branch: &str,
     hasher: &H,
     verify_hashes: bool,
-) -> Result<Vec<Event>, ArlogError> {
+) -> Result<(Vec<Event>, Option<String>), ArlogError> {
     let mut visited = HashSet::new();
     let mut stack: Vec<ChainSegment> = Vec::new();
     let mut current_branch = target_branch.to_owned();
     let mut next_limit: Option<u64> = None;
+    let mut first_torn_tail: Option<String> = None;
 
     loop {
         if stack.len() >= MAX_FORK_DEPTH {
@@ -493,6 +540,11 @@ fn read_full_chain_with_mode<H: Hasher>(
             "read branch meta",
         )?;
         let scan = scan_local_branch_events_with_mode(&dir, &meta, hasher, verify_hashes)?;
+        if first_torn_tail.is_none()
+            && let Some(ref info) = scan.torn_tail
+        {
+            first_torn_tail = Some(format_torn_tail_reason(&meta.branch, info));
+        }
 
         let parent = meta.parent_branch.clone();
         let fork_seq = meta.fork_seq;
@@ -555,5 +607,5 @@ fn read_full_chain_with_mode<H: Hasher>(
         }
     }
 
-    Ok(full_events)
+    Ok((full_events, first_torn_tail))
 }

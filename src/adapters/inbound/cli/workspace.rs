@@ -65,7 +65,7 @@ pub struct WorkspaceRuntime {
     workspace_state_provider: Arc<GitWorkspaceStateProvider>,
     clock: Arc<SystemClock>,
     hasher: Arc<Blake3Hasher>,
-    config_digest: [u8; 32],
+    applied_config_digest: Option<[u8; 32]>,
     policy_seal_status: PolicySealStatus,
     machines_digest: Option<[u8; 32]>,
     tz_override: Option<i32>,
@@ -94,7 +94,7 @@ impl WorkspaceRuntime {
 
         let config_path = store.arlog_dir().join(CONFIG_FILE_NAME);
         let has_seal = workspace_has_existing_seal_file(&root);
-        let (config, config_digest, policy_seal_status) = match read_regular_file_bounded(
+        let (config, applied_config_digest, policy_seal_status) = match read_regular_file_bounded(
             &config_path,
             MAX_CONFIG_JSON_BYTES,
             "read workspace config",
@@ -107,7 +107,9 @@ impl WorkspaceRuntime {
                     // Never apply tampered/unverified config on startup; build a locked-down
                     // Config::default() runtime so read-only audit remains operational while all
                     // Tier-1 mutations and proofs fail closed with CONFIG_SEAL_MISMATCH.
-                    (Config::default(), digest, seal_status)
+                    // Keep `applied_config_digest = None` so sealing the unchanged file later
+                    // triggers a full parse and reload on the next MCP call.
+                    (Config::default(), None, seal_status)
                 } else {
                     let parsed: Config = serde_json::from_slice(&raw_bytes).map_err(|source| {
                         ArlogError::Serialization {
@@ -116,12 +118,12 @@ impl WorkspaceRuntime {
                         }
                     })?;
                     parsed.validate()?;
-                    (parsed, digest, seal_status)
+                    (parsed, Some(digest), seal_status)
                 }
             }
             Err(err) if has_seal => (
                 Config::default(),
-                [0u8; 32],
+                None,
                 PolicySealStatus::InvalidSeal {
                     reason: format!("sealed .arlog/config.json is unreadable or tampered: {err}"),
                 },
@@ -174,7 +176,7 @@ impl WorkspaceRuntime {
             workspace_state_provider,
             clock,
             hasher,
-            config_digest,
+            applied_config_digest,
             policy_seal_status,
             machines_digest,
             tz_override,
@@ -243,13 +245,13 @@ impl WorkspaceRuntime {
             Err(err) => return Err(err),
         };
         let digest = *blake3::hash(&raw_bytes).as_bytes();
-        let seal_info = verify_workspace_policy_seal(&self.root, &raw_bytes);
-        self.policy_seal_status = seal_info.status;
+        let next_seal_status = verify_workspace_policy_seal(&self.root, &raw_bytes).status;
 
         // If the policy seal is mismatched or invalid, NEVER parse/apply the tampered file and
         // NEVER blind read-only audit tools — keep the last trusted in-memory read-only runtime
         // while all Tier-1 writes and proof executions fail closed with CONFIG_SEAL_MISMATCH.
-        if self.policy_seal_status.is_tampered_or_invalid() {
+        if next_seal_status.is_tampered_or_invalid() {
+            self.policy_seal_status = next_seal_status;
             return Ok(false);
         }
 
@@ -272,7 +274,10 @@ impl WorkspaceRuntime {
                 });
             }
         };
-        if digest == self.config_digest && current_machines_digest == self.machines_digest {
+        if Some(digest) == self.applied_config_digest
+            && current_machines_digest == self.machines_digest
+        {
+            self.policy_seal_status = next_seal_status;
             return Ok(false);
         }
 
@@ -326,7 +331,8 @@ impl WorkspaceRuntime {
             self.projector.clone(),
         )
         .with_required_completion_suite(required_suite_name);
-        self.config_digest = digest;
+        self.policy_seal_status = next_seal_status;
+        self.applied_config_digest = Some(digest);
         self.machines_digest = machines_digest;
         Ok(true)
     }

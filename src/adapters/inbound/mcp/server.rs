@@ -9,6 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::adapters::inbound::cli::workspace::WorkspaceRuntime;
 use crate::adapters::inbound::cli::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use crate::core::domain::validate_branch_name;
+use crate::core::ports::LedgerStore;
 
 use super::McpServerConfig;
 use super::protocol::{
@@ -17,7 +18,7 @@ use super::protocol::{
     parse_json_rpc_message, tool_err_response, tool_ok_response, validate_configured_actor,
     validate_configured_model_id,
 };
-use super::tools::{ToolDispatchOutcome, dispatch_tool_call, tool_definitions};
+use super::tools::{McpBranchState, ToolDispatchOutcome, dispatch_tool_call, tool_definitions};
 use super::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
     ERR_NOT_INITIALIZED, INITIAL_FRAME_BUF_CAPACITY, MAX_MCP_FRAME_BYTES,
@@ -125,18 +126,27 @@ where
         }
     };
 
-    let mut active_branch = match rt.resolve_branch(initial_branch) {
-        Ok(branch) => {
-            if let Err(err) = validate_branch_name(&branch) {
-                let _ = writeln!(stderr, "error: invalid initial branch `{branch}`: {err}");
-                return EXIT_ERROR;
-            }
-            branch
-        }
+    let (initial_session_id, default_branch) = match rt.store.active_session_and_branch() {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = writeln!(stderr, "error: failed to resolve active branch: {err}");
             return EXIT_ERROR;
         }
+    };
+    let initial_active_branch = match initial_branch {
+        Some(explicit) => explicit.to_owned(),
+        None => default_branch,
+    };
+    if let Err(err) = validate_branch_name(&initial_active_branch) {
+        let _ = writeln!(
+            stderr,
+            "error: invalid initial branch `{initial_active_branch}`: {err}"
+        );
+        return EXIT_ERROR;
+    }
+    let mut branch_state = McpBranchState {
+        session_id: initial_session_id,
+        active_branch: initial_active_branch,
     };
 
     let mut lifecycle = LifecycleState::Uninitialized;
@@ -181,7 +191,7 @@ where
                         model_id: configured_model_id.as_deref(),
                         read_only: config.read_only,
                     },
-                    &mut active_branch,
+                    &mut branch_state,
                     &mut rt,
                 ),
                 Err(proto_err) => Some(error_response(
@@ -251,7 +261,7 @@ fn handle_message(
     msg: InboundMessage,
     lifecycle: &mut LifecycleState,
     defaults: ConfiguredDefaults<'_>,
-    active_branch: &mut String,
+    branch_state: &mut McpBranchState,
     rt: &mut WorkspaceRuntime,
 ) -> Option<Value> {
     match msg {
@@ -268,7 +278,7 @@ fn handle_message(
             params,
             lifecycle,
             defaults,
-            active_branch,
+            branch_state,
             rt,
         )),
     }
@@ -280,7 +290,7 @@ fn handle_request(
     params: Option<ZeroizingValue>,
     lifecycle: &mut LifecycleState,
     defaults: ConfiguredDefaults<'_>,
-    active_branch: &mut String,
+    branch_state: &mut McpBranchState,
     rt: &mut WorkspaceRuntime,
 ) -> Value {
     match method {
@@ -322,7 +332,7 @@ fn handle_request(
                 &default_actor,
                 defaults.model_id,
                 defaults.read_only,
-                active_branch,
+                branch_state,
                 rt,
             )
         }
@@ -411,7 +421,7 @@ fn handle_tools_call(
     default_actor: &str,
     default_model_id: Option<&str>,
     read_only: bool,
-    active_branch: &mut String,
+    branch_state: &mut McpBranchState,
     rt: &mut WorkspaceRuntime,
 ) -> Value {
     let Some(params_val) = params else {
@@ -456,7 +466,7 @@ fn handle_tools_call(
         default_actor,
         default_model_id,
         read_only,
-        active_branch,
+        branch_state,
         rt,
     ) {
         ToolDispatchOutcome::Ok(text) => tool_ok_response(id, text),

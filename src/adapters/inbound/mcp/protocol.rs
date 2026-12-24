@@ -109,6 +109,7 @@ pub enum McpToolErrorCode {
     PayloadLimitExceeded,
     UnsupportedSchemaVersion,
     BranchNotFound,
+    SessionBranchStale,
     BranchAlreadyExists,
     BranchHalted,
     EventNotFound,
@@ -168,6 +169,7 @@ impl McpToolErrorCode {
             ArlogError::PayloadLimitExceeded { .. } => Self::PayloadLimitExceeded,
             ArlogError::UnsupportedSchemaVersion { .. } => Self::UnsupportedSchemaVersion,
             ArlogError::BranchNotFound { .. } => Self::BranchNotFound,
+            ArlogError::SessionBranchStale { .. } => Self::SessionBranchStale,
             ArlogError::BranchAlreadyExists { .. } => Self::BranchAlreadyExists,
             ArlogError::BranchHalted { .. } => Self::BranchHalted,
             ArlogError::EventNotFound { .. } => Self::EventNotFound,
@@ -441,6 +443,9 @@ pub fn remediation_for_error(err: &ArlogError) -> &'static str {
         }
         ArlogError::BranchNotFound { .. } => {
             "Call arlog_get_branch_state to list valid branches and retry with an existing branch name."
+        }
+        ArlogError::SessionBranchStale { .. } => {
+            "Workspace rolled over to a new session where the previous active branch no longer exists. Call arlog_get_state (omitting `branch`) or arlog_get_branch_state with `branch` set to the new default branch and `switch: true` to resync before mutating."
         }
         ArlogError::BranchAlreadyExists { .. } => {
             "Choose a different branch name or inspect the existing branch via arlog_get_branch_state."

@@ -90,6 +90,7 @@ pub struct AuditExtraContext {
     pub live_git_state: Option<GitStateBinding>,
     pub external_symlinks: Vec<String>,
     pub live_git_error: Option<String>,
+    pub torn_tail_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -260,13 +261,20 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
         validate_identifier("task", task)?;
     }
 
-    let (chain_verified, chain_error) = match verify_event_chain(&state.branch, events, hasher) {
-        Ok(_) => (true, None),
-        Err(err) => (
-            false,
-            truncate_utf8_summary(&err.to_string(), MAX_FLAG_DETAIL_BYTES),
-        ),
-    };
+    let (hash_chain_verified, hash_chain_error) =
+        match verify_event_chain(&state.branch, events, hasher) {
+            Ok(_) => (true, None),
+            Err(err) => (
+                false,
+                truncate_utf8_summary(&err.to_string(), MAX_FLAG_DETAIL_BYTES),
+            ),
+        };
+    let torn_tail_error = extra
+        .torn_tail_reason
+        .as_deref()
+        .and_then(|r| truncate_utf8_summary(r, MAX_FLAG_DETAIL_BYTES));
+    let chain_verified = hash_chain_verified && extra.torn_tail_reason.is_none();
+    let chain_error = hash_chain_error.clone().or_else(|| torn_tail_error.clone());
     let integrity_ok = !state.halted && chain_verified;
 
     let scoped: Vec<&Event> = events
@@ -294,15 +302,24 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
                 .unwrap_or_else(|| "branch is halted".to_owned()),
         });
     }
-    if !chain_verified {
+    if !hash_chain_verified {
         flags.push(AuditRiskFlag {
             severity: RiskSeverity::Critical,
             code: RiskFlagCode::ChainIntegrityFailed,
             task: None,
             seq: None,
-            detail: chain_error
-                .clone()
+            detail: hash_chain_error
                 .unwrap_or_else(|| "BLAKE3 hash chain verification failed".to_owned()),
+        });
+    }
+    if extra.torn_tail_reason.is_some() {
+        flags.push(AuditRiskFlag {
+            severity: RiskSeverity::Critical,
+            code: RiskFlagCode::ChainIntegrityFailed,
+            task: None,
+            seq: events.last().map(|e| e.seq.saturating_add(1)),
+            detail: torn_tail_error
+                .unwrap_or_else(|| "unrecovered torn tail detected on ledger segment".to_owned()),
         });
     }
 

@@ -59,6 +59,12 @@ pub trait LedgerStore {
 
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError>;
 
+    /// Reads the full branch event chain and fails closed if any unrecovered torn tail exists
+    /// on the target branch or any ancestor branch in its fork ancestry.
+    fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        self.read_all(branch)
+    }
+
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError>;
 
     /// Read branch state and all persisted JSONL events for read-only audit diagnosis.
@@ -72,9 +78,26 @@ pub trait LedgerStore {
         Ok((self.load_state(branch)?, self.read_all(branch)?))
     }
 
+    /// Read branch state, persisted JSONL events, and any unrecovered torn-tail anomaly
+    /// description for read-only audit diagnosis.
+    fn read_branch_for_audit_with_anomalies(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
+        let (state, events) = self.read_branch_for_audit(branch)?;
+        Ok((state, events, None))
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError>;
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError>;
+
+    /// Reads active `(session_id, default_branch, branches)` atomically under a single shared lock.
+    fn active_session_and_branches(&self) -> Result<(String, String, Vec<String>), ArlogError> {
+        let (session_id, default_branch) = self.active_session_and_branch()?;
+        let branches = self.list_branches()?;
+        Ok((session_id, default_branch, branches))
+    }
 }
 
 pub trait Clock {
@@ -374,6 +397,10 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
         (**self).read_all(branch)
     }
 
+    fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_all_strict(branch)
+    }
+
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         (**self).load_state(branch)
     }
@@ -385,12 +412,23 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
         (**self).read_branch_for_audit(branch)
     }
 
+    fn read_branch_for_audit_with_anomalies(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
+        (**self).read_branch_for_audit_with_anomalies(branch)
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
         (**self).list_branches()
     }
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
         (**self).active_session_and_branch()
+    }
+
+    fn active_session_and_branches(&self) -> Result<(String, String, Vec<String>), ArlogError> {
+        (**self).active_session_and_branches()
     }
 }
 
@@ -431,6 +469,10 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
         (**self).read_all(branch)
     }
 
+    fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        (**self).read_all_strict(branch)
+    }
+
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         (**self).load_state(branch)
     }
@@ -442,12 +484,23 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
         (**self).read_branch_for_audit(branch)
     }
 
+    fn read_branch_for_audit_with_anomalies(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
+        (**self).read_branch_for_audit_with_anomalies(branch)
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
         (**self).list_branches()
     }
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
         (**self).active_session_and_branch()
+    }
+
+    fn active_session_and_branches(&self) -> Result<(String, String, Vec<String>), ArlogError> {
+        (**self).active_session_and_branches()
     }
 }
 

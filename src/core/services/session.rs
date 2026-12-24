@@ -254,11 +254,15 @@ pub fn plan_session_rollover_with_signer<C: Clock, H: Hasher, A: EventSigner>(
         }
     }
 
-    // 4. Unresolved pending human gates targeting carried open tasks
+    // 4. Unresolved pending human gates targeting carried open tasks or pre-task requests
+    //    (skipping only gates whose task is already terminal: COMPLETED or CANCELLED).
     let mut gates: Vec<&PendingHumanGate> = source_state
         .pending_gates
         .values()
-        .filter(|g| carried_task_names.contains(g.task.as_str()))
+        .filter(|g| {
+            carried_task_names.contains(g.task.as_str())
+                || !source_state.tasks.contains_key(g.task.as_str())
+        })
         .collect();
     gates.sort_by(|a, b| {
         a.requested_seq

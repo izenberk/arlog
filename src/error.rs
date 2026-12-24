@@ -25,6 +25,16 @@ pub enum ArlogError {
     #[error("branch `{branch}` not found")]
     BranchNotFound { branch: String },
 
+    #[error(
+        "active MCP branch `{branch}` from session `{old_session}` does not exist in rolled-over session `{new_session}` (default branch: `{default_branch}`)"
+    )]
+    SessionBranchStale {
+        old_session: Box<str>,
+        new_session: Box<str>,
+        branch: Box<str>,
+        default_branch: Box<str>,
+    },
+
     #[error("branch `{branch}` already exists")]
     BranchAlreadyExists { branch: String },
 

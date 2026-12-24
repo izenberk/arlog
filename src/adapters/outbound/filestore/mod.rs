@@ -19,7 +19,8 @@ use crate::adapters::outbound::filestore::io::{
 use crate::adapters::outbound::filestore::lock::FileLockGuard;
 use crate::adapters::outbound::filestore::recovery::{
     META_FILE_NAME, STATE_FILE_NAME, prepare_unhalt_state, read_branch_for_audit_diagnosis,
-    read_branch_overlay, read_full_chain, recover_and_reconcile_write,
+    read_branch_for_audit_diagnosis_with_anomalies, read_branch_overlay, read_full_chain,
+    read_full_chain_strict, recover_and_reconcile_write,
 };
 use crate::adapters::outbound::filestore::segments::{
     append_line_with_rotation, segment_path_for_index,
@@ -902,6 +903,12 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         read_full_chain(&self.branches_root(&head.session_id), branch, &self.hasher)
     }
 
+    fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        read_full_chain_strict(&self.branches_root(&head.session_id), branch, &self.hasher)
+    }
+
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
@@ -925,33 +932,54 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         read_branch_for_audit_diagnosis(&self.branches_root(&head.session_id), branch, &self.hasher)
     }
 
+    fn read_branch_for_audit_with_anomalies(
+        &self,
+        branch: &str,
+    ) -> Result<(SessionState, Vec<Event>, Option<String>), ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        read_branch_for_audit_diagnosis_with_anomalies(
+            &self.branches_root(&head.session_id),
+            branch,
+            &self.hasher,
+        )
+    }
+
     fn list_branches(&self) -> Result<Vec<String>, ArlogError> {
         let (_guard, head) = self.lock_and_load_head(false)?;
-
-        let branches_root = self.branches_root(&head.session_id);
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&branches_root).map_err(|source| ArlogError::Io {
-            context: "list branches directory",
-            source,
-        })? {
-            let entry = entry.map_err(|source| ArlogError::Io {
-                context: "read branch entry",
-                source,
-            })?;
-            let path = entry.path();
-            if path.is_dir()
-                && path.join(META_FILE_NAME).is_file()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                names.push(name.to_owned());
-            }
-        }
-        names.sort();
-        Ok(names)
+        list_branches_in_dir(&self.branches_root(&head.session_id))
     }
 
     fn active_session_and_branch(&self) -> Result<(String, String), ArlogError> {
         let (_guard, head) = self.lock_and_load_head(false)?;
         Ok((head.session_id, head.default_branch))
     }
+
+    fn active_session_and_branches(&self) -> Result<(String, String, Vec<String>), ArlogError> {
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let branches = list_branches_in_dir(&self.branches_root(&head.session_id))?;
+        Ok((head.session_id, head.default_branch, branches))
+    }
+}
+
+fn list_branches_in_dir(branches_root: &Path) -> Result<Vec<String>, ArlogError> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(branches_root).map_err(|source| ArlogError::Io {
+        context: "list branches directory",
+        source,
+    })? {
+        let entry = entry.map_err(|source| ArlogError::Io {
+            context: "read branch entry",
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir()
+            && path.join(META_FILE_NAME).is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
