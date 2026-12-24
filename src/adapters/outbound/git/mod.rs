@@ -359,6 +359,33 @@ impl GitWorkspaceStateProvider {
         Ok((symlinks.into_iter().collect(), truncated))
     }
 
+    fn arlog_rel_prefix(&self, git_toplevel: &Path) -> String {
+        let canon_top =
+            std::fs::canonicalize(git_toplevel).unwrap_or_else(|_| git_toplevel.to_path_buf());
+        let canon_ws = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let rel_ws = canon_ws
+            .strip_prefix(&canon_top)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty());
+        match rel_ws {
+            Some(rel) => {
+                let mut parts = Vec::new();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        parts.push(seg.to_string_lossy().into_owned());
+                    }
+                }
+                if parts.is_empty() {
+                    ".arlog".to_owned()
+                } else {
+                    format!("{}/.arlog", parts.join("/"))
+                }
+            }
+            None => ".arlog".to_owned(),
+        }
+    }
+
     pub fn capture_live_workspace_audit(&self) -> Result<LiveWorkspaceAudit, ArlogError> {
         let Some(git_toplevel) = self.resolve_toplevel()? else {
             return Ok(LiveWorkspaceAudit {
@@ -387,7 +414,9 @@ impl GitWorkspaceStateProvider {
             });
         }
 
-        let entries = parse_porcelain_v1_z(&status_out.stdout)?;
+        let mut entries = parse_porcelain_v1_z(&status_out.stdout)?;
+        let arlog_rel = self.arlog_rel_prefix(&git_toplevel);
+        entries.retain(|entry| !is_workspace_arlog_entry(entry, &arlog_rel));
         let is_dirty = !entries.is_empty();
 
         let staged_raw = if has_staged_changes(&entries) {
@@ -496,6 +525,24 @@ fn bytes_to_path_buf(raw: &[u8]) -> Result<PathBuf, ArlogError> {
             }
         })
     }
+}
+
+fn is_workspace_arlog_entry(entry: &porcelain::PorcelainEntry, arlog_rel: &str) -> bool {
+    let arlog_bytes = arlog_rel.as_bytes();
+    let is_under_arlog = entry.path == arlog_bytes
+        || (entry.path.starts_with(arlog_bytes)
+            && entry.path.get(arlog_bytes.len()) == Some(&b'/'));
+    if !is_under_arlog {
+        return false;
+    }
+    // Always exclude `.arlog/lock` (mandatory LockFileEx on Windows prevents reading it while
+    // `with_write_tx` holds the exclusive lock) and exclude untracked `.arlog/` ledger files
+    // when the repository has not added `.arlog/` to `.gitignore`.
+    let rest = entry
+        .path
+        .get(arlog_bytes.len().saturating_add(1)..)
+        .unwrap_or(&[]);
+    entry.is_untracked() || rest == b"lock"
 }
 
 fn git_err_to_unavailable(err: GitRunError) -> ArlogError {
