@@ -376,12 +376,7 @@ fn render_markdown_report(
     mode: MarkdownProofMode,
 ) -> Result<String, ArlogError> {
     validate_branch_name(branch)?;
-    let state = rt.query.get_state(branch)?;
-    let events = if state.halted {
-        Vec::new()
-    } else {
-        rt.store.read_all(branch)?
-    };
+    let (state, events) = rt.store.read_branch_snapshot(branch)?;
     Ok(rt.projector.to_markdown_with_mode(&state, &events, mode))
 }
 
@@ -703,20 +698,22 @@ pub(crate) fn handle_verify<WOut: Write>(
     stdout: &mut WOut,
 ) -> Result<u8, ArlogError> {
     let branch = rt.resolve_branch(branch_override)?;
-    let verified_tip = rt.query.verify_chain(&branch)?;
-    let registry = rt.store.load_machine_registry()?;
-    let att = rt.query.verify_attestations(
+    let report = rt.query.verify_branch_full(
         &branch,
-        registry.as_ref(),
         &crate::adapters::outbound::Ed25519SignatureVerifier,
     )?;
-    let msg = if att.verified_signed > 0 {
+    let msg = if report.attestations.verified_signed > 0 {
         format!(
-            "VERIFIED branch `{branch}` (events: {verified_tip}, signed: {}, legacy: {})",
-            att.verified_signed, att.unsigned_legacy
+            "VERIFIED branch `{branch}` (events: {}, signed: {}, legacy: {})",
+            report.verified_events,
+            report.attestations.verified_signed,
+            report.attestations.unsigned_legacy
         )
     } else {
-        format!("VERIFIED branch `{branch}` (events: {verified_tip})")
+        format!(
+            "VERIFIED branch `{branch}` (events: {})",
+            report.verified_events
+        )
     };
     let _ = writeln_out(stdout, &msg)?;
     Ok(EXIT_OK)

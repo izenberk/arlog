@@ -29,8 +29,8 @@ pub use relay::{
     relay_admin_path, relay_events_path, relay_slots_path, relay_snapshot_path,
 };
 pub use replay::{
-    AttestationVerificationSummary, replay_state_until, verify_event_attestations,
-    verify_event_chain,
+    AttestationVerificationSummary, ChainVerificationReport, replay_state_until,
+    verify_event_attestations, verify_event_chain, verify_event_chain_with_hash_mode,
 };
 pub use session::{
     RolloverPlan, parse_session_date_prefix, plan_session_lifecycle, plan_session_rollover,

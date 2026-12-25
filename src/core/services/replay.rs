@@ -11,6 +11,12 @@ pub struct AttestationVerificationSummary {
     pub unsigned_legacy: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChainVerificationReport {
+    pub verified_events: u64,
+    pub attestations: AttestationVerificationSummary,
+}
+
 pub fn is_exempt_unsigned_recovery_event(ev: &Event) -> bool {
     matches!(
         &ev.detail,
@@ -123,6 +129,18 @@ pub fn verify_event_chain<H: Hasher>(
     events: &[Event],
     hasher: &H,
 ) -> Result<u64, ArlogError> {
+    verify_event_chain_with_hash_mode(branch, events, hasher, true)
+}
+
+/// Verifies contiguous sequence, session, envelope, and `prev_hash` linkage across `events`.
+/// When `verify_hashes` is `false`, assumes the caller/store already cryptographically verified
+/// each event's BLAKE3 digest during the read pass and avoids re-hashing every event.
+pub fn verify_event_chain_with_hash_mode<H: Hasher>(
+    branch: &str,
+    events: &[Event],
+    hasher: &H,
+    verify_hashes: bool,
+) -> Result<u64, ArlogError> {
     validate_branch_name(branch)?;
     let Some(first) = events.first() else {
         return Ok(0);
@@ -140,6 +158,7 @@ pub fn verify_event_chain<H: Hasher>(
             expected_prev_hash,
             ev,
             hasher,
+            verify_hashes,
         )?;
         expected_prev_hash = ev.hash.as_str();
         expected_seq = expected_seq
@@ -188,6 +207,7 @@ pub fn replay_state_until<H: Hasher>(
             expected_prev_hash,
             ev,
             hasher,
+            true,
         )?;
         state.apply_event(ev);
         if ev.seq == target_seq {
@@ -216,6 +236,7 @@ fn verify_single_link<H: Hasher>(
     expected_prev_hash: &str,
     ev: &Event,
     hasher: &H,
+    verify_hashes: bool,
 ) -> Result<(), ArlogError> {
     ev.validate_envelope()?;
     if ev.session != expected_session {
@@ -240,7 +261,7 @@ fn verify_single_link<H: Hasher>(
             found: ev.prev_hash.clone(),
         });
     }
-    if ev.hash.is_empty() || !hasher.verify_event_hash(ev)? {
+    if ev.hash.is_empty() || (verify_hashes && !hasher.verify_event_hash(ev)?) {
         let expected = hasher.compute_event_hash(ev)?;
         return Err(ArlogError::HashChainMismatch {
             branch: branch.to_owned(),

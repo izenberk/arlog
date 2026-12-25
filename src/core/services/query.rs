@@ -14,12 +14,11 @@ use crate::error::ArlogError;
 use super::diagnostics::{
     AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, EventInspection,
     LedgerStats, ProofDetail, ProofDetailRequest, build_audit_digest_with_extra_context,
-    compute_ledger_stats, extract_proof_detail, extract_proof_detail_from_event,
-    filter_recent_events,
+    compute_ledger_stats, extract_proof_detail_from_event, filter_recent_events,
 };
 use super::replay::{
-    AttestationVerificationSummary, replay_state_until, verify_event_attestations,
-    verify_event_chain,
+    AttestationVerificationSummary, ChainVerificationReport, replay_state_until,
+    verify_event_attestations, verify_event_chain, verify_event_chain_with_hash_mode,
 };
 use super::{MAX_HANDOFF_TAIL_LIMIT, MAX_RECENT_EVENTS_LIMIT};
 
@@ -67,16 +66,11 @@ where
             });
         }
         filter.validate()?;
+        if filter.is_empty() {
+            return self.store.read_recent_with_tip(branch, limit, since_seq);
+        }
         let events = self.store.read_all(branch)?;
         let scanned_tip_seq = events.last().map_or(0, |ev| ev.seq);
-        if filter.is_empty() {
-            let filtered: Vec<Event> = events
-                .into_iter()
-                .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
-                .collect();
-            let skip = filtered.len().saturating_sub(limit);
-            return Ok((filtered.into_iter().skip(skip).collect(), scanned_tip_seq));
-        }
         let matched = filter_recent_events(&events, filter, limit, since_seq)?;
         Ok((matched.into_iter().cloned().collect(), scanned_tip_seq))
     }
@@ -224,6 +218,26 @@ where
         )
     }
 
+    /// Single-pass full verification combining strict hash-chain verification and
+    /// Ed25519 attestation checks under a single shared store lock without double hashing.
+    pub fn verify_branch_full<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        sig_verifier: &V,
+    ) -> Result<ChainVerificationReport, ArlogError> {
+        validate_branch_name(branch)?;
+        let (events, registry, hashes_verified) =
+            self.store.read_strict_chain_for_verification(branch)?;
+        let verified_events =
+            verify_event_chain_with_hash_mode(branch, &events, &self.hasher, !hashes_verified)?;
+        let attestations =
+            verify_event_attestations(branch, &events, registry.as_ref(), sig_verifier)?;
+        Ok(ChainVerificationReport {
+            verified_events,
+            attestations,
+        })
+    }
+
     pub fn verify_attestations<V: SignatureVerifier>(
         &self,
         branch: &str,
@@ -243,10 +257,8 @@ where
                 reason: "must be >= 1",
             });
         }
-        let events = self.store.read_all(branch)?;
-        events
-            .into_iter()
-            .find(|ev| ev.seq == seq)
+        self.store
+            .read_event(branch, seq)?
             .ok_or_else(|| ArlogError::EventNotFound {
                 branch: branch.to_owned(),
                 seq,
@@ -311,8 +323,14 @@ where
     ) -> Result<ProofDetail, ArlogError> {
         validate_branch_name(branch)?;
         req.validate()?;
-        let events = self.store.read_all(branch)?;
-        extract_proof_detail(branch, &events, req)
+        let event =
+            self.store
+                .read_event(branch, req.seq)?
+                .ok_or_else(|| ArlogError::EventNotFound {
+                    branch: branch.to_owned(),
+                    seq: req.seq,
+                })?;
+        extract_proof_detail_from_event(branch, &event, req)
     }
 
     pub fn get_task_handoff(
@@ -456,8 +474,9 @@ where
 
     fn verify_chain(&self, branch: &str) -> Result<u64, ArlogError> {
         validate_branch_name(branch)?;
-        let events = self.store.read_all_strict(branch)?;
-        verify_event_chain(branch, &events, &self.hasher)
+        let (events, _registry, hashes_verified) =
+            self.store.read_strict_chain_for_verification(branch)?;
+        verify_event_chain_with_hash_mode(branch, &events, &self.hasher, !hashes_verified)
     }
 
     fn replay_at(&self, branch: &str, target_seq: u64) -> Result<SessionState, ArlogError> {

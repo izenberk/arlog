@@ -1,3 +1,4 @@
+pub mod backward;
 pub mod io;
 pub mod lock;
 pub mod recovery;
@@ -14,15 +15,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::outbound::filestore::backward::{
+    read_event_backward, read_recent_backward_with_tip,
+};
 use crate::adapters::outbound::filestore::io::{
     MAX_METADATA_JSON_BYTES, MAX_STATE_JSON_BYTES, atomic_write_bytes, atomic_write_json,
-    read_json_file_bounded, sync_dir,
+    read_json_file_bounded, read_regular_file_bytes_bounded, sync_dir,
 };
 use crate::adapters::outbound::filestore::lock::FileLockGuard;
 use crate::adapters::outbound::filestore::recovery::{
     META_FILE_NAME, STATE_FILE_NAME, prepare_unhalt_state, read_branch_for_audit_diagnosis,
-    read_branch_for_audit_diagnosis_with_anomalies, read_branch_overlay, read_full_chain,
-    read_full_chain_strict, recover_and_reconcile_write,
+    read_branch_for_audit_diagnosis_with_anomalies, read_branch_overlay,
+    read_branch_snapshot_locked, read_full_chain, read_full_chain_strict,
+    recover_and_reconcile_write,
 };
 use crate::adapters::outbound::filestore::segments::{
     append_line_with_rotation, segment_path_for_index,
@@ -30,8 +35,8 @@ use crate::adapters::outbound::filestore::segments::{
 use crate::core::domain::{
     BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS,
     MAX_MACHINES_JSON_BYTES, MAX_SESSIONS_PER_UTC_DAY, MachineRegistry, SCHEMA_VERSION_V1,
-    SessionState, validate_branch_name, validate_identifier, validate_serialized_event_size,
-    validate_session_id,
+    SessionState, TipCheckpoint, validate_branch_name, validate_identifier,
+    validate_serialized_event_size, validate_session_id,
 };
 use crate::core::ports::{Clock, EventSigner, Hasher, LedgerStore, LedgerWriteTx, NoopEventSigner};
 use crate::core::services::plan_session_rollover_with_signer;
@@ -154,21 +159,49 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         self.branches_root(session_id).join(branch)
     }
 
-    fn lock_timeout_hint(&self) -> u64 {
-        read_json_file_bounded::<Config>(
+    fn verify_active_branch_dir(
+        &self,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<(PathBuf, PathBuf), ArlogError> {
+        let sessions_root = self.arlog_dir.join(SESSIONS_DIR_NAME);
+        let _ = sessions::verify_dir_not_symlink(&sessions_root, branch, ".arlog/sessions")?;
+        let session_dir = sessions_root.join(session_id);
+        let _ = sessions::verify_dir_not_symlink(&session_dir, branch, "active session directory")?;
+        let branches_root = session_dir.join(BRANCHES_DIR_NAME);
+        let _ =
+            sessions::verify_dir_not_symlink(&branches_root, branch, "active branches directory")?;
+        let branch_dir = branches_root.join(branch);
+        if !sessions::verify_dir_not_symlink(&branch_dir, branch, "branch directory")? {
+            return Err(ArlogError::BranchNotFound {
+                branch: branch.to_owned(),
+            });
+        }
+        Ok((branches_root, branch_dir))
+    }
+
+    fn read_config_hint_with_bytes(&self) -> Option<(Vec<u8>, Config)> {
+        let bytes = read_regular_file_bytes_bounded(
             &self.config_path(),
             MAX_METADATA_JSON_BYTES,
             "read workspace config hint",
         )
-        .ok()
-        .filter(|cfg| cfg.validate().is_ok())
-        .map(|cfg| cfg.lock_timeout_secs)
-        .unwrap_or(LOCK_TIMEOUT_SECS)
+        .ok()?;
+        let cfg: Config = serde_json::from_slice(&bytes).ok()?;
+        cfg.validate().ok()?;
+        Some((bytes, cfg))
     }
 
-    pub(crate) fn lock_and_load_head(
+    fn lock_timeout_hint(&self) -> u64 {
+        self.read_config_hint_with_bytes()
+            .map(|(_, cfg)| cfg.lock_timeout_secs)
+            .unwrap_or(LOCK_TIMEOUT_SECS)
+    }
+
+    fn lock_and_load_head_with_timeout(
         &self,
         exclusive: bool,
+        timeout_secs: u64,
     ) -> Result<(FileLockGuard, HeadPointer), ArlogError> {
         if exclusive {
             self.ensure_not_pinned("acquire exclusive workspace lock")?;
@@ -176,7 +209,6 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         if !self.head_path().is_file() {
             return Err(ArlogError::NotInitialized);
         }
-        let timeout_secs = self.lock_timeout_hint();
         let guard = if exclusive {
             FileLockGuard::acquire_exclusive(&self.lock_path(), timeout_secs)?
         } else {
@@ -202,17 +234,42 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         Ok((guard, head))
     }
 
+    pub(crate) fn lock_and_load_head(
+        &self,
+        exclusive: bool,
+    ) -> Result<(FileLockGuard, HeadPointer), ArlogError> {
+        let timeout_secs = self.lock_timeout_hint();
+        self.lock_and_load_head_with_timeout(exclusive, timeout_secs)
+    }
+
     pub(crate) fn lock_and_load_workspace(
         &self,
         exclusive: bool,
     ) -> Result<(FileLockGuard, HeadPointer, Config), ArlogError> {
-        let (guard, head) = self.lock_and_load_head(exclusive)?;
-        let config: Config = read_json_file_bounded(
+        let hint = self.read_config_hint_with_bytes();
+        let timeout_secs = hint
+            .as_ref()
+            .map(|(_, cfg)| cfg.lock_timeout_secs)
+            .unwrap_or(LOCK_TIMEOUT_SECS);
+        let (guard, head) = self.lock_and_load_head_with_timeout(exclusive, timeout_secs)?;
+        let locked_bytes = read_regular_file_bytes_bounded(
             &self.config_path(),
             MAX_METADATA_JSON_BYTES,
             "read workspace config",
         )?;
-        config.validate()?;
+        let config = match hint {
+            Some((hint_bytes, hint_cfg)) if hint_bytes == locked_bytes => hint_cfg,
+            _ => {
+                let parsed: Config = serde_json::from_slice(&locked_bytes).map_err(|source| {
+                    ArlogError::Serialization {
+                        context: "read workspace config",
+                        source,
+                    }
+                })?;
+                parsed.validate()?;
+                parsed
+            }
+        };
         Ok((guard, head, config))
     }
 
@@ -224,7 +281,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     pub fn save_config(&self, config: &Config) -> Result<(), ArlogError> {
         self.ensure_not_pinned("save workspace config")?;
         config.validate()?;
-        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        let (_guard, _) = self.lock_and_load_head(true)?;
         atomic_write_json(&self.config_path(), config, "save workspace config")
     }
 
@@ -384,7 +441,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     pub fn save_machine_registry(&self, registry: &MachineRegistry) -> Result<(), ArlogError> {
         self.ensure_not_pinned("save workspace machine registry")?;
         registry.validate()?;
-        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        let (_guard, _) = self.lock_and_load_head(true)?;
         atomic_write_json(
             &self.machines_path(),
             registry,
@@ -397,7 +454,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         F: FnOnce(Option<MachineRegistry>) -> Result<(MachineRegistry, R), ArlogError>,
     {
         self.ensure_not_pinned("update workspace machine registry")?;
-        let (_guard, _, _) = self.lock_and_load_workspace(true)?;
+        let (_guard, _) = self.lock_and_load_head(true)?;
         let path = self.machines_path();
         let current = match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -482,7 +539,13 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             relocated_from_branch: None,
             relocated_through_seq: None,
         };
-        let state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
+        let mut state = SessionState::new_root(session_id.clone(), DEFAULT_BRANCH);
+        state.tip_checkpoint = Some(TipCheckpoint {
+            segment_index: 1,
+            byte_offset: 0,
+            tip_seq: 0,
+            tip_hash: GENESIS_HASH.to_owned(),
+        });
 
         atomic_write_json(&main_dir.join(META_FILE_NAME), &meta, "write main meta")?;
         atomic_write_json(&main_dir.join(STATE_FILE_NAME), &state, "write main state")?;
@@ -545,15 +608,10 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         validate_identifier("actor", actor)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
 
-        let source_branches_root = self.branches_root(&head.session_id);
-        let source_dir = source_branches_root.join(source_branch);
-        if !source_dir.is_dir() {
-            return Err(ArlogError::BranchNotFound {
-                branch: source_branch.to_owned(),
-            });
-        }
+        let (source_branches_root, source_dir) =
+            self.verify_active_branch_dir(&head.session_id, source_branch)?;
 
-        let (source_state, _) = read_branch_overlay(&source_dir, &self.hasher)?;
+        let source_state = read_branch_overlay(&source_dir, &self.hasher)?;
         if source_state.halted {
             return Err(ArlogError::BranchHalted {
                 branch: source_state.branch,
@@ -562,10 +620,14 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
                     .unwrap_or_else(|| "branch is halted".to_owned()),
             });
         }
-        let source_events = read_full_chain(&source_branches_root, source_branch, &self.hasher)?;
+        let source_events = if carry_open {
+            read_full_chain(&source_branches_root, source_branch, &self.hasher)?
+        } else {
+            Vec::new()
+        };
 
         let new_session_id = self.allocate_next_session_id(&head.session_id)?;
-        let plan = plan_session_rollover_with_signer(
+        let mut plan = plan_session_rollover_with_signer(
             &source_state,
             &source_events,
             &new_session_id,
@@ -615,10 +677,24 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
                 source,
             })?;
 
-            for (_ev, serialized) in &plan.events {
-                append_line_with_rotation(&main_dir, serialized, config.log_rotation_bytes)?;
+            let mut last_tip_cp = TipCheckpoint {
+                segment_index: 1,
+                byte_offset: 0,
+                tip_seq: 0,
+                tip_hash: GENESIS_HASH.to_owned(),
+            };
+            for (ev, serialized) in &plan.events {
+                let loc =
+                    append_line_with_rotation(&main_dir, serialized, config.log_rotation_bytes)?;
+                last_tip_cp = TipCheckpoint {
+                    segment_index: loc.segment_index,
+                    byte_offset: loc.end_byte_offset,
+                    tip_seq: ev.seq,
+                    tip_hash: ev.hash.clone(),
+                };
             }
 
+            plan.final_state.tip_checkpoint = Some(last_tip_cp);
             atomic_write_json(
                 &main_dir.join(STATE_FILE_NAME),
                 &plan.final_state,
@@ -736,13 +812,9 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
     ) -> Result<PathBuf, ArlogError> {
         self.ensure_not_pinned("write session.md")?;
         validate_branch_name(branch)?;
-        let (_guard, head, _) = self.lock_and_load_workspace(false)?;
-        let branch_dir = self.branch_dir(&head.session_id, branch);
-        if !branch_dir.is_dir() {
-            return Err(ArlogError::BranchNotFound {
-                branch: branch.to_owned(),
-            });
-        }
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_branches_root, branch_dir) =
+            self.verify_active_branch_dir(&head.session_id, branch)?;
         let target = branch_dir.join("session.md");
         atomic_write_bytes(
             &branch_dir,
@@ -817,8 +889,7 @@ pub struct FileWriteTx<'a, H, C> {
     branch: String,
     branch_dir: PathBuf,
     config: Config,
-    tip_seq: u64,
-    tip_hash: String,
+    tip_checkpoint: TipCheckpoint,
 }
 
 impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
@@ -839,12 +910,12 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
     }
 
     fn read_event(&mut self, seq: u64) -> Result<Option<Event>, ArlogError> {
-        let events = read_full_chain(
+        read_event_backward(
             &self.store.branches_root(&self.session_id),
             &self.branch,
+            seq,
             &self.store.hasher,
-        )?;
-        Ok(events.into_iter().find(|ev| ev.seq == seq))
+        )
     }
 
     fn append_event(&mut self, event: &Event, serialized_line: &[u8]) -> Result<(), ArlogError> {
@@ -855,18 +926,25 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
                 reason: "event session or branch does not match active write transaction",
             });
         }
-        let expected_seq = self.tip_seq.saturating_add(1);
+        let expected_seq =
+            self.tip_checkpoint
+                .tip_seq
+                .checked_add(1)
+                .ok_or(ArlogError::InvalidInput {
+                    field: "seq",
+                    reason: "branch sequence number overflow",
+                })?;
         if event.seq != expected_seq {
             return Err(ArlogError::InvalidInput {
                 field: "seq",
                 reason: "event seq must equal branch tip seq + 1",
             });
         }
-        if event.prev_hash != self.tip_hash {
+        if event.prev_hash != self.tip_checkpoint.tip_hash {
             return Err(ArlogError::HashChainMismatch {
                 branch: self.branch.clone(),
                 seq: event.seq,
-                expected: self.tip_hash.clone(),
+                expected: self.tip_checkpoint.tip_hash.clone(),
                 found: event.prev_hash.clone(),
             });
         }
@@ -894,20 +972,32 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
             });
         }
 
-        append_line_with_rotation(
+        let loc = append_line_with_rotation(
             &self.branch_dir,
             serialized_line,
             self.config.log_rotation_bytes,
         )?;
-        self.tip_seq = event.seq;
-        self.tip_hash = event.hash.clone();
+        self.tip_checkpoint = TipCheckpoint {
+            segment_index: loc.segment_index,
+            byte_offset: loc.end_byte_offset,
+            tip_seq: event.seq,
+            tip_hash: event.hash.clone(),
+        };
         Ok(())
     }
 
     fn save_state(&mut self, state: &SessionState) -> Result<(), ArlogError> {
+        let mut to_persist = state.clone();
+        if to_persist.last_seq == self.tip_checkpoint.tip_seq
+            && to_persist.last_hash == self.tip_checkpoint.tip_hash
+        {
+            to_persist.tip_checkpoint = Some(self.tip_checkpoint.clone());
+        } else {
+            to_persist.tip_checkpoint = None;
+        }
         atomic_write_json(
             &self.branch_dir.join(STATE_FILE_NAME),
-            state,
+            &to_persist,
             "save branch state",
         )
     }
@@ -950,14 +1040,12 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
         }
 
         let branches_root = self.store.branches_root(&self.session_id);
-        let parent_events = read_full_chain(&branches_root, parent_branch, &self.store.hasher)?;
-        let anchor_ev = parent_events
-            .iter()
-            .find(|ev| ev.seq == fork_seq)
-            .ok_or_else(|| ArlogError::EventNotFound {
-                branch: parent_branch.to_owned(),
-                seq: fork_seq,
-            })?;
+        let anchor_ev =
+            read_event_backward(&branches_root, parent_branch, fork_seq, &self.store.hasher)?
+                .ok_or_else(|| ArlogError::EventNotFound {
+                    branch: parent_branch.to_owned(),
+                    seq: fork_seq,
+                })?;
         if anchor_ev.hash != meta.anchor_hash {
             return Err(ArlogError::HashChainMismatch {
                 branch: meta.branch.clone(),
@@ -979,11 +1067,19 @@ impl<H: Hasher, C: Clock> LedgerWriteTx for FileWriteTx<'_, H, C> {
             source,
         })?;
 
+        let mut persisted_state = initial_state.clone();
+        persisted_state.tip_checkpoint = Some(TipCheckpoint {
+            segment_index: 1,
+            byte_offset: 0,
+            tip_seq: fork_seq,
+            tip_hash: meta.anchor_hash.clone(),
+        });
+
         let write_result = (|| {
             atomic_write_json(&new_dir.join(META_FILE_NAME), meta, "write fork meta")?;
             atomic_write_json(
                 &new_dir.join(STATE_FILE_NAME),
-                initial_state,
+                &persisted_state,
                 "write fork state",
             )?;
             let seg = OpenOptions::new()
@@ -1031,14 +1127,10 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         validate_branch_name(branch)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
 
-        let branch_dir = self.branch_dir(&head.session_id, branch);
-        if !branch_dir.is_dir() {
-            return Err(ArlogError::BranchNotFound {
-                branch: branch.to_owned(),
-            });
-        }
+        let (_branches_root, branch_dir) =
+            self.verify_active_branch_dir(&head.session_id, branch)?;
 
-        let reconciled = recover_and_reconcile_write(
+        let (_reconciled, tip_checkpoint) = recover_and_reconcile_write(
             &branch_dir,
             &self.quarantine_dir(),
             &config,
@@ -1052,8 +1144,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
             branch: branch.to_owned(),
             branch_dir,
             config,
-            tip_seq: reconciled.last_seq,
-            tip_hash: reconciled.last_hash,
+            tip_checkpoint,
         };
         f(&mut tx)
     }
@@ -1066,23 +1157,17 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         validate_branch_name(branch)?;
         let (_guard, head, config) = self.lock_and_load_workspace(true)?;
 
-        let branches_root = self.branches_root(&head.session_id);
-        let branch_dir = branches_root.join(branch);
-        if !branch_dir.is_dir() {
-            return Err(ArlogError::BranchNotFound {
-                branch: branch.to_owned(),
-            });
-        }
+        let (branches_root, branch_dir) =
+            self.verify_active_branch_dir(&head.session_id, branch)?;
 
-        let rebuilt = prepare_unhalt_state(&branches_root, branch, &self.hasher)?;
+        let (rebuilt, tip_checkpoint) = prepare_unhalt_state(&branches_root, branch, &self.hasher)?;
         let mut tx = FileWriteTx {
             store: self,
             session_id: head.session_id,
             branch: branch.to_owned(),
             branch_dir,
             config,
-            tip_seq: rebuilt.last_seq,
-            tip_hash: rebuilt.last_hash.clone(),
+            tip_checkpoint,
         };
         f(&mut tx, rebuilt)
     }
@@ -1093,17 +1178,27 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         limit: usize,
         since_seq: Option<u64>,
     ) -> Result<Vec<Event>, ArlogError> {
+        let (events, _tip) = self.read_recent_with_tip(branch, limit, since_seq)?;
+        Ok(events)
+    }
+
+    fn read_recent_with_tip(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
         let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_recent_backward_with_tip(&branches_root, branch, limit, since_seq, &self.hasher)
+    }
 
-        let events = read_full_chain(&branches_root, branch, &self.hasher)?;
-        let filtered: Vec<Event> = events
-            .into_iter()
-            .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
-            .collect();
-        let skip = filtered.len().saturating_sub(limit);
-        Ok(filtered.into_iter().skip(skip).collect())
+    fn read_event(&self, branch: &str, seq: u64) -> Result<Option<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_event_backward(&branches_root, branch, seq, &self.hasher)
     }
 
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
@@ -1120,6 +1215,25 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
         read_full_chain_strict(&branches_root, branch, &self.hasher)
     }
 
+    fn read_strict_chain_for_verification(
+        &self,
+        branch: &str,
+    ) -> Result<(Vec<Event>, Option<MachineRegistry>, bool), ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        let events = read_full_chain_strict(&branches_root, branch, &self.hasher)?;
+        let registry = self.read_machine_registry_unlocked()?;
+        Ok((events, registry, true))
+    }
+
+    fn read_branch_snapshot(&self, branch: &str) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        validate_branch_name(branch)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
+        let (_sid, _loc, branches_root) = self.resolve_read_target_unlocked(&head)?;
+        read_branch_snapshot_locked(&branches_root, branch, &self.hasher)
+    }
+
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
         validate_branch_name(branch)?;
         let (_guard, head) = self.lock_and_load_head(false)?;
@@ -1131,7 +1245,7 @@ impl<H: Hasher + 'static, C: Clock + 'static> LedgerStore for FileStore<H, C> {
                 branch: branch.to_owned(),
             });
         }
-        let (state, _) = read_branch_overlay(&branch_dir, &self.hasher)?;
+        let state = read_branch_overlay(&branch_dir, &self.hasher)?;
         Ok(state)
     }
 

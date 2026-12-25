@@ -57,12 +57,57 @@ pub trait LedgerStore {
         since_seq: Option<u64>,
     ) -> Result<Vec<Event>, ArlogError>;
 
+    /// Reads recent events on `branch` along with the branch's tip `seq` atomically under a
+    /// single lock (enabling TOCTOU-free `tail --follow` cursor advancement without full scans).
+    fn read_recent_with_tip(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), ArlogError> {
+        let events = self.read_all(branch)?;
+        let tip = events.last().map_or(0, |ev| ev.seq);
+        let filtered: Vec<Event> = events
+            .into_iter()
+            .filter(|ev| since_seq.is_none_or(|min_seq| ev.seq > min_seq))
+            .collect();
+        let skip = filtered.len().saturating_sub(limit);
+        Ok((filtered.into_iter().skip(skip).collect(), tip))
+    }
+
+    /// Reads a single event by `seq` on `branch` (preferring backward-segment scanning).
+    fn read_event(&self, branch: &str, seq: u64) -> Result<Option<Event>, ArlogError> {
+        Ok(self.read_all(branch)?.into_iter().find(|ev| ev.seq == seq))
+    }
+
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError>;
 
     /// Reads the full branch event chain and fails closed if any unrecovered torn tail exists
     /// on the target branch or any ancestor branch in its fork ancestry.
     fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         self.read_all(branch)
+    }
+
+    /// Atomically reads the strict full chain (failing closed on any torn tail) and
+    /// `.arlog/machines.json` under a single shared lock.
+    /// Returns `(events, registry, hashes_already_verified)`.
+    fn read_strict_chain_for_verification(
+        &self,
+        branch: &str,
+    ) -> Result<(Vec<Event>, Option<MachineRegistry>, bool), ArlogError> {
+        Ok((self.read_all_strict(branch)?, None, false))
+    }
+
+    /// Atomically reads `(state, events)` under a single shared lock for consistent reporting.
+    /// When `state.halted` is true, returns `(state, Vec::new())`.
+    fn read_branch_snapshot(&self, branch: &str) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        let state = self.load_state(branch)?;
+        let events = if state.halted {
+            Vec::new()
+        } else {
+            self.read_all(branch)?
+        };
+        Ok((state, events))
     }
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError>;
@@ -393,12 +438,36 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for &'static T {
         (**self).read_recent(branch, limit, since_seq)
     }
 
+    fn read_recent_with_tip(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), ArlogError> {
+        (**self).read_recent_with_tip(branch, limit, since_seq)
+    }
+
+    fn read_event(&self, branch: &str, seq: u64) -> Result<Option<Event>, ArlogError> {
+        (**self).read_event(branch, seq)
+    }
+
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         (**self).read_all(branch)
     }
 
     fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         (**self).read_all_strict(branch)
+    }
+
+    fn read_strict_chain_for_verification(
+        &self,
+        branch: &str,
+    ) -> Result<(Vec<Event>, Option<MachineRegistry>, bool), ArlogError> {
+        (**self).read_strict_chain_for_verification(branch)
+    }
+
+    fn read_branch_snapshot(&self, branch: &str) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        (**self).read_branch_snapshot(branch)
     }
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
@@ -465,12 +534,36 @@ impl<T: LedgerStore + ?Sized + 'static> LedgerStore for Arc<T> {
         (**self).read_recent(branch, limit, since_seq)
     }
 
+    fn read_recent_with_tip(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), ArlogError> {
+        (**self).read_recent_with_tip(branch, limit, since_seq)
+    }
+
+    fn read_event(&self, branch: &str, seq: u64) -> Result<Option<Event>, ArlogError> {
+        (**self).read_event(branch, seq)
+    }
+
     fn read_all(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         (**self).read_all(branch)
     }
 
     fn read_all_strict(&self, branch: &str) -> Result<Vec<Event>, ArlogError> {
         (**self).read_all_strict(branch)
+    }
+
+    fn read_strict_chain_for_verification(
+        &self,
+        branch: &str,
+    ) -> Result<(Vec<Event>, Option<MachineRegistry>, bool), ArlogError> {
+        (**self).read_strict_chain_for_verification(branch)
+    }
+
+    fn read_branch_snapshot(&self, branch: &str) -> Result<(SessionState, Vec<Event>), ArlogError> {
+        (**self).read_branch_snapshot(branch)
     }
 
     fn load_state(&self, branch: &str) -> Result<SessionState, ArlogError> {

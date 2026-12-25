@@ -293,11 +293,14 @@ fn o5_strict_halt_on_mid_log_corruption_and_hash_tamper() {
     let next_err = append_intent(&store_a, DEFAULT_BRANCH, "five").expect_err("must stay halted");
     assert!(matches!(next_err, ArlogError::BranchHalted { .. }));
 
-    // Subcase B: 1-byte payload tamper triggers HashChainMismatch + strict halt
+    // Subcase B: 1-byte payload tamper triggers HashChainMismatch.
+    // - Already-checkpointed in-place same-length tampering is caught by strict full-chain verify.
+    // - Delta / uncheckpointed tampering (or fallback scan) triggers HashChainMismatch + strict halt on write.
     let tmp_b = TempDir::new().expect("tempdir b");
     let store_b = make_store(tmp_b.path());
     store_b.init().expect("init b");
     append_intent(&store_b, DEFAULT_BRANCH, "alpha").expect("ev 1");
+    let state_at_1 = store_b.load_state(DEFAULT_BRANCH).expect("state at 1");
     append_intent(&store_b, DEFAULT_BRANCH, "bravo").expect("ev 2");
     append_intent(&store_b, DEFAULT_BRANCH, "charlie").expect("ev 3");
 
@@ -306,6 +309,24 @@ fn o5_strict_halt_on_mid_log_corruption_and_hash_tamper() {
         .expect("read seg b")
         .replacen("bravo", "BRAVO", 1);
     fs::write(&seg_b, tampered).expect("write tampered seg b");
+
+    // Full-chain verification always catches historical in-place same-length tamper.
+    let verify_err = store_b
+        .read_all_strict(DEFAULT_BRANCH)
+        .expect_err("strict verify must catch in-place tamper");
+    assert!(matches!(
+        verify_err,
+        ArlogError::HashChainMismatch { seq: 2, .. }
+    ));
+
+    // When seq 2 is in the uncheckpointed delta tail (or state checkpoint is absent/older),
+    // write reconciliation catches HashChainMismatch and halts the branch immediately.
+    atomic_write_json(
+        &branch_dir(&store_b, DEFAULT_BRANCH).join(STATE_FILE_NAME),
+        &state_at_1,
+        "revert state before tampered delta",
+    )
+    .expect("revert state");
 
     let hash_err = append_intent(&store_b, DEFAULT_BRANCH, "delta").expect_err("hash mismatch");
     assert!(matches!(

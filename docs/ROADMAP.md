@@ -13,7 +13,7 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 | :--- | :--- | :--- | :--- |
 | **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Done** |
 | **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | **Done (Pending Native Win11 Tag Smoke)** |
-| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | Planned |
+| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | In Progress (Slice 44 Done) |
 
 ---
 
@@ -66,12 +66,12 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 
 ## Phase 3 — `v2.5.0`: Core Scaling & Architecture Consolidation
 
-### Slice 44 — Incremental Filestore & Single-Pass Verification (`P1/P2`)
-- [ ] Verified tip checkpointing so normal appends (`with_write_tx`) and `load_state` verify only delta tail bytes (eliminating `O(N^2)` append scaling), reserving full-chain verification for `verify`, `unhalt`, and anomaly recovery.
-- [ ] Remove `2x` `Event` heap cloning in `read_full_chain` (`recovery.rs`).
-- [ ] Combine `verify_chain` + `verify_attestations` into a single ledger read pass.
-- [ ] Backward-segment scanning for `read_recent` and `read_event(seq)`.
-- [ ] Single-lock snapshot for `render_markdown_report`, skip `read_full_chain` on `session new` when `!carry_open`, and remove double config parsing in `lock_and_load_workspace`.
+### Slice 44 — Incremental Filestore & Single-Pass Verification (`P1/P2`) — **Done (Red-Team Hardened)**
+- [x] Verified tip checkpointing (`TipCheckpoint` in `SessionState` / `state.json`) so normal appends (`with_write_tx`) and `load_state` verify only delta tail bytes with O(1) newline boundary check & automatic full-scan fallback (eliminating `O(N^2)` append scaling), reserving full-chain verification for `verify`, `unhalt`, `audit`, `sync`, and anomaly recovery.
+- [x] Remove `2x` `Event` heap cloning in `read_full_chain` (`recovery.rs`) with zero-copy single-branch fast path and lightweight `(seq, hash)` fork anchor index.
+- [x] Combine `verify_chain` + `verify_attestations` into a single locked, single-read, single-hash pass (`QueryService::verify_branch_full` + `FileStore::read_strict_chain_for_verification`) across CLI `arlog verify` and MCP `arlog_verify_chain`.
+- [x] Backward-segment scanning (`filestore/backward.rs`) for `read_recent`, `read_recent_with_tip`, `read_event(seq)`, `FileWriteTx::read_event`/`create_fork`, `get_event`, `get_proof_detail`, and empty-filter `get_filtered_events_with_tip`.
+- [x] Single-lock snapshot (`read_branch_snapshot`) for `render_markdown_report`, skip `read_full_chain` on `session new` when `!carry_open`, and eliminate unused/duplicate config parsing in `FileStore` (`lock_and_load_workspace` raw-byte check + `lock_and_load_head` on non-config callers).
 
 ### Slice 45 — Cross-Platform Portability & Modularity Refactor (`P2`)
 - [ ] Consolidate 4× hardcoded `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` helpers onto a shared `rustix`-based Unix secure-file module (fixing BSD & non-`x86_64`/`aarch64` Linux).

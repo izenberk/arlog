@@ -1058,36 +1058,27 @@ fn handle_verify_chain(
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
 
-    let verified_events = match rt.query.verify_chain(branch) {
-        Ok(n) => n,
-        Err(err) => return ToolDispatchOutcome::ToolError(err),
-    };
-    let registry = match rt.store.load_machine_registry() {
-        Ok(reg) => reg,
-        Err(err) => return ToolDispatchOutcome::ToolError(err),
-    };
-    let att = match rt.query.verify_attestations(
-        branch,
-        registry.as_ref(),
-        &crate::adapters::outbound::Ed25519SignatureVerifier,
-    ) {
-        Ok(a) => a,
+    let report = match rt
+        .query
+        .verify_branch_full(branch, &crate::adapters::outbound::Ed25519SignatureVerifier)
+    {
+        Ok(r) => r,
         Err(err) => return ToolDispatchOutcome::ToolError(err),
     };
 
-    let payload = if att.verified_signed > 0 {
+    let payload = if report.attestations.verified_signed > 0 {
         json!({
             "branch": branch,
             "verified": true,
-            "verified_events": verified_events,
-            "signed_events": att.verified_signed,
-            "legacy_events": att.unsigned_legacy,
+            "verified_events": report.verified_events,
+            "signed_events": report.attestations.verified_signed,
+            "legacy_events": report.attestations.unsigned_legacy,
         })
     } else {
         json!({
             "branch": branch,
             "verified": true,
-            "verified_events": verified_events,
+            "verified_events": report.verified_events,
         })
     };
     encode_json_result(&payload, "serialize verify chain result")

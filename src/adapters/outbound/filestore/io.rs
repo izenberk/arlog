@@ -176,11 +176,11 @@ fn is_eloop_err(err: &std::io::Error) -> bool {
     }
 }
 
-pub fn read_json_file_bounded<T: DeserializeOwned>(
+pub(crate) fn read_regular_file_bytes_bounded(
     path: &Path,
     max_bytes: u64,
     context: &'static str,
-) -> Result<T, ArlogError> {
+) -> Result<Vec<u8>, ArlogError> {
     let (file, file_len) = open_regular_file_nofollow(path, context)?;
     if file_len > max_bytes {
         return Err(ArlogError::PayloadLimitExceeded {
@@ -200,5 +200,14 @@ pub fn read_json_file_bounded<T: DeserializeOwned>(
         });
     }
 
+    Ok(bytes)
+}
+
+pub fn read_json_file_bounded<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    context: &'static str,
+) -> Result<T, ArlogError> {
+    let bytes = read_regular_file_bytes_bounded(path, max_bytes, context)?;
     serde_json::from_slice(&bytes).map_err(|source| ArlogError::Serialization { context, source })
 }

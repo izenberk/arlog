@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,14 @@ pub enum SegmentAnomaly {
 pub struct SegmentScan {
     pub events: Vec<Event>,
     pub anomaly: Option<SegmentAnomaly>,
+    pub valid_end_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppendLocation {
+    pub segment_index: u64,
+    pub end_byte_offset: u64,
+    pub path: PathBuf,
 }
 
 pub fn segment_path_for_index(branch_dir: &Path, index: u64) -> PathBuf {
@@ -76,12 +84,12 @@ pub fn list_segments(branch_dir: &Path) -> Result<Vec<(u64, PathBuf)>, ArlogErro
                 context: "stat branch segment entry",
                 source,
             })?;
-            if ftype.is_symlink() {
+            if ftype.is_symlink() || !ftype.is_file() {
                 return Err(ArlogError::CorruptLedger {
                     branch: DEFAULT_BRANCH.to_owned(),
                     seq: None,
                     reason: format!(
-                        "symlink detected at ledger segment `{}`",
+                        "symlink or non-regular file detected at ledger segment `{}`",
                         entry.path().display()
                     ),
                 });
@@ -94,11 +102,52 @@ pub fn list_segments(branch_dir: &Path) -> Result<Vec<(u64, PathBuf)>, ArlogErro
 }
 
 pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, ArlogError> {
+    scan_segment_from_offset(path, 0, is_last_segment)
+}
+
+pub fn scan_segment_from_offset(
+    path: &Path,
+    start_offset: u64,
+    is_last_segment: bool,
+) -> Result<SegmentScan, ArlogError> {
     let (file, file_len) = open_regular_file_nofollow(path, "open ledger segment")?;
+    scan_segment_from_opened_file(file, file_len, path, start_offset, is_last_segment)
+}
+
+pub(crate) fn scan_segment_from_opened_file(
+    mut file: File,
+    file_len: u64,
+    path: &Path,
+    start_offset: u64,
+    is_last_segment: bool,
+) -> Result<SegmentScan, ArlogError> {
+    if start_offset > file_len {
+        return Err(ArlogError::CorruptLedger {
+            branch: DEFAULT_BRANCH.to_owned(),
+            seq: None,
+            reason: format!(
+                "segment start offset {start_offset} exceeds segment length {file_len}"
+            ),
+        });
+    }
+    if start_offset == file_len {
+        return Ok(SegmentScan {
+            events: Vec::new(),
+            anomaly: None,
+            valid_end_offset: file_len,
+        });
+    }
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(|source| ArlogError::Io {
+                context: "seek ledger segment to checkpoint offset",
+                source,
+            })?;
+    }
 
     let mut reader = BufReader::new(file);
     let mut events = Vec::new();
-    let mut offset: u64 = 0;
+    let mut offset: u64 = start_offset;
     let mut line_buf = Vec::new();
 
     while offset < file_len {
@@ -127,6 +176,7 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
                         valid_prefix_bytes: offset,
                         tail_len_bytes: file_len.saturating_sub(offset),
                     })),
+                    valid_end_offset: offset,
                 });
             }
             return Ok(SegmentScan {
@@ -135,6 +185,7 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
                     byte_offset: offset,
                     reason: "unterminated or oversized (>64 KB) line in middle of log".to_owned(),
                 }),
+                valid_end_offset: offset,
             });
         }
 
@@ -165,6 +216,7 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
                             valid_prefix_bytes: offset,
                             tail_len_bytes: bytes_read,
                         })),
+                        valid_end_offset: offset,
                     });
                 }
                 return Ok(SegmentScan {
@@ -173,6 +225,7 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
                         byte_offset: offset,
                         reason,
                     }),
+                    valid_end_offset: offset,
                 });
             }
         }
@@ -181,6 +234,7 @@ pub fn scan_segment(path: &Path, is_last_segment: bool) -> Result<SegmentScan, A
     Ok(SegmentScan {
         events,
         anomaly: None,
+        valid_end_offset: offset,
     })
 }
 
@@ -219,7 +273,7 @@ pub fn append_line_with_rotation(
     branch_dir: &Path,
     line_bytes: &[u8],
     rotation_bytes: u64,
-) -> Result<PathBuf, ArlogError> {
+) -> Result<AppendLocation, ArlogError> {
     validate_serialized_event_size(line_bytes)?;
     if line_bytes.contains(&b'\n') || line_bytes.contains(&b'\r') {
         return Err(ArlogError::InvalidInput {
@@ -236,9 +290,10 @@ pub fn append_line_with_rotation(
 
     let current_size = fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
     let record_len = (line_bytes.len() as u64).saturating_add(1);
-    let target_path =
+    let (target_index, target_path) =
         if current_size > 0 && current_size.saturating_add(record_len) > rotation_bytes {
-            let next_path = segment_path_for_index(branch_dir, active_idx.saturating_add(1));
+            let next_idx = active_idx.saturating_add(1);
+            let next_path = segment_path_for_index(branch_dir, next_idx);
             let created = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -252,9 +307,9 @@ pub fn append_line_with_rotation(
                 source,
             })?;
             sync_dir(branch_dir)?;
-            next_path
+            (next_idx, next_path)
         } else {
-            active_path
+            (active_idx, active_path)
         };
 
     let created_new = !target_path.exists();
@@ -279,7 +334,18 @@ pub fn append_line_with_rotation(
     if created_new {
         sync_dir(branch_dir)?;
     }
-    Ok(target_path)
+    let end_byte_offset = file
+        .metadata()
+        .map_err(|source| ArlogError::Io {
+            context: "stat appended ledger segment",
+            source,
+        })?
+        .len();
+    Ok(AppendLocation {
+        segment_index: target_index,
+        end_byte_offset,
+        path: target_path,
+    })
 }
 
 pub fn quarantine_and_truncate_tail(

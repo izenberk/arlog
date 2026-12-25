@@ -48,6 +48,14 @@ const FORBIDDEN_SHELL_WRAPPERS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipCheckpoint {
+    pub segment_index: u64,
+    pub byte_offset: u64,
+    pub tip_seq: u64,
+    pub tip_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub schema_version: u16,
     pub session_id: String,
@@ -59,6 +67,8 @@ pub struct SessionState {
     pub anchor_hash: String,
     pub last_seq: u64,
     pub last_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_checkpoint: Option<TipCheckpoint>,
     pub current_goal: Option<String>,
     pub tasks: BTreeMap<String, TaskRecord>,
     pub pending_gates: BTreeMap<String, PendingHumanGate>,
@@ -88,6 +98,7 @@ impl SessionState {
             anchor_hash: GENESIS_HASH.to_owned(),
             last_seq: 0,
             last_hash: GENESIS_HASH.to_owned(),
+            tip_checkpoint: None,
             current_goal: None,
             tasks: BTreeMap::new(),
             pending_gates: BTreeMap::new(),
@@ -135,6 +146,7 @@ impl SessionState {
             anchor_hash: meta.anchor_hash.clone(),
             last_seq: fork_seq,
             last_hash: meta.anchor_hash.clone(),
+            tip_checkpoint: None,
             current_goal: base_state.current_goal.clone(),
             tasks: base_state.tasks.clone(),
             pending_gates: base_state.pending_gates.clone(),
@@ -355,10 +367,10 @@ impl BranchMeta {
                         reason: "branch cannot be its own parent",
                     });
                 }
-                if f_seq == 0 {
+                if f_seq == 0 || f_seq == u64::MAX {
                     return Err(ArlogError::InvalidInput {
                         field: "fork_seq",
-                        reason: "must be >= 1 when parent_branch is set",
+                        reason: "must be between 1 and u64::MAX - 1 when parent_branch is set",
                     });
                 }
             }
@@ -386,7 +398,14 @@ impl BranchMeta {
                         reason: "relocated_from_branch must differ from branch",
                     });
                 }
-                let min_through = self.fork_seq.unwrap_or(0).saturating_add(1);
+                let min_through =
+                    self.fork_seq
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or(ArlogError::InvalidInput {
+                            field: "fork_seq",
+                            reason: "fork_seq overflow while validating relocated_through_seq",
+                        })?;
                 if through < min_through {
                     return Err(ArlogError::InvalidInput {
                         field: "relocated_through_seq",

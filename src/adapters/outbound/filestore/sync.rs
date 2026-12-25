@@ -19,8 +19,8 @@ use crate::adapters::outbound::filestore::{
 use crate::core::domain::{
     BranchMeta, LocalBranchState, LocalWorkspaceSnapshot, MAX_SYNC_BRANCHES_PER_SESSION,
     MAX_SYNC_SESSIONS, PlannedBranchWrite, SCHEMA_VERSION_V1, SessionState, SyncBranchSnapshot,
-    SyncBundlePayload, SyncHeadPointer, SyncPlan, SyncSessionSnapshot, validate_branch_name,
-    validate_serialized_event_size, validate_session_id,
+    SyncBundlePayload, SyncHeadPointer, SyncPlan, SyncSessionSnapshot, TipCheckpoint,
+    validate_branch_name, validate_serialized_event_size, validate_session_id,
 };
 use crate::core::ports::{Clock, Hasher, SignatureVerifier};
 use crate::core::services::verify_event_attestations;
@@ -205,7 +205,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             let _ = verify_event_attestations(bname, full_chain, Some(machines), sig_verifier)?;
             Ok(())
         };
-        let (_guard, head, _config) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
         let payload = self.export_sync_payload_locked(&head, Some(&verify_cb))?;
         let post = post_lock_fn(&self.arlog_dir)?;
         Ok((payload, post))
@@ -223,7 +223,7 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             ) -> Result<(), ArlogError>
             + ?Sized,
     {
-        let (_guard, head, _config) = self.lock_and_load_workspace(false)?;
+        let (_guard, head) = self.lock_and_load_head(false)?;
         self.export_sync_payload_locked(&head, attestation_check)
     }
 
@@ -745,12 +745,22 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
                 orig_segments,
                 orig_state_bytes,
             });
+            let mut last_loc = None;
             for line in &lines {
-                append_line_with_rotation(&bdir, line, log_rotation_bytes)?;
+                last_loc = Some(append_line_with_rotation(&bdir, line, log_rotation_bytes)?);
+            }
+            let mut persisted_state = rebuilt_state.clone();
+            if let Some(loc) = last_loc {
+                persisted_state.tip_checkpoint = Some(TipCheckpoint {
+                    segment_index: loc.segment_index,
+                    byte_offset: loc.end_byte_offset,
+                    tip_seq: persisted_state.last_seq,
+                    tip_hash: persisted_state.last_hash.clone(),
+                });
             }
             atomic_write_json(
                 &bdir.join(STATE_FILE_NAME),
-                rebuilt_state,
+                &persisted_state,
                 "commit fast-forwarded branch state",
             )?;
         }
@@ -804,16 +814,34 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
             context: "sync staged events.jsonl",
             source,
         })?;
+        let mut tip_checkpoint = TipCheckpoint {
+            segment_index: 1,
+            byte_offset: 0,
+            tip_seq: bw.meta.fork_seq.unwrap_or(0),
+            tip_hash: bw.meta.anchor_hash.clone(),
+        };
         for ev in &bw.local_events {
             let line = serde_json::to_vec(ev).map_err(|source| ArlogError::Serialization {
                 context: "serialize staged sync event",
                 source,
             })?;
-            append_line_with_rotation(stage_dir, &line, log_rotation_bytes)?;
+            let loc = append_line_with_rotation(stage_dir, &line, log_rotation_bytes)?;
+            tip_checkpoint = TipCheckpoint {
+                segment_index: loc.segment_index,
+                byte_offset: loc.end_byte_offset,
+                tip_seq: ev.seq,
+                tip_hash: ev.hash.clone(),
+            };
+        }
+        let mut persisted_state = bw.rebuilt_state.clone();
+        if persisted_state.last_seq == tip_checkpoint.tip_seq
+            && persisted_state.last_hash == tip_checkpoint.tip_hash
+        {
+            persisted_state.tip_checkpoint = Some(tip_checkpoint);
         }
         atomic_write_json(
             &stage_dir.join(STATE_FILE_NAME),
-            &bw.rebuilt_state,
+            &persisted_state,
             "write staged branch state",
         )?;
         sync_dir(stage_dir)?;
