@@ -2,6 +2,15 @@
 
 All notable releases of `arlog` are summarized below. Full architecture decisions live in [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) and [`docs/adr/`](docs/adr/).
 
+## `v2.4.0` — 2026-12-25
+
+**Operator Ergonomics, Historical Inspection, Policy/Suite CLI & Windows Distribution**
+
+- **Historical Session & Branch Lifecycle (Slice 40):** Added `arlog session list`, read-only `--session <ID>` inspection across live and archived sessions, `arlog branch list` CLI parity with MCP `arlog_get_branch_state`, and atomic `arlog session archive` / `prune` lifecycle management ahead of the `MAX_SYNC_SESSIONS` (1,024) sync cap.
+- **CLI Audit & Proof Drill-Down Parity (Slice 41):** Added `arlog audit` (33-rule audit engine with `--format text|json`, `--fail-on <critical|high|medium|low>`, CI exit codes `0/1/2/3`, and `--session <ID>` ledger-only mode), `arlog show <seq>`, `arlog proof-detail <seq>`, and MCP `arlog_get_recent_events` `EventFilter` (`types`, `task`, `actor`, `stage`) + single-snapshot `scanned_tip_seq` parity.
+- **Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (Slice 42):** Added Tier-2 `arlog suite` (`list`, `show`, `add`, `remove`) and expanded `arlog policy` (`show`, `set`, `env`, `denied-args`, `watched-paths`) under exclusive lock + pre-parse seal check + rollback + auto-seal; expanded `arlog init --preset` to 8 presets (`rust`, `node`, `pnpm`, `yarn`, `bun`, `go`, `python`, `python-uv`) with lockfile hints; wired cooperative `SIGINT`/`SIGTERM` & `Ctrl-C`/`Ctrl-Break` shutdown (`ctrlc`) into `serve run`, `sync watch`, and `tail --follow`; added bounded `digest_truncated` reason/path diagnostics, opt-in clean-tree `allow_cross_task_proof_reuse`, and verifiable Tier-2 `--waive-proof --waiver-kind non-code` waivers.
+- **Windows Release Packaging, `install.ps1` & Cross-Platform `arlog update` (Slice 43):** Added `x86_64-pc-windows-msvc` `.zip` builds (`arlog.exe`, `README.md`, `LICENSE`) and consistent `LICENSE` bundling to GitHub Releases; added non-admin `install.ps1` installer (`%LOCALAPPDATA%\arlog\bin`, TLS 1.2+, `Get-FileHash`, bounded `ZipFile` extraction, opt-in `-AddToPath`); amended `ADR-0004` to perform streaming in-process SHA-256 (`sha2`, zero new transitive crates) across all OSes, System32-preferred `curl.exe`/`tar.exe` on Windows, and synchronous rename-aside `arlog.exe` -> `arlog.exe.old` swap with automatic rollback and next-run cleanup.
+
 ## `v2.3.3` — 2026-12-24
 
 **Core/MCP Integrity Bugfixes, Seal/Lock Hardening & Multi-OS CI**

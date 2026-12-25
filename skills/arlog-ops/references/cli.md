@@ -1,4 +1,4 @@
-# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.3)
+# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.4)
 
 Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 `arlog skill print --cli-ref`.
@@ -90,7 +90,7 @@ tools for those.
 - `arlog skill install (--dir <PATH> | --project | --claude | --codex | --gemini) [--force]`
   - Atomically installs both `arlog-ops/SKILL.md` and `arlog-ops/references/cli.md` with symlink rejection.
 - `arlog update [--version <TAG>] [--check] [--force] [--install-dir <DIR>]`
-  - Checksum-verified CLI self-update (rejects `--workspace`/`--branch`/`--tz`).
+  - Cross-platform (Linux/macOS/Windows) SHA-256 verified CLI self-update (rejects `--workspace`/`--branch`/`--session`/`--tz`).
 
 ## Cross-Machine Identity, Keys & E2EE Sync (Tier-2 `HumanCli` Only)
 

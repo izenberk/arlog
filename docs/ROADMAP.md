@@ -12,7 +12,7 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 | Release | Theme | Slices | Status |
 | :--- | :--- | :--- | :--- |
 | **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Done** |
-| **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | Planned |
+| **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | **Done (Pending Native Win11 Tag Smoke)** |
 | **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | Planned |
 
 ---
@@ -56,11 +56,11 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] Wire cooperative `SIGINT`/`SIGTERM` (Unix) & `Ctrl-C`/`Ctrl-Break` (Windows) shutdown via `ctrlc` into `arlog serve run`, `arlog sync watch`, and `arlog tail --follow` (preserving connection drain and `Zeroizing` drop guards).
 - [x] Dogfood follow-ups: bounded additive `digest_truncated` reason/path diagnostics, opt-in clean-tree cross-task proof reuse (`allow_cross_task_proof_reuse`), and verifiable Tier-2 non-code proof waivers (`--waive-proof --waiver-kind non-code`).
 
-### Slice 43 — Windows Release Packaging & Cross-Platform `arlog update` (`P1`)
-- [ ] Add `x86_64-pc-windows-msvc` `.zip` build & checksum artifacts to `.github/workflows/release.yml`.
-- [ ] Add PowerShell installer (`install.ps1`).
-- [ ] Amend `ADR-0004` and extend `arlog update` for Windows (`arlog.exe` safe swap, `.zip` extraction, SHA-256 verification).
-- [ ] Complete native Windows 11 smoke test (`westride-learn` live `npm test` proof + `v2_3_2_windows_node_hardening`).
+### Slice 43 — Windows Release Packaging & Cross-Platform `arlog update` (`P1`) — **Done (Red-Team Hardened)**
+- [x] Add `x86_64-pc-windows-msvc` `.zip` build (`arlog.exe`, `README.md`, `LICENSE`) & normalized LF checksum artifacts to `.github/workflows/release.yml` (plus `LICENSE` in all Unix `.tar.gz` archives).
+- [x] Add standalone PowerShell installer (`install.ps1` — `%LOCALAPPDATA%\arlog\bin`, TLS 1.2+, `Get-FileHash`, bounded `ZipFile` extraction, opt-in `-AddToPath`).
+- [x] Amend `ADR-0004` and extend `arlog update` for Windows (streaming in-process `sha2` SHA-256 across all OSes, System32-preferred `curl.exe`/`tar.exe`, `NUL` sink, `.exe` staging, synchronous rename-aside `arlog.exe.old` swap + rollback) and bump `v2.4.0` release docs.
+- [ ] Operator pre-tag gate: run native Windows 11 smoke test (`westride-learn` live `npm test` proof + `cargo test --test v2_3_2_windows_node_hardening`).
 
 ---
 

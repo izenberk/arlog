@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "arlog"
-version = "2.3.3"
+version = "2.4.0"
 dependencies = [
  "argon2",
  "base64",
@@ -101,6 +101,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "time",

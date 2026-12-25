@@ -937,8 +937,9 @@ fn o5_ci_packaging_docs_and_embedded_caps() {
     assert!(release_yml.contains("cargo test --all-targets --locked"));
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let expected_version = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
     for needle in [
-        "version = \"2.3.3\"",
+        expected_version.as_str(),
         "rust-version = \"1.88\"",
         "license = \"MIT\"",
         "repository = \"https://github.com/izenberk/arlog\"",

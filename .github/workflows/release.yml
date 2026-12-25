@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v1.0.0)"
+        description: "Existing git tag to build and publish (e.g. v2.4.0)"
         required: true
         type: string
 
@@ -51,15 +51,23 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             musl: true
+            windows: false
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             musl: true
+            windows: false
           - target: aarch64-apple-darwin
             os: macos-15
             musl: false
+            windows: false
           - target: x86_64-apple-darwin
             os: macos-15
             musl: false
+            windows: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            musl: false
+            windows: true
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -86,16 +94,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package archive & checksum
+      - name: Package archive & checksum (Unix)
+        if: ${{ !matrix.windows }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/pkg
           cp "target/${{ matrix.target }}/release/arlog" dist/pkg/arlog
           cp README.md dist/pkg/README.md
+          cp LICENSE dist/pkg/LICENSE
           chmod 755 dist/pkg/arlog
           archive="arlog-${{ matrix.target }}.tar.gz"
-          tar -C dist/pkg -czf "dist/${archive}" arlog README.md
+          tar -C dist/pkg -czf "dist/${archive}" arlog README.md LICENSE
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${archive}" > "${archive}.sha256"
@@ -103,13 +113,45 @@ jobs:
             shasum -a 256 "${archive}" > "${archive}.sha256"
           fi
 
-      - name: Upload build artifact
+      - name: Package archive & checksum (Windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path dist/pkg -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/arlog.exe" "dist/pkg/arlog.exe"
+          Copy-Item "README.md" "dist/pkg/README.md"
+          Copy-Item "LICENSE" "dist/pkg/LICENSE"
+          $archive = "arlog-${{ matrix.target }}.zip"
+          $archivePath = "dist/$archive"
+          Compress-Archive -Path "dist/pkg/arlog.exe", "dist/pkg/README.md", "dist/pkg/LICENSE" -DestinationPath $archivePath -Force
+          New-Item -ItemType Directory -Path dist/smoke -Force | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $archivePath -C dist/smoke arlog.exe
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe smoke extraction failed with exit code $LASTEXITCODE" }
+          & "dist/smoke/arlog.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "extracted arlog.exe --version failed with exit code $LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $archive`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").ProviderPath "$archive.sha256"), $line, $utf8NoBom)
+
+      - name: Upload build artifact (Unix)
+        if: ${{ !matrix.windows }}
         uses: actions/upload-artifact@v6
         with:
           name: arlog-${{ matrix.target }}
           path: |
             dist/arlog-${{ matrix.target }}.tar.gz
             dist/arlog-${{ matrix.target }}.tar.gz.sha256
+
+      - name: Upload build artifact (Windows)
+        if: ${{ matrix.windows }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: arlog-${{ matrix.target }}
+          path: |
+            dist/arlog-${{ matrix.target }}.zip
+            dist/arlog-${{ matrix.target }}.zip.sha256
 
   release:
     name: Publish GitHub Release
@@ -139,4 +181,5 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/arlog-*.tar.gz
+            release-assets/arlog-*.zip
             release-assets/SHA256SUMS.txt

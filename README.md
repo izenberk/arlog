@@ -8,13 +8,13 @@
 
 ## Core Capabilities
 
-- **Tamper-Evident Local Execution Ledger:** Append-only BLAKE3 hash chain + per-machine Ed25519 event signing, single-writer task claims (`actor@machine`), and full backward compatibility across `v1.0–v2.3` ledgers.
+- **Tamper-Evident Local Execution Ledger:** Append-only BLAKE3 hash chain + per-machine Ed25519 event signing, single-writer task claims (`actor@machine`), historical session archive/prune (`--session <ID>`), and full backward compatibility across `v1.0–v2.4` ledgers.
 - **OS-Verified Zero-Shell Proofs & Hardened Policies:** Deny-by-default allowlist (zero shell wrappers), scrubbed proof environments (`proof_env`), required completion suites (`required_completion_suite`), stale-proof/drift guards, out-of-workspace Tier-2 Policy Seals (`arlog policy seal`), and prompt-injection defense.
 - **Offline MCP & Independent Auditing:** Daemonless stdio JSON-RPC 2.0 MCP server (`arlog mcp`, 100% local/offline) plus strictly read-only audit mode (`arlog mcp --read-only`) with severity-ranked `arlog_get_audit_digest`.
 - **Cross-Machine E2EE Sync:** Zero-knowledge live relay (`arlog serve` + `arlog sync watch`), daemonless Git orphan refs (`refs/arlog/*`), or air-gapped encrypted bundles (`ARLOGBN2`) with immutable auto-fork reconciliation and remembered default remotes.
 - **Pure-Rust Single Binary:** Zero async runtime (`tokio`), zero OpenSSL, `#![forbid(unsafe_code)]`, `panic = "unwind"` + `zeroize`, and a bundled `arlog-ops` agent skill.
 
-> See [`CHANGELOG.md`](CHANGELOG.md) for release-by-release updates (latest: **`v2.3.2`**).
+> See [`CHANGELOG.md`](CHANGELOG.md) for release-by-release updates (latest: **`v2.4.0`**).
 
 ---
 
@@ -32,14 +32,24 @@ curl -fsSL https://raw.githubusercontent.com/izenberk/arlog/main/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # or ~/.zshrc
   ```
-- Optional overrides: `ARLOG_VERSION=v2.3.2` and `ARLOG_INSTALL_DIR=/usr/local/bin`.
-- Upgrade anytime with `arlog update` (`arlog update --check` to preview).
+- Optional overrides: `ARLOG_VERSION=v2.4.0` and `ARLOG_INSTALL_DIR=/usr/local/bin`.
+- Upgrade anytime on Linux, macOS, or Windows with `arlog update` (`arlog update --check` to preview).
+
+### Pre-Built Binary (Windows `x86_64`, no Rust required)
+
+```powershell
+irm https://raw.githubusercontent.com/izenberk/arlog/main/install.ps1 | iex
+```
+
+- Verifies `arlog-x86_64-pc-windows-msvc.zip` against `SHA256SUMS.txt` over TLS 1.2+ HTTPS, validates `arlog.exe --version`, and installs to `%LOCALAPPDATA%\arlog\bin\arlog.exe`.
+- User `PATH` is **not** modified by default—follow the printed command or run with `-AddToPath` (`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/izenberk/arlog/main/install.ps1))) -AddToPath`).
+- Optional overrides: `-Version v2.4.0` (`ARLOG_VERSION`) and `-InstallDir C:\path\to\bin` (`ARLOG_INSTALL_DIR`).
 
 ### Via Cargo (Rust 1.88+, Edition 2024)
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v2.3.2
+cargo install --git https://github.com/izenberk/arlog --tag v2.4.0
 
 # Or build from a local clone
 cargo build --release --locked
@@ -67,7 +77,7 @@ Pass `--force` to refresh existing regular files (symlinks are always rejected).
 
 ```bash
 cd /path/to/your/project
-arlog init --preset rust        # Opt-in preset (rust | node | go | python); auto-seals .arlog/config.json
+arlog init --preset rust        # Opt-in preset (rust | node | pnpm | yarn | bun | go | python | python-uv); auto-seals .arlog/config.json
 arlog goal "Implement retry backoff and prove with unit tests"
 arlog status                    # Inspect the Human Control Dashboard
 ```
@@ -87,7 +97,7 @@ arlog status                    # Inspect the Human Control Dashboard
 | [**MCP Integration & Security Policy**](docs/guides/mcp-and-security.md) | `.mcp.json` setup, all 11 MCP tools, `--read-only` audit mode, `.arlog/config.json` (`allowlist`, `proof_env`, `required_completion_suite`), and out-of-workspace Tier-2 Policy Seal |
 | [**Cross-Machine E2EE Sync**](docs/guides/cross-machine-sync.md) | 3-party zero-knowledge model, live relay (`arlog serve` + `systemd` + UFW + `sync watch`), Git orphan refs (`refs/arlog/*`), offline bundles, remote precedence, and Git → Relay migration |
 | [**CLI Reference & Storage Layout**](docs/guides/cli-reference.md) | Global flags (`--workspace`, `--branch`, `--tz`), full Tier-2 CLI command reference, exit codes (`0/1/2/3`), and workstation/relay/workspace directory layout |
-| [**Changelog**](CHANGELOG.md) | Release history (`v1.0.0` – `v2.3.2`) |
+| [**Changelog**](CHANGELOG.md) | Release history (`v1.0.0` – `v2.4.0`) |
 
 ### Architecture & Design Docs
 
