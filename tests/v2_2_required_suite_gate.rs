@@ -734,6 +734,8 @@ fn redteam_h1_h2_m2_audit_attestation_revoked_waiver_mutated_proof_and_since_seq
                 untracked_policy: UntrackedPolicy::IncludeContent,
                 digest_truncated: false,
                 mutated_during_proof: true,
+                truncation_reasons: Vec::new(),
+                truncated_paths: Vec::new(),
             }),
             env_fingerprint: None,
             env_scrubbed: Some(true),

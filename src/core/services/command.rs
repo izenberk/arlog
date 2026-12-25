@@ -8,8 +8,8 @@ use crate::core::domain::{
     MAX_PROOF_TIMEOUT_SECS, MAX_RECLAIM_REASON_BYTES, MachineRegistry, ProofStage,
     ProofSuiteRunResult, ProofSuiteStep, RequiredCompletionSuite, SCHEMA_VERSION_V1, SaeDecision,
     SecurityViolation, SessionState, TaskClaimAction, TaskStatus, VERIFIER_ACTOR,
-    canonical_proof_cmd_bytes, evaluate_required_suite_coverage, validate_actor_input,
-    validate_branch_name, validate_identifier, validate_model_id,
+    canonical_proof_cmd_bytes, evaluate_required_suite_coverage, format_truncation_diagnostics,
+    validate_actor_input, validate_branch_name, validate_identifier, validate_model_id,
 };
 use crate::core::ports::{
     Clock, CommandPort, EnvironmentProvider, EventSigner, Hasher, LedgerStore, LedgerWriteTx,
@@ -48,6 +48,7 @@ pub struct CommandService<
     sig_verifier: SV,
     require_local_env_proof: bool,
     require_git_binding: bool,
+    allow_cross_task_proof_reuse: bool,
     required_completion_suite: Option<RequiredCompletionSuite>,
 }
 
@@ -194,6 +195,7 @@ where
             sig_verifier,
             require_local_env_proof,
             require_git_binding: false,
+            allow_cross_task_proof_reuse: false,
             required_completion_suite: None,
         }
     }
@@ -208,6 +210,11 @@ where
 
     pub fn with_require_git_binding(mut self, require: bool) -> Self {
         self.require_git_binding = require;
+        self
+    }
+
+    pub fn with_allow_cross_task_proof_reuse(mut self, allow: bool) -> Self {
+        self.allow_cross_task_proof_reuse = allow;
         self
     }
 
@@ -823,6 +830,7 @@ where
                     local_machine_id: self.signer.machine_id(),
                     require_local_env_proof: self.require_local_env_proof,
                     require_git_binding: self.require_git_binding,
+                    allow_cross_task_proof_reuse: self.allow_cross_task_proof_reuse,
                     hasher: &self.hasher,
                     sig_verifier: &self.sig_verifier,
                     registry: registry.as_ref(),
@@ -1149,6 +1157,12 @@ where
                 reason: "must not be empty",
             });
         }
+        if dec.waiver_kind.is_some() && !dec.is_proof_waiver {
+            return Err(ArlogError::InvalidInput {
+                field: "waiver_kind",
+                reason: "waiver_kind requires is_proof_waiver to be true",
+            });
+        }
         if dec.is_proof_waiver && dec.task.is_none() {
             return Err(ArlogError::InvalidInput {
                 field: "task",
@@ -1302,6 +1316,7 @@ where
                 session_id: tx.session_id().to_owned(),
                 supersedes_seq: dec.supersedes_seq,
                 is_proof_waiver: dec.is_proof_waiver,
+                waiver_kind: dec.waiver_kind,
             };
             self.sign_and_persist(
                 tx,
@@ -1521,6 +1536,7 @@ where
                 session_id: tx.session_id().to_owned(),
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             };
             self.sign_and_persist(tx, &mut rebuilt_state, actor, None, detail, "unhalt_branch")
         })
@@ -1996,6 +2012,8 @@ fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> Git
             working_tree_digest,
             untracked_policy,
             digest_truncated,
+            truncation_reasons,
+            truncated_paths,
             ..
         } => GitStateBinding::Git {
             head_sha,
@@ -2004,6 +2022,8 @@ fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> Git
             untracked_policy,
             digest_truncated,
             mutated_during_proof: true,
+            truncation_reasons,
+            truncated_paths,
         },
         GitStateBinding::NotAGitRepo => match pre {
             GitStateBinding::Git {
@@ -2012,6 +2032,8 @@ fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> Git
                 working_tree_digest,
                 untracked_policy,
                 digest_truncated,
+                truncation_reasons,
+                truncated_paths,
                 ..
             } => GitStateBinding::Git {
                 head_sha,
@@ -2020,6 +2042,8 @@ fn reconcile_proof_git_state(pre: GitStateBinding, post: GitStateBinding) -> Git
                 untracked_policy,
                 digest_truncated,
                 mutated_during_proof: true,
+                truncation_reasons,
+                truncated_paths,
             },
             GitStateBinding::NotAGitRepo => GitStateBinding::NotAGitRepo,
         },
@@ -2090,26 +2114,48 @@ fn validate_proof_git_freshness(
         (
             GitStateBinding::Git {
                 digest_truncated: true,
+                truncation_reasons,
+                truncated_paths,
                 ..
             },
             _,
-        ) => Err(ArlogError::StaleProof {
-            task: task.to_owned(),
-            proof_seq,
-            reason: "proof working-tree digest was truncated; cannot verify freshness".to_owned(),
-        }),
+        ) => {
+            let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+            let reason = if diag.is_empty() {
+                "proof working-tree digest was truncated; cannot verify freshness".to_owned()
+            } else {
+                format!("proof working-tree digest was truncated ({diag}); cannot verify freshness")
+            };
+            Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason,
+            })
+        }
         (
             _,
             GitStateBinding::Git {
                 digest_truncated: true,
+                truncation_reasons,
+                truncated_paths,
                 ..
             },
-        ) => Err(ArlogError::StaleProof {
-            task: task.to_owned(),
-            proof_seq,
-            reason: "current workspace working-tree digest is truncated; cannot verify freshness"
-                .to_owned(),
-        }),
+        ) => {
+            let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+            let reason = if diag.is_empty() {
+                "current workspace working-tree digest is truncated; cannot verify freshness"
+                    .to_owned()
+            } else {
+                format!(
+                    "current workspace working-tree digest is truncated ({diag}); cannot verify freshness"
+                )
+            };
+            Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason,
+            })
+        }
         (
             GitStateBinding::Git {
                 head_sha: proof_head,
@@ -2162,10 +2208,94 @@ struct CompletionCheckContext<'a, H, SV> {
     local_machine_id: Option<&'a str>,
     require_local_env_proof: bool,
     require_git_binding: bool,
+    allow_cross_task_proof_reuse: bool,
     hasher: &'a H,
     sig_verifier: &'a SV,
     registry: Option<&'a MachineRegistry>,
     required_completion_suite: Option<&'a RequiredCompletionSuite>,
+}
+
+fn validate_cross_task_clean_git_requirement(
+    task: &str,
+    proof_seq: u64,
+    proof_git_state: Option<&GitStateBinding>,
+    current_workspace_state: Option<&GitStateBinding>,
+) -> Result<(), ArlogError> {
+    match proof_git_state {
+        Some(GitStateBinding::Git {
+            head_sha: Some(_),
+            is_dirty: false,
+            digest_truncated: false,
+            mutated_during_proof: false,
+            ..
+        }) => {}
+        Some(GitStateBinding::Git {
+            digest_truncated: true,
+            truncation_reasons,
+            truncated_paths,
+            ..
+        }) => {
+            let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+            let reason = if diag.is_empty() {
+                "cross-task proof reuse requires a non-truncated clean Git working tree".to_owned()
+            } else {
+                format!(
+                    "cross-task proof reuse rejected because proof digest was truncated ({diag})"
+                )
+            };
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason,
+            });
+        }
+        _ => {
+            return Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason:
+                    "cross-task proof reuse requires a committed Git HEAD with a clean working tree"
+                        .to_owned(),
+            });
+        }
+    }
+    match current_workspace_state {
+        Some(GitStateBinding::Git {
+            head_sha: Some(_),
+            is_dirty: false,
+            digest_truncated: false,
+            mutated_during_proof: false,
+            ..
+        }) => Ok(()),
+        Some(GitStateBinding::Git {
+            digest_truncated: true,
+            truncation_reasons,
+            truncated_paths,
+            ..
+        }) => {
+            let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+            let reason = if diag.is_empty() {
+                "cross-task proof reuse requires a non-truncated clean local Git working tree"
+                    .to_owned()
+            } else {
+                format!(
+                    "cross-task proof reuse rejected because local digest is truncated ({diag})"
+                )
+            };
+            Err(ArlogError::StaleProof {
+                task: task.to_owned(),
+                proof_seq,
+                reason,
+            })
+        }
+        _ => Err(ArlogError::StaleProof {
+            task: task.to_owned(),
+            proof_seq,
+            reason:
+                "cross-task proof reuse requires a clean local Git working tree on the matching commit"
+                    .to_owned(),
+        }),
+    }
 }
 
 fn validate_remote_clean_git_requirement(
@@ -2280,10 +2410,11 @@ fn verify_cited_event_integrity_and_attestation<H: Hasher, SV: SignatureVerifier
 
 fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifier>(
     tx: &mut Tx,
+    state: &SessionState,
     task: &str,
     seq: u64,
     ctx: &CompletionCheckContext<'_, H, SV>,
-) -> Result<Option<String>, ArlogError> {
+) -> Result<(Option<String>, bool), ArlogError> {
     let referenced = tx
         .read_event(seq)?
         .ok_or_else(|| ArlogError::InvalidCompletionEvidence {
@@ -2321,11 +2452,31 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
             reason: "proof event must be a passing GREEN proof with exit_code 0",
         });
     }
-    if proof_task != task {
-        return Err(ArlogError::InvalidCompletionEvidence {
-            task: task.to_owned(),
-            reason: "proof event task does not match StateUpdate task",
-        });
+    let is_cross_task = proof_task != task;
+    if is_cross_task {
+        if !ctx.allow_cross_task_proof_reuse {
+            return Err(ArlogError::InvalidCompletionEvidence {
+                task: task.to_owned(),
+                reason: "proof event task does not match StateUpdate task",
+            });
+        }
+        if let Some(src_fail_seq) = state
+            .tasks
+            .get(proof_task.as_str())
+            .and_then(|record| record.last_failed_proof_seq)
+            && seq <= src_fail_seq
+        {
+            return Err(ArlogError::InvalidCompletionEvidence {
+                task: task.to_owned(),
+                reason: "cross-task proof predates a failed proof on its source task",
+            });
+        }
+        validate_cross_task_clean_git_requirement(
+            task,
+            seq,
+            git_state.as_ref(),
+            ctx.current_workspace_state,
+        )?;
     }
 
     // Remote attested proofs require a clean Git working tree on a matching committed HEAD.
@@ -2383,7 +2534,7 @@ fn validate_single_green_proof<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifi
         }
     }
 
-    Ok(cmd_blake3.clone())
+    Ok((cmd_blake3.clone(), is_cross_task))
 }
 
 fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerifier>(
@@ -2396,17 +2547,26 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
     evidence.validate_bounds(task)?;
     match evidence {
         CompletionEvidence::Proof { seq } => {
-            let cmd_hash = validate_single_green_proof(tx, task, *seq, ctx)?;
-            let is_latest = state
-                .tasks
-                .get(task)
-                .and_then(|record| record.latest_proof_seq)
-                == Some(*seq);
-            if !is_latest {
+            let (cmd_hash, is_cross_task) =
+                validate_single_green_proof(tx, state, task, *seq, ctx)?;
+            let task_record = state.tasks.get(task);
+            if let Some(fail_seq) = task_record.and_then(|record| record.last_failed_proof_seq)
+                && *seq <= fail_seq
+            {
                 return Err(ArlogError::InvalidCompletionEvidence {
                     task: task.to_owned(),
-                    reason: "proof is stale or superseded by a newer proof for this task",
+                    reason: "proof predates a failed proof for this task",
                 });
+            }
+            if !is_cross_task {
+                let is_latest =
+                    task_record.and_then(|record| record.latest_proof_seq) == Some(*seq);
+                if !is_latest {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "proof is stale or superseded by a newer proof for this task",
+                    });
+                }
             }
             if let Some(suite) = ctx.required_completion_suite {
                 let missing =
@@ -2422,17 +2582,10 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
             Ok(())
         }
         CompletionEvidence::ProofSet { seqs } => {
-            let max_seq = seqs.iter().copied().max().unwrap_or(0);
             let task_record = state.tasks.get(task);
-            let is_latest = task_record.and_then(|record| record.latest_proof_seq) == Some(max_seq);
-            if !is_latest {
-                return Err(ArlogError::InvalidCompletionEvidence {
-                    task: task.to_owned(),
-                    reason: "proof_set must include the latest proof for this task",
-                });
-            }
             let last_failed_seq = task_record.and_then(|record| record.last_failed_proof_seq);
             let mut cmd_hashes: Vec<Option<String>> = Vec::with_capacity(seqs.len());
+            let mut max_same_task_seq: Option<u64> = None;
             for &seq in seqs {
                 if let Some(fail_seq) = last_failed_seq
                     && seq <= fail_seq
@@ -2442,7 +2595,22 @@ fn validate_completion_evidence<Tx: LedgerWriteTx, H: Hasher, SV: SignatureVerif
                         reason: "proof in proof_set predates a failed proof for this task",
                     });
                 }
-                cmd_hashes.push(validate_single_green_proof(tx, task, seq, ctx)?);
+                let (cmd_hash, is_cross_task) =
+                    validate_single_green_proof(tx, state, task, seq, ctx)?;
+                if !is_cross_task {
+                    max_same_task_seq = Some(max_same_task_seq.map_or(seq, |prev| prev.max(seq)));
+                }
+                cmd_hashes.push(cmd_hash);
+            }
+            if let Some(max_same) = max_same_task_seq {
+                let is_latest =
+                    task_record.and_then(|record| record.latest_proof_seq) == Some(max_same);
+                if !is_latest {
+                    return Err(ArlogError::InvalidCompletionEvidence {
+                        task: task.to_owned(),
+                        reason: "proof_set must include the latest proof for this task",
+                    });
+                }
             }
             if let Some(suite) = ctx.required_completion_suite {
                 let hash_refs: Vec<Option<&str>> =

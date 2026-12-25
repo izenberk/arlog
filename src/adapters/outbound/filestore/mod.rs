@@ -275,10 +275,28 @@ impl<H: Hasher, C: Clock> FileStore<H, C> {
         F: FnOnce(&[u8], &mut Config) -> Result<R, ArlogError>,
         P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
     {
+        self.update_config_with_pre_and_post_hooks(|_| Ok(()), mutate, post_write)
+    }
+
+    /// Variant of [`Self::update_config_with_post_hook`] that runs `pre_parse_check` on the
+    /// raw locked `prior_bytes` *before* parsing or validating JSON (so tampered/corrupt
+    /// `.arlog/config.json` fails closed with `ConfigSealMismatch` rather than a parse error).
+    pub fn update_config_with_pre_and_post_hooks<Pre, F, P, R, POut>(
+        &self,
+        pre_parse_check: Pre,
+        mutate: F,
+        post_write: P,
+    ) -> Result<(R, POut), ArlogError>
+    where
+        Pre: FnOnce(&[u8]) -> Result<(), ArlogError>,
+        F: FnOnce(&[u8], &mut Config) -> Result<R, ArlogError>,
+        P: FnOnce(&[u8]) -> Result<POut, ArlogError>,
+    {
         self.ensure_not_pinned("update workspace config")?;
         let (_guard, _) = self.lock_and_load_head(true)?;
         let config_path = self.config_path();
         let prior_bytes = read_regular_config_bytes_bounded(&config_path)?;
+        pre_parse_check(&prior_bytes)?;
         let mut config: Config =
             serde_json::from_slice(&prior_bytes).map_err(|source| ArlogError::Serialization {
                 context: "read workspace config",

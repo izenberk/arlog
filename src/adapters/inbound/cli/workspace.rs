@@ -59,6 +59,7 @@ pub struct WorkspaceRuntime {
     proof_suites: BTreeMap<String, Vec<ProofSuiteStep>>,
     required_completion_suite: Option<RequiredCompletionSuite>,
     suite_only: bool,
+    allow_cross_task_proof_reuse: bool,
     signer: Arc<OptionalEventSigner>,
     redactor: Arc<RegexRedactor>,
     env_provider: Arc<OsEnvironmentProvider>,
@@ -168,6 +169,7 @@ impl WorkspaceRuntime {
         let proof_suites = config.proof_suites.clone();
         let required_completion_suite = config.resolved_required_completion_suite();
         let suite_only = config.suite_only;
+        let allow_cross_task_proof_reuse = config.allow_cross_task_proof_reuse;
         let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
         let env_provider =
@@ -207,6 +209,7 @@ impl WorkspaceRuntime {
             proof_suites,
             required_completion_suite,
             suite_only,
+            allow_cross_task_proof_reuse,
             signer,
             redactor,
             env_provider,
@@ -226,6 +229,10 @@ impl WorkspaceRuntime {
 
     pub fn suite_only(&self) -> bool {
         self.suite_only
+    }
+
+    pub fn allow_cross_task_proof_reuse(&self) -> bool {
+        self.allow_cross_task_proof_reuse
     }
 
     pub fn capture_live_audit_workspace(&self) -> Result<LiveWorkspaceAudit, ArlogError> {
@@ -342,6 +349,7 @@ impl WorkspaceRuntime {
         let proof_suites = config.proof_suites.clone();
         let required_completion_suite = config.resolved_required_completion_suite();
         let suite_only = config.suite_only;
+        let allow_cross_task_proof_reuse = config.allow_cross_task_proof_reuse;
         let required_suite_name = required_completion_suite.as_ref().map(|s| s.name.clone());
         let redactor = Arc::new(RegexRedactor::new(&config.custom_redact_patterns)?);
         let env_provider = Arc::new(
@@ -374,6 +382,7 @@ impl WorkspaceRuntime {
         self.proof_suites = proof_suites;
         self.required_completion_suite = required_completion_suite;
         self.suite_only = suite_only;
+        self.allow_cross_task_proof_reuse = allow_cross_task_proof_reuse;
         self.projector = TextProjector::with_tz_offset_secs(effective_tz)
             .with_local_env(local_env)
             .with_required_completion_suite(required_suite_name.clone());
@@ -526,6 +535,7 @@ fn build_command_service(
 ) -> Result<ConcreteCommandService, ArlogError> {
     let require_local_env_proof = config.require_local_env_proof;
     let require_git_binding = config.require_git_binding;
+    let allow_cross_task_proof_reuse = config.allow_cross_task_proof_reuse;
     let required_completion_suite = config.resolved_required_completion_suite();
     let verifier = Arc::new(
         OsProofVerifier::new(root, config.allowlist, Arc::clone(&redactor))?
@@ -547,7 +557,8 @@ fn build_command_service(
         require_local_env_proof,
     )
     .with_required_completion_suite(required_completion_suite)
-    .with_require_git_binding(require_git_binding))
+    .with_require_git_binding(require_git_binding)
+    .with_allow_cross_task_proof_reuse(allow_cross_task_proof_reuse))
 }
 
 fn read_regular_file_bounded(

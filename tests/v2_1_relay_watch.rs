@@ -1139,21 +1139,13 @@ fn o7_v2_1_version_caps_cli_validation_and_zero_new_crates() {
     );
     assert_eq!(bad_branch.status.code(), Some(2));
 
-    // 4. Zero unapproved crates in Cargo.toml (ADR-0009)
+    // 4. Zero unapproved crates in Cargo.toml (ADR-0009; `ctrlc` explicitly approved in LOCKED Spec 42 / ADR-0010)
     let cargo_toml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
         .expect("read Cargo.toml");
-    for forbidden in [
-        "tokio",
-        "reqwest",
-        "hyper",
-        "axum",
-        "notify",
-        "ctrlc",
-        "signal-hook",
-    ] {
+    for forbidden in ["tokio", "reqwest", "hyper", "axum", "notify", "signal-hook"] {
         assert!(
             !cargo_toml.contains(forbidden),
-            "Cargo.toml must not add `{forbidden}` per ADR-0009"
+            "Cargo.toml must not add `{forbidden}` per ADR-0009 / ADR-0010"
         );
     }
 }

@@ -208,6 +208,12 @@ pub const MAX_SYNC_REMOTE_PATH_BYTES: usize = 4_096;
 pub const SYNC_REMOTE_WORKSPACE_HASH_DOMAIN: &[u8] = b"arlog-sync-remote-workspace-v1\0";
 pub const SYNC_RELAY_ENV_VAR: &str = "ARLOG_RELAY";
 
+// v2.4.0 Truncation Diagnostics & Cooperative Tail Shutdown
+pub const MAX_DIGEST_TRUNCATED_PATHS: usize = 16;
+pub const MAX_DIGEST_TRUNCATED_PATH_BYTES: usize = 256;
+pub const MAX_DIGEST_TRUNCATION_REASONS: usize = 6;
+pub const TAIL_FOLLOW_STOP_SLICE_MS: u64 = 100;
+
 pub fn validate_relay_timeout_secs(secs: u64) -> Result<(), ArlogError> {
     if (1..=MAX_RELAY_TIMEOUT_SECS).contains(&secs) {
         Ok(())

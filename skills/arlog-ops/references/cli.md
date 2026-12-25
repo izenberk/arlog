@@ -11,7 +11,7 @@ Supported on workspace commands:
 - `--session <ID>`: Strictly read-only target historical/archived session (resolves `.arlog/sessions/<ID>` then `.arlog/archive/<ID>`). Allowed only on `status` (without `--write-session-md`), `report` (without `--write`), `tail` (without `--follow`), `stats`, `audit` (ledger-only; skips live Git/env/seal probes), `show`, `proof-detail`, `verify`, `replay`, and `branch list`.
 - `--tz <OFFSET>`: Display timezone (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides `ARLOG_TZ` and `.arlog/config.json` `display_tz`).
 
-Restrictions: `--branch` and `--tz` are rejected on `init`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update`, `serve`, `skill print`, and `skill install` unless `--project` is passed; `--branch` is rejected on `allowlist`, `branch list`, and `session list|archive|prune`.
+Restrictions: `--branch` and `--tz` are rejected on `init`, `suite`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update`, `serve`, `skill print`, and `skill install` unless `--project` is passed; `--branch` is rejected on `allowlist`, `branch list`, and `session list|archive|prune`.
 
 ## Read, Audit & Proof Commands (Safe for CLI Fallback)
 
@@ -29,7 +29,7 @@ tools for those.
 - `arlog stats [--json]`
   - Read-only event/byte breakdown, task & proof health, stale open tasks, handoff budget meter, and `session.md` freshness.
 - `arlog audit [--task <TASK>] [--since-seq <SEQ>] [--max-chars <512..=16384>] [--format <text|json> | --json] [--fail-on <critical|high|medium|low>]`
-  - Runs inline BLAKE3/attestation verification + 30-rule audit engine; always prints digest before exiting (`3` on `!integrity_ok`, `1` on `--fail-on` threshold breach, `0` otherwise). With `--session <ID>`, runs deterministic ledger-only audit (skipping live working-tree probes).
+  - Runs inline BLAKE3/attestation verification + 33-rule audit engine; always prints digest before exiting (`3` on `!integrity_ok`, `1` on `--fail-on` threshold breach, `0` otherwise). With `--session <ID>`, runs deterministic ledger-only audit (skipping live working-tree probes).
 - `arlog show <SEQ> [--offset <N>] [--max-bytes <1..=16384>] [--json | --raw]`
   - Inspects any single event (metadata, payload, display TZ). For `Proof` events, renders full provenance, `env_passed_keys`, `hint`, and bounded UTF-8 slicing (`--offset`/`--max-bytes`/`--raw` rejected on non-proof events).
 - `arlog proof-detail <SEQ> [--offset <N>] [--max-bytes <1..=16384>] [--json | --raw]`
@@ -47,13 +47,23 @@ tools for those.
 
 ## Tier-2 `HumanCli` & Admin Commands (Human-Initiated)
 
-- `arlog init [--no-mcp-json] [--mcp-bin <BIN>] [--preset <rust|node|go|python>]`
+- `arlog init [--no-mcp-json] [--mcp-bin <BIN>] [--preset <rust|node|pnpm|yarn|bun|go|python|python-uv>]`
   - Presets populate narrow `allowlist`, `proof_suites.default`, `required_completion_suite: "default"`, and stack `proof_env.passthrough` extras in machine-local `.arlog/config.json`.
 - `arlog allowlist list [--json]`
 - `arlog allowlist add <PROGRAM> (--prefix <P>... | --allow-any-args) [--timeout <SECS>] [--replace]`
 - `arlog allowlist remove <PROGRAM>`
+- `arlog suite list [--json]` / `arlog suite show <NAME> [--json]`
+- `arlog suite add <NAME> [--timeout <1..=3600>] [--replace] -- <PROGRAM> [ARGS...]`
+  - Appends (or replaces) an allowlisted, non-denied step under exclusive lock + auto-seal.
+- `arlog suite remove <NAME> [--clear-required]`
+  - Fails closed if `<NAME>` is the active `required_completion_suite` unless `--clear-required` is set.
+- `arlog policy show [--json]`
+  - Read-only view of active workspace policy fields and seal status.
+- `arlog policy set [--required-suite <N>|--clear-required-suite] [--suite-only <BOOL>] [--require-git-binding <BOOL>] [--require-local-env-proof <BOOL>] [--allow-cross-task-proof-reuse <BOOL>] [--git-untracked-policy <include-content|names-only|ignore>|--clear-git-untracked-policy] [--proof-env-mode <scrub|inherit>] [--display-tz <TZ>|--clear-display-tz] [--green-output-max-bytes <0|256..=16384>|--clear-green-output-max-bytes] [--lock-timeout-secs <1..=60>]`
+- `arlog policy env <add-passthrough|remove-passthrough|add-deny|remove-deny> <VALUE>`
+- `arlog policy denied-args <add|remove> <PATTERN>` / `arlog policy watched-paths <add|remove> <PATH>`
 - `arlog policy seal [--json]`
-  - Validates `.arlog/config.json` and writes its BLAKE3 digest to the out-of-workspace Tier-2 policy store (`$ARLOG_POLICY_DIR`, `$XDG_CONFIG_HOME/arlog/policies`, `%APPDATA%\arlog\policies` on Windows, or `~/.config/arlog/policies/` on Unix). Auto-updated by `arlog init` and `arlog allowlist add|remove`.
+  - Validates `.arlog/config.json` and writes its BLAKE3 digest to the out-of-workspace Tier-2 policy store (`$ARLOG_POLICY_DIR`, `$XDG_CONFIG_HOME/arlog/policies`, `%APPDATA%\arlog\policies` on Windows, or `~/.config/arlog/policies/` on Unix). Auto-updated by `init`, `allowlist`, `suite`, and `policy` mutations.
 - `arlog policy status [--json]`
   - Inspects policy seal status (`sealed`, `unsealed`, `mismatch`, `invalid_seal`); exits `3` on tamper/invalid seal.
 - `arlog session new [--carry-open] [--actor <ACTOR>]`
@@ -66,7 +76,7 @@ tools for those.
   - Permanently deletes selected non-active historical sessions from `.arlog/sessions/` (`--keep-last 1..=4096`) or `.arlog/archive/` (`--archived`, `--keep-last 0..=4096`). Never prunes `HEAD`; halted/open/corrupt require `--force`.
 - `arlog claim <TASK> [--release | --reclaim --reason "<TEXT>"] [--actor <ACTOR>]`
 - `arlog goal ("<TEXT>" | --clear)`
-- `arlog decide [--req <ID>] [--task <TASK>] --decision "<TEXT>" --rationale "<TEXT>" [--waive-proof] [--actor <ACTOR>]`
+- `arlog decide [--req <ID>] [--task <TASK>] --decision "<TEXT>" --rationale "<TEXT>" [--waive-proof [--waiver-kind <standard|non-code>]] [--actor <ACTOR>]`
 - `arlog approve (--req <ID> | --task <TASK>) [--rationale "<TEXT>"] [--actor <ACTOR>]`
   - Resolves pending blocking human gates.
 - `arlog revoke --seq <SEQ> --reason "<TEXT>" [--actor <ACTOR>]`

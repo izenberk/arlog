@@ -5,9 +5,10 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::core::domain::{
-    MAX_EXTRA_WATCHED_FILE_BYTES, MAX_EXTRA_WATCHED_TOTAL_BYTES, MAX_GIT_HASH_FILE_BYTES,
-    MAX_GIT_HASH_FILES, MAX_GIT_HASH_TOTAL_BYTES, MAX_GIT_SUBMODULES, MAX_SYMLINK_RESOLVE_DEPTH,
-    UntrackedPolicy,
+    DigestTruncationReason, MAX_DIGEST_TRUNCATED_PATHS, MAX_EXTRA_WATCHED_FILE_BYTES,
+    MAX_EXTRA_WATCHED_TOTAL_BYTES, MAX_GIT_HASH_FILE_BYTES, MAX_GIT_HASH_FILES,
+    MAX_GIT_HASH_TOTAL_BYTES, MAX_GIT_SUBMODULES, MAX_SYMLINK_RESOLVE_DEPTH, UntrackedPolicy,
+    sanitize_truncated_path,
 };
 use crate::error::ArlogError;
 
@@ -37,7 +38,42 @@ impl Default for DigestCaps {
 pub(crate) struct WorkingTreeDigestResult {
     pub digest: String,
     pub truncated: bool,
+    pub truncation_reasons: Vec<DigestTruncationReason>,
+    pub truncated_paths: Vec<String>,
     pub external_symlinks: Vec<String>,
+}
+
+struct TruncationTracker {
+    truncated: bool,
+    reasons: BTreeSet<DigestTruncationReason>,
+    paths: BTreeSet<String>,
+}
+
+impl TruncationTracker {
+    fn new(submodules_truncated: bool, tracked_symlinks_truncated: bool) -> Self {
+        let mut tracker = Self {
+            truncated: submodules_truncated || tracked_symlinks_truncated,
+            reasons: BTreeSet::new(),
+            paths: BTreeSet::new(),
+        };
+        if submodules_truncated {
+            tracker.reasons.insert(DigestTruncationReason::Submodules);
+        }
+        if tracked_symlinks_truncated {
+            tracker.reasons.insert(DigestTruncationReason::Symlinks);
+        }
+        tracker
+    }
+
+    fn record(&mut self, reason: DigestTruncationReason, path: Option<&str>) {
+        self.truncated = true;
+        self.reasons.insert(reason);
+        if let Some(raw) = path
+            && self.paths.len() < MAX_DIGEST_TRUNCATED_PATHS
+        {
+            self.paths.insert(sanitize_truncated_path(raw));
+        }
+    }
 }
 
 pub(crate) struct DigestInputs<'a> {
@@ -50,6 +86,7 @@ pub(crate) struct DigestInputs<'a> {
     pub tracked_symlinks_truncated: bool,
     pub submodule_lines: &'a [String],
     pub submodules_truncated: bool,
+    pub submodule_truncated_paths: &'a [String],
     pub extra_watched_paths: &'a [String],
     pub caps: DigestCaps,
 }
@@ -82,7 +119,13 @@ pub(crate) fn compute_working_tree_digest(
 
     let mut files_hashed: usize = 0;
     let mut total_bytes_hashed: usize = 0;
-    let mut digest_truncated = inputs.submodules_truncated || inputs.tracked_symlinks_truncated;
+    let mut trunc = TruncationTracker::new(
+        inputs.submodules_truncated,
+        inputs.tracked_symlinks_truncated,
+    );
+    for sub_path in inputs.submodule_truncated_paths {
+        trunc.record(DigestTruncationReason::Submodules, Some(sub_path));
+    }
     let mut external_symlinks: BTreeSet<String> = BTreeSet::new();
     let mut seen_porcelain_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -145,7 +188,7 @@ pub(crate) fn compute_working_tree_digest(
         };
 
         if files_hashed >= inputs.caps.max_files {
-            digest_truncated = true;
+            trunc.record(DigestTruncationReason::FileCount, Some(&display_rel));
             hasher.update(b"TRUNC_COUNT\0");
             continue;
         }
@@ -159,8 +202,9 @@ pub(crate) fn compute_working_tree_digest(
                 &canonical_toplevel,
                 &mut hasher,
                 inputs.caps,
+                false,
                 &mut total_bytes_hashed,
-                &mut digest_truncated,
+                &mut trunc,
                 &mut external_symlinks,
             )?;
         } else if ftype.is_dir() {
@@ -168,10 +212,12 @@ pub(crate) fn compute_working_tree_digest(
         } else if ftype.is_file() {
             hash_regular_file(
                 &full_path,
+                &display_rel,
                 &mut hasher,
                 inputs.caps,
+                false,
                 &mut total_bytes_hashed,
-                &mut digest_truncated,
+                &mut trunc,
             )?;
         } else {
             // FIFO / socket / block or char device: never open (prevents blocking on named pipes).
@@ -210,7 +256,7 @@ pub(crate) fn compute_working_tree_digest(
             }
         };
         if files_hashed >= inputs.caps.max_files {
-            digest_truncated = true;
+            trunc.record(DigestTruncationReason::FileCount, Some(rel_str));
             hasher.update(b"TRUNC_COUNT\0");
             continue;
         }
@@ -222,8 +268,9 @@ pub(crate) fn compute_working_tree_digest(
                 &canonical_toplevel,
                 &mut hasher,
                 inputs.caps,
+                false,
                 &mut total_bytes_hashed,
-                &mut digest_truncated,
+                &mut trunc,
                 &mut external_symlinks,
             )?;
         } else {
@@ -288,8 +335,9 @@ pub(crate) fn compute_working_tree_digest(
                     &canonical_toplevel,
                     &mut hasher,
                     extra_caps,
+                    true,
                     &mut extra_total_bytes,
-                    &mut digest_truncated,
+                    &mut trunc,
                     &mut external_symlinks,
                 )?;
             } else if ftype.is_file() {
@@ -307,10 +355,12 @@ pub(crate) fn compute_working_tree_digest(
                 hasher.update(b"EXTRA_FILE\0");
                 hash_regular_file(
                     &canon_file,
+                    rel_str,
                     &mut hasher,
                     extra_caps,
+                    true,
                     &mut extra_total_bytes,
-                    &mut digest_truncated,
+                    &mut trunc,
                 )?;
             } else if ftype.is_dir() {
                 hasher.update(b"EXTRA_DIR\0");
@@ -322,7 +372,17 @@ pub(crate) fn compute_working_tree_digest(
 
     Ok(WorkingTreeDigestResult {
         digest: hasher.finalize().to_hex().to_string(),
-        truncated: digest_truncated,
+        truncated: trunc.truncated,
+        truncation_reasons: if trunc.truncated {
+            trunc.reasons.into_iter().collect()
+        } else {
+            Vec::new()
+        },
+        truncated_paths: if trunc.truncated {
+            trunc.paths.into_iter().collect()
+        } else {
+            Vec::new()
+        },
         external_symlinks: external_symlinks
             .into_iter()
             .take(MAX_REPORTED_EXTERNAL_SYMLINKS)
@@ -376,8 +436,9 @@ fn hash_symlink_entry(
     canonical_toplevel: &Path,
     hasher: &mut blake3::Hasher,
     caps: DigestCaps,
+    is_extra_watched: bool,
     total_bytes_hashed: &mut usize,
-    digest_truncated: &mut bool,
+    trunc: &mut TruncationTracker,
     external_symlinks: &mut BTreeSet<String>,
 ) -> Result<(), ArlogError> {
     let target = fs::read_link(full_path).map_err(|err| ArlogError::WorkspaceStateUnavailable {
@@ -387,7 +448,14 @@ fn hash_symlink_entry(
     let rem_total = caps.max_total_bytes.saturating_sub(*total_bytes_hashed);
     let allowed = caps.max_file_bytes.min(rem_total);
     let to_hash = if target_bytes.len() > allowed {
-        *digest_truncated = true;
+        let reason = if is_extra_watched {
+            DigestTruncationReason::ExtraWatchedPaths
+        } else if rem_total <= caps.max_file_bytes {
+            DigestTruncationReason::TotalBytes
+        } else {
+            DigestTruncationReason::FileSize
+        };
+        trunc.record(reason, Some(display_rel));
         target_bytes.get(..allowed).unwrap_or(&[])
     } else {
         target_bytes.as_slice()
@@ -401,10 +469,12 @@ fn hash_symlink_entry(
             hasher.update(b"SYMLINK_TARGET\0");
             hash_regular_file(
                 &resolved_target,
+                display_rel,
                 hasher,
                 caps,
+                is_extra_watched,
                 total_bytes_hashed,
-                digest_truncated,
+                trunc,
             )?;
         }
         SymlinkResolution::InWorkspaceNonFile => {
@@ -483,10 +553,12 @@ pub(crate) fn resolve_in_workspace_symlink(
 
 fn hash_regular_file(
     full_path: &Path,
+    display_rel: &str,
     hasher: &mut blake3::Hasher,
     caps: DigestCaps,
+    is_extra_watched: bool,
     total_bytes_hashed: &mut usize,
-    digest_truncated: &mut bool,
+    trunc: &mut TruncationTracker,
 ) -> Result<(), ArlogError> {
     let mut file = match File::open(full_path) {
         Ok(f) => f,
@@ -535,7 +607,14 @@ fn hash_regular_file(
             match file.read(&mut probe) {
                 Ok(0) => break,
                 Ok(_) => {
-                    *digest_truncated = true;
+                    let reason = if is_extra_watched {
+                        DigestTruncationReason::ExtraWatchedPaths
+                    } else if rem_total <= caps.max_file_bytes {
+                        DigestTruncationReason::TotalBytes
+                    } else {
+                        DigestTruncationReason::FileSize
+                    };
+                    trunc.record(reason, Some(display_rel));
                     break;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,

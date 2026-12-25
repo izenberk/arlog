@@ -1,8 +1,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::adapters::inbound::relay::{RelayServer, RelayServerConfig};
@@ -15,6 +14,7 @@ use crate::error::ArlogError;
 
 use super::EXIT_OK;
 use super::args::{ServeArgs, ServeBootstrapArgs, ServeCommand, ServeRunArgs, ServeStatusArgs};
+use super::signals::install_cooperative_shutdown;
 
 pub(crate) fn handle_serve<WOut: Write, WErr: Write>(
     args: ServeArgs,
@@ -67,6 +67,8 @@ fn handle_serve_run<WOut: Write, WErr: Write>(
     let config = RelayServerConfig::new(bind_addr, Duration::from_secs(args.timeout));
     let server = RelayServer::bind(svc, config)?;
     let local_addr = server.local_addr();
+    let shutdown = install_cooperative_shutdown()?;
+    let stop = shutdown.stop_flag();
 
     writeln!(
         stdout,
@@ -92,8 +94,14 @@ fn handle_serve_run<WOut: Write, WErr: Write>(
         );
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    server.run(stop)?;
+    server.run(std::sync::Arc::clone(&stop))?;
+    if stop.load(Ordering::Acquire) {
+        let _ = writeln!(
+            stderr,
+            "arlog: received termination signal; shutting down gracefully"
+        );
+        let _ = stderr.flush();
+    }
     Ok(EXIT_OK)
 }
 

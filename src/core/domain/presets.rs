@@ -4,8 +4,12 @@ use crate::core::domain::state::{AllowlistRule, Config, ProofSuiteStep};
 pub enum InitPreset {
     Rust,
     Node,
+    Pnpm,
+    Yarn,
+    Bun,
     Go,
     Python,
+    PythonUv,
 }
 
 impl InitPreset {
@@ -13,10 +17,53 @@ impl InitPreset {
         match self {
             Self::Rust => "rust",
             Self::Node => "node",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
             Self::Go => "go",
             Self::Python => "python",
+            Self::PythonUv => "python-uv",
         }
     }
+}
+
+fn node_denied_arg_patterns() -> Vec<String> {
+    vec![
+        "--listTests".to_owned(),
+        "--listTests=true".to_owned(),
+        "--passWithNoTests".to_owned(),
+        "--passWithNoTests=true".to_owned(),
+    ]
+}
+
+fn python_denied_arg_patterns() -> Vec<String> {
+    vec!["--collect-only".to_owned(), "--co".to_owned()]
+}
+
+fn python_env_passthrough() -> Vec<String> {
+    vec![
+        "PIP_CACHE_DIR".to_owned(),
+        "PYTHONPATH".to_owned(),
+        "UV_CACHE_DIR".to_owned(),
+    ]
+}
+
+fn push_python_base_allowlist(cfg: &mut Config) {
+    cfg.allowlist.push(AllowlistRule {
+        program: "pytest".to_owned(),
+        allowed_arg_prefixes: vec!["-q".to_owned(), "-k".to_owned(), "tests".to_owned()],
+        timeout_secs: Some(300),
+    });
+    cfg.allowlist.push(AllowlistRule {
+        program: "ruff".to_owned(),
+        allowed_arg_prefixes: vec!["check".to_owned(), "format".to_owned()],
+        timeout_secs: Some(120),
+    });
+    cfg.allowlist.push(AllowlistRule {
+        program: "mypy".to_owned(),
+        allowed_arg_prefixes: vec!["src".to_owned(), "tests".to_owned(), ".".to_owned()],
+        timeout_secs: Some(180),
+    });
 }
 
 /// Builds a validated opt-in `Config` with narrow allowlist rules and a starter
@@ -96,16 +143,70 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
                 "NVM_DIR".to_owned(),
                 "PNPM_HOME".to_owned(),
             ];
-            cfg.denied_arg_patterns = vec![
-                "--listTests".to_owned(),
-                "--listTests=true".to_owned(),
-                "--passWithNoTests".to_owned(),
-                "--passWithNoTests=true".to_owned(),
-            ];
+            cfg.denied_arg_patterns = node_denied_arg_patterns();
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {
                     program: "npm".to_owned(),
+                    args: vec!["test".to_owned()],
+                    timeout_secs: Some(300),
+                }],
+            );
+        }
+        InitPreset::Pnpm => {
+            cfg.allowlist.push(AllowlistRule {
+                program: "pnpm".to_owned(),
+                allowed_arg_prefixes: vec!["test".to_owned(), "run".to_owned(), "exec".to_owned()],
+                timeout_secs: Some(300),
+            });
+            cfg.proof_env.passthrough = vec![
+                "NODE_ENV".to_owned(),
+                "PNPM_HOME".to_owned(),
+                "NVM_DIR".to_owned(),
+            ];
+            cfg.denied_arg_patterns = node_denied_arg_patterns();
+            cfg.proof_suites.insert(
+                "default".to_owned(),
+                vec![ProofSuiteStep {
+                    program: "pnpm".to_owned(),
+                    args: vec!["test".to_owned()],
+                    timeout_secs: Some(300),
+                }],
+            );
+        }
+        InitPreset::Yarn => {
+            cfg.allowlist.push(AllowlistRule {
+                program: "yarn".to_owned(),
+                allowed_arg_prefixes: vec!["test".to_owned(), "run".to_owned()],
+                timeout_secs: Some(300),
+            });
+            cfg.proof_env.passthrough = vec![
+                "NODE_ENV".to_owned(),
+                "YARN_CACHE_FOLDER".to_owned(),
+                "NVM_DIR".to_owned(),
+            ];
+            cfg.denied_arg_patterns = node_denied_arg_patterns();
+            cfg.proof_suites.insert(
+                "default".to_owned(),
+                vec![ProofSuiteStep {
+                    program: "yarn".to_owned(),
+                    args: vec!["test".to_owned()],
+                    timeout_secs: Some(300),
+                }],
+            );
+        }
+        InitPreset::Bun => {
+            cfg.allowlist.push(AllowlistRule {
+                program: "bun".to_owned(),
+                allowed_arg_prefixes: vec!["test".to_owned(), "run".to_owned()],
+                timeout_secs: Some(300),
+            });
+            cfg.proof_env.passthrough = vec!["NODE_ENV".to_owned(), "BUN_INSTALL".to_owned()];
+            cfg.denied_arg_patterns = node_denied_arg_patterns();
+            cfg.proof_suites.insert(
+                "default".to_owned(),
+                vec![ProofSuiteStep {
+                    program: "bun".to_owned(),
                     args: vec!["test".to_owned()],
                     timeout_secs: Some(300),
                 }],
@@ -150,27 +251,36 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
             );
         }
         InitPreset::Python => {
-            cfg.allowlist.push(AllowlistRule {
-                program: "pytest".to_owned(),
-                allowed_arg_prefixes: vec!["-q".to_owned(), "-k".to_owned(), "tests".to_owned()],
-                timeout_secs: Some(300),
-            });
-            cfg.allowlist.push(AllowlistRule {
-                program: "ruff".to_owned(),
-                allowed_arg_prefixes: vec!["check".to_owned(), "format".to_owned()],
-                timeout_secs: Some(120),
-            });
-            cfg.proof_env.passthrough = vec![
-                "PIP_CACHE_DIR".to_owned(),
-                "PYTHONPATH".to_owned(),
-                "UV_CACHE_DIR".to_owned(),
-            ];
-            cfg.denied_arg_patterns = vec!["--collect-only".to_owned(), "--co".to_owned()];
+            push_python_base_allowlist(&mut cfg);
+            cfg.proof_env.passthrough = python_env_passthrough();
+            cfg.denied_arg_patterns = python_denied_arg_patterns();
             cfg.proof_suites.insert(
                 "default".to_owned(),
                 vec![ProofSuiteStep {
                     program: "pytest".to_owned(),
                     args: vec!["-q".to_owned()],
+                    timeout_secs: Some(300),
+                }],
+            );
+        }
+        InitPreset::PythonUv => {
+            cfg.allowlist.push(AllowlistRule {
+                program: "uv".to_owned(),
+                allowed_arg_prefixes: vec![
+                    "run pytest".to_owned(),
+                    "run ruff".to_owned(),
+                    "run mypy".to_owned(),
+                ],
+                timeout_secs: Some(300),
+            });
+            push_python_base_allowlist(&mut cfg);
+            cfg.proof_env.passthrough = python_env_passthrough();
+            cfg.denied_arg_patterns = python_denied_arg_patterns();
+            cfg.proof_suites.insert(
+                "default".to_owned(),
+                vec![ProofSuiteStep {
+                    program: "uv".to_owned(),
+                    args: vec!["run".to_owned(), "pytest".to_owned(), "-q".to_owned()],
                     timeout_secs: Some(300),
                 }],
             );
@@ -183,20 +293,58 @@ pub fn build_preset_config(preset: InitPreset) -> Config {
 #[cfg(test)]
 mod tests {
     use super::{InitPreset, build_preset_config};
+    use crate::core::domain::allowlist_permits_command;
 
     #[test]
     fn all_init_presets_pass_config_validation() {
         for preset in [
             InitPreset::Rust,
             InitPreset::Node,
+            InitPreset::Pnpm,
+            InitPreset::Yarn,
+            InitPreset::Bun,
             InitPreset::Go,
             InitPreset::Python,
+            InitPreset::PythonUv,
         ] {
             let cfg = build_preset_config(preset);
             cfg.validate()
                 .unwrap_or_else(|e| panic!("preset {} invalid: {e}", preset.as_str()));
             assert!(!cfg.allowlist.is_empty());
             assert!(cfg.proof_suites.contains_key("default"));
+            assert_eq!(cfg.required_completion_suite.as_deref(), Some("default"));
         }
+
+        let pnpm = build_preset_config(InitPreset::Pnpm);
+        assert!(allowlist_permits_command(
+            &pnpm.allowlist,
+            "pnpm",
+            &["test"]
+        ));
+        assert!(!allowlist_permits_command(
+            &pnpm.allowlist,
+            "bun",
+            &["test"]
+        ));
+
+        let py = build_preset_config(InitPreset::Python);
+        assert!(allowlist_permits_command(&py.allowlist, "mypy", &["src"]));
+
+        let py_uv = build_preset_config(InitPreset::PythonUv);
+        assert!(allowlist_permits_command(
+            &py_uv.allowlist,
+            "uv",
+            &["run", "pytest", "-q"]
+        ));
+        assert!(allowlist_permits_command(
+            &py_uv.allowlist,
+            "uv",
+            &["run", "mypy", "src"]
+        ));
+        assert!(!allowlist_permits_command(
+            &py_uv.allowlist,
+            "uv",
+            &["run", "python", "-c", "print(1)"]
+        ));
     }
 }

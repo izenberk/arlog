@@ -1,14 +1,13 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 
-use crate::adapters::outbound::policy_seal::{
-    try_auto_seal_workspace_policy, verify_workspace_policy_seal,
-};
-use crate::core::domain::{AllowlistRule, PolicySealStatus};
+use crate::adapters::outbound::policy_seal::try_auto_seal_workspace_policy;
+use crate::core::domain::AllowlistRule;
 use crate::error::ArlogError;
 
 use super::EXIT_OK;
 use super::args::{AllowlistAddArgs, AllowlistArgs, AllowlistCommand, AllowlistRemoveArgs};
+use super::policy::ensure_locked_policy_seal_valid;
 use super::workspace::WorkspaceRuntime;
 
 pub(crate) fn handle_allowlist<WOut: Write, WErr: Write>(
@@ -103,9 +102,9 @@ fn handle_add<WOut: Write, WErr: Write>(
         timeout_secs: args.timeout,
     };
 
-    let (replaced, (_, seal_warn)) = rt.store.update_config_with_post_hook(
-        |prior_raw, cfg| {
-            ensure_locked_policy_seal_valid(&rt.root, prior_raw)?;
+    let (replaced, (_, seal_warn)) = rt.store.update_config_with_pre_and_post_hooks(
+        |prior_raw| ensure_locked_policy_seal_valid(&rt.root, prior_raw),
+        |_prior_raw, cfg| {
             if let Some(existing) = cfg.allowlist.iter_mut().find(|r| r.program == rule.program) {
                 if !args.replace {
                     return Err(ArlogError::InvalidInput {
@@ -151,9 +150,9 @@ fn handle_remove<WOut: Write, WErr: Write>(
 ) -> Result<u8, ArlogError> {
     rt.ensure_policy_seal_valid()?;
     let program = args.program;
-    let (_, (_, seal_warn)) = rt.store.update_config_with_post_hook(
-        |prior_raw, cfg| {
-            ensure_locked_policy_seal_valid(&rt.root, prior_raw)?;
+    let (_, (_, seal_warn)) = rt.store.update_config_with_pre_and_post_hooks(
+        |prior_raw| ensure_locked_policy_seal_valid(&rt.root, prior_raw),
+        |_prior_raw, cfg| {
             let before = cfg.allowlist.len();
             cfg.allowlist.retain(|r| r.program != program);
             if cfg.allowlist.len() == before {
@@ -173,26 +172,6 @@ fn handle_remove<WOut: Write, WErr: Write>(
 
     writeln_checked(stdout, &format!("Removed allowlist rule for `{program}`"))?;
     Ok(EXIT_OK)
-}
-
-fn ensure_locked_policy_seal_valid(
-    workspace_root: &std::path::Path,
-    prior_raw_config: &[u8],
-) -> Result<(), ArlogError> {
-    match verify_workspace_policy_seal(workspace_root, prior_raw_config).status {
-        PolicySealStatus::Sealed { .. } | PolicySealStatus::Unsealed => Ok(()),
-        PolicySealStatus::Mismatch {
-            expected_blake3,
-            actual_blake3,
-        } => Err(ArlogError::ConfigSealMismatch {
-            reason: format!(
-                ".arlog/config.json digest {}.. does not match Tier-2 policy seal {}.. (inspect .arlog/config.json and run `arlog policy seal`)",
-                actual_blake3.get(..12).unwrap_or(&actual_blake3),
-                expected_blake3.get(..12).unwrap_or(&expected_blake3),
-            ),
-        }),
-        PolicySealStatus::InvalidSeal { reason } => Err(ArlogError::ConfigSealMismatch { reason }),
-    }
 }
 
 fn writeln_checked<W: Write>(stdout: &mut W, line: &str) -> Result<(), ArlogError> {

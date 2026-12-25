@@ -1,8 +1,9 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -10,7 +11,8 @@ use crate::adapters::outbound::policy_seal::try_auto_seal_workspace_policy;
 use crate::adapters::outbound::{Blake3Hasher, FileStore, MarkdownProofMode, SystemClock};
 use crate::core::domain::{
     AuthorityTier, Config, EventDetail, HumanDecisionInput, InitPreset, MAX_TAIL_TYPE_FILTERS,
-    PROOF_ENV_SCRUB_RED_HINT, ProofStage, build_preset_config, validate_branch_name,
+    PROOF_ENV_SCRUB_RED_HINT, ProofStage, TAIL_FOLLOW_STOP_SLICE_MS, build_preset_config,
+    validate_branch_name,
 };
 use crate::core::ports::{CommandPort, LedgerStore, QueryPort};
 use crate::core::services::{
@@ -23,6 +25,7 @@ use super::args::{
     ReplayArgs, ReportArgs, RevokeArgs, SessionArgs, SessionCommand, StatusArgs, TailArgs,
     UnhaltArgs,
 };
+use super::signals::install_cooperative_shutdown;
 use super::workspace::{
     WorkspaceRuntime, discover_workspace_root, prepare_mcp_json_merge, write_mcp_json_atomic,
 };
@@ -140,6 +143,31 @@ fn detect_manifest_allowlist_hint(root: &Path) -> Option<String> {
             "Cargo.toml",
             "rust",
             "arlog allowlist add cargo --prefix fmt --prefix clippy --prefix test --prefix check",
+        ),
+        (
+            "pnpm-lock.yaml",
+            "pnpm",
+            "arlog allowlist add pnpm --prefix test --prefix run --prefix exec",
+        ),
+        (
+            "yarn.lock",
+            "yarn",
+            "arlog allowlist add yarn --prefix test --prefix run",
+        ),
+        (
+            "bun.lock",
+            "bun",
+            "arlog allowlist add bun --prefix test --prefix run",
+        ),
+        (
+            "bun.lockb",
+            "bun",
+            "arlog allowlist add bun --prefix test --prefix run",
+        ),
+        (
+            "uv.lock",
+            "python-uv",
+            "arlog allowlist add uv --prefix \"run pytest\" --prefix \"run ruff\" --prefix \"run mypy\"",
         ),
         (
             "package.json",
@@ -541,11 +569,12 @@ fn build_tail_filter(args: &TailArgs) -> Result<EventFilter, ArlogError> {
     Ok(filter)
 }
 
-pub(crate) fn handle_tail<WOut: Write>(
+pub(crate) fn handle_tail<WOut: Write, WErr: Write>(
     args: TailArgs,
     rt: &WorkspaceRuntime,
     branch_override: Option<&str>,
     stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> Result<u8, ArlogError> {
     if !(MIN_TAIL_POLL_MS..=MAX_TAIL_POLL_MS).contains(&args.poll_ms) {
         return Err(ArlogError::InvalidInput {
@@ -562,6 +591,11 @@ pub(crate) fn handle_tail<WOut: Write>(
         TailFormat::Text
     };
     let branch = rt.resolve_branch(branch_override)?;
+    let shutdown = if args.follow {
+        Some(install_cooperative_shutdown()?)
+    } else {
+        None
+    };
     let (initial, scanned_tip_seq) =
         rt.query
             .get_filtered_events_with_tip(&branch, &filter, args.limit, args.since_seq)?;
@@ -586,14 +620,30 @@ pub(crate) fn handle_tail<WOut: Write>(
         }
     }
 
-    if !args.follow {
+    let Some(shutdown) = shutdown else {
         return Ok(EXIT_OK);
-    }
+    };
 
+    let stop = shutdown.stop_flag();
     let sleep_dur = Duration::from_millis(args.poll_ms);
-    loop {
-        // Never hold any workspace file lock while sleeping.
-        thread::sleep(sleep_dur);
+    let slice = Duration::from_millis(TAIL_FOLLOW_STOP_SLICE_MS);
+    while !stop.load(Ordering::Acquire) {
+        // Never hold any workspace file lock while sleeping; wake promptly on stop signal.
+        let deadline = Instant::now().checked_add(sleep_dur);
+        while !stop.load(Ordering::Acquire) {
+            let Some(dl) = deadline else {
+                thread::sleep(sleep_dur.min(slice));
+                break;
+            };
+            let now = Instant::now();
+            if now >= dl {
+                break;
+            }
+            thread::sleep(dl.saturating_duration_since(now).min(slice));
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let next_batch = rt
             .query
             .get_recent_events(&branch, 1_000, Some(last_seen_seq))?;
@@ -610,6 +660,14 @@ pub(crate) fn handle_tail<WOut: Write>(
             }
         }
     }
+    if stop.load(Ordering::Acquire) {
+        let _ = writeln!(
+            stderr,
+            "arlog: received termination signal; shutting down gracefully"
+        );
+        let _ = stderr.flush();
+    }
+    Ok(EXIT_OK)
 }
 
 fn emit_tail_event<W: Write>(
@@ -722,6 +780,7 @@ pub(crate) fn handle_decide<WOut: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: args.waive_proof,
+        waiver_kind: args.waiver_kind.and_then(|k| k.into_domain()),
     };
     let event = rt
         .command
@@ -797,6 +856,7 @@ pub(crate) fn handle_approve<WOut: Write, WErr: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: false,
+        waiver_kind: None,
     };
     let event = rt
         .command
@@ -824,6 +884,7 @@ pub(crate) fn handle_revoke<WOut: Write>(
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: Some(args.seq),
         is_proof_waiver: false,
+        waiver_kind: None,
     };
     let event = rt
         .command

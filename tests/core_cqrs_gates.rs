@@ -748,6 +748,7 @@ fn o1_proof_gated_completion_toolcall_staleness_and_blocking_gate() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         )
         .expect("human approval");
@@ -793,6 +794,7 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: true,
+                waiver_kind: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority {
@@ -823,6 +825,7 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
+                waiver_kind: None,
             },
         )
         .expect("tier 2 waiver");
@@ -862,6 +865,7 @@ fn o2_human_waiver_and_revocation_lifecycle() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: Some(waiver.seq),
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         )
         .expect("revoke waiver");
@@ -942,6 +946,7 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority { .. })
@@ -976,6 +981,7 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         )
         .expect("tier 1 resolves non-blocking gate");
@@ -1000,6 +1006,7 @@ fn o3_two_tier_a2h_authority_and_gate_downgrade_prevention() {
                 authority_tier: AuthorityTier::AgentRecorded,
                 supersedes_seq: Some(soft_dec.seq),
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         ),
         Err(ArlogError::UnauthorizedAuthority { .. })
@@ -1074,6 +1081,7 @@ fn o4_anti_spoofing_append_boundary_and_redaction() {
             session_id: "s".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            waiver_kind: None,
         },
     ] {
         assert!(matches!(
@@ -1645,6 +1653,7 @@ fn rt_high1_oversized_raw_input_rejected_before_redaction() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         ),
         Err(ArlogError::PayloadLimitExceeded { .. })
@@ -1749,6 +1758,7 @@ fn rt_med1_decision_task_mismatch_against_pending_gate_rejected() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
+                waiver_kind: None,
             },
         ),
         Err(ArlogError::InvalidInput { field: "task", .. })
@@ -2125,6 +2135,7 @@ fn s14_o2_cancelled_blocking_gate_guard_artifacts_redaction_and_clear_goal() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: false,
+                waiver_kind: None,
             },
         )
         .expect("tier2 approve");

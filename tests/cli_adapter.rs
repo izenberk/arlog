@@ -1109,6 +1109,7 @@ fn o10_cli_status_all_flag_and_stale_session_md_notice() {
                     authority_tier: AuthorityTier::HumanCli,
                     supersedes_seq: None,
                     is_proof_waiver: true,
+                    waiver_kind: None,
                 },
             )
             .unwrap();

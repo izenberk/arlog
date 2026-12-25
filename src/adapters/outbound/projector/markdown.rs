@@ -626,6 +626,7 @@ fn render_event(
             session_id,
             supersedes_seq,
             is_proof_waiver,
+            waiver_kind,
         } => {
             let safe_session = sanitize_single_line(session_id, MAX_IDENTIFIER_DISPLAY_BYTES);
             let _ = write!(
@@ -635,7 +636,14 @@ fn render_event(
                 markdown_inline_code(&safe_session)
             );
             if *is_proof_waiver {
-                let _ = write!(out, " | **Proof Waiver:** `true`");
+                match waiver_kind {
+                    Some(kind) => {
+                        let _ = write!(out, " | **Proof Waiver:** `true ({})`", kind.as_str());
+                    }
+                    None => {
+                        let _ = write!(out, " | **Proof Waiver:** `true`");
+                    }
+                }
             }
             if let Some(sup) = supersedes_seq {
                 let _ = write!(out, " | **Supersedes:** `#{sup}`");

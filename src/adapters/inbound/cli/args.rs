@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
-use crate::core::domain::InitPreset;
+use crate::core::domain::{InitPreset, ProofEnvMode, UntrackedPolicy, WaiverKind};
 
 use super::{
     DEFAULT_CLI_ACTOR, DEFAULT_HANDOFF_TAIL_LIMIT, DEFAULT_TAIL_LIMIT, DEFAULT_TAIL_POLL_MS,
@@ -52,7 +52,7 @@ pub enum Command {
     Tail(TailArgs),
     /// Display read-only ledger telemetry, byte share, task health, and handoff budget
     Stats(StatsArgs),
-    /// Run inline BLAKE3/attestation verification and the 30-rule audit engine
+    /// Run inline BLAKE3/attestation verification and the 33-rule audit engine
     Audit(AuditArgs),
     /// Inspect a single ledger event by sequence number (with bounded proof slicing on Proof events)
     Show(ShowArgs),
@@ -76,7 +76,9 @@ pub enum Command {
     Mcp(McpArgs),
     /// Manage proof execution allowlist rules in .arlog/config.json (Tier 2 HumanCli)
     Allowlist(AllowlistArgs),
-    /// Manage out-of-workspace Tier-2 policy seal for .arlog/config.json (Tier 2 HumanCli)
+    /// Manage named proof suites in .arlog/config.json (Tier 2 HumanCli)
+    Suite(SuiteArgs),
+    /// Manage workspace policy settings and out-of-workspace Tier-2 policy seal (Tier 2 HumanCli)
     Policy(PolicyArgs),
     /// Manage ledger sessions (rollover, list, archive, prune) (Tier 2 HumanCli)
     Session(SessionArgs),
@@ -102,8 +104,12 @@ pub enum Command {
 pub enum PresetArg {
     Rust,
     Node,
+    Pnpm,
+    Yarn,
+    Bun,
     Go,
     Python,
+    PythonUv,
 }
 
 impl From<PresetArg> for InitPreset {
@@ -111,8 +117,12 @@ impl From<PresetArg> for InitPreset {
         match value {
             PresetArg::Rust => Self::Rust,
             PresetArg::Node => Self::Node,
+            PresetArg::Pnpm => Self::Pnpm,
+            PresetArg::Yarn => Self::Yarn,
+            PresetArg::Bun => Self::Bun,
             PresetArg::Go => Self::Go,
             PresetArg::Python => Self::Python,
+            PresetArg::PythonUv => Self::PythonUv,
         }
     }
 }
@@ -378,6 +388,21 @@ pub struct ForkArgs {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WaiverKindArg {
+    Standard,
+    NonCode,
+}
+
+impl WaiverKindArg {
+    pub const fn into_domain(self) -> Option<WaiverKind> {
+        match self {
+            Self::Standard => None,
+            Self::NonCode => Some(WaiverKind::NonCode),
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct DecideArgs {
     /// Optional pending human request ID to resolve
@@ -399,6 +424,10 @@ pub struct DecideArgs {
     /// Mark this Tier 2 decision as a proof waiver for --task
     #[arg(long)]
     pub waive_proof: bool,
+
+    /// Optional waiver classification (requires --waive-proof; use `non-code` for docs/spec tasks)
+    #[arg(long, value_enum, requires = "waive_proof")]
+    pub waiver_kind: Option<WaiverKindArg>,
 
     /// Actor recorded on the decision event
     #[arg(long, default_value = DEFAULT_CLI_ACTOR)]
@@ -1385,6 +1414,98 @@ pub struct ServeStatusArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SuiteArgs {
+    #[command(subcommand)]
+    pub command: SuiteCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SuiteCommand {
+    /// List configured proof suites and mark the active required completion suite
+    List {
+        /// Emit suites as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the ordered steps of a named proof suite
+    Show(SuiteShowArgs),
+    /// Append a step to a proof suite (or create/replace it) under exclusive lock + auto-seal
+    Add(SuiteAddArgs),
+    /// Remove a named proof suite under exclusive lock + auto-seal
+    Remove(SuiteRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SuiteShowArgs {
+    /// Proof suite name
+    pub name: String,
+
+    /// Emit suite definition as pretty JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SuiteAddArgs {
+    /// Proof suite name
+    pub name: String,
+
+    /// Optional per-step execution timeout in seconds (1..=3600)
+    #[arg(long)]
+    pub timeout: Option<u64>,
+
+    /// Overwrite the suite with this single step instead of appending
+    #[arg(long)]
+    pub replace: bool,
+
+    /// Step program and arguments to execute directly (pass after `--`)
+    #[arg(required = true, last = true)]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SuiteRemoveArgs {
+    /// Proof suite name to remove
+    pub name: String,
+
+    /// Required when removing the active required_completion_suite (also clears required_completion_suite)
+    #[arg(long)]
+    pub clear_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UntrackedPolicyArg {
+    IncludeContent,
+    NamesOnly,
+    Ignore,
+}
+
+impl From<UntrackedPolicyArg> for UntrackedPolicy {
+    fn from(value: UntrackedPolicyArg) -> Self {
+        match value {
+            UntrackedPolicyArg::IncludeContent => Self::IncludeContent,
+            UntrackedPolicyArg::NamesOnly => Self::NamesOnly,
+            UntrackedPolicyArg::Ignore => Self::Ignore,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProofEnvModeArg {
+    Scrub,
+    Inherit,
+}
+
+impl From<ProofEnvModeArg> for ProofEnvMode {
+    fn from(value: ProofEnvModeArg) -> Self {
+        match value {
+            ProofEnvModeArg::Scrub => Self::Scrub,
+            ProofEnvModeArg::Inherit => Self::Inherit,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct PolicyArgs {
     #[command(subcommand)]
     pub command: PolicyCommand,
@@ -1403,5 +1524,169 @@ pub enum PolicyCommand {
         /// Emit policy seal status as pretty JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Display active workspace policy configuration and seal status (read-only)
+    Show {
+        /// Emit active policy configuration as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update scalar/enum workspace policy settings under exclusive lock + auto-seal
+    Set(PolicySetArgs),
+    /// Manage proof_env passthrough and extra_deny lists under exclusive lock + auto-seal
+    Env(PolicyEnvArgs),
+    /// Manage denied_arg_patterns under exclusive lock + auto-seal
+    DeniedArgs(PolicyDeniedArgsArgs),
+    /// Manage extra_watched_paths under exclusive lock + auto-seal
+    WatchedPaths(PolicyWatchedPathsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicySetArgs {
+    /// Set required_completion_suite to an existing suite name
+    #[arg(long, conflicts_with = "clear_required_suite")]
+    pub required_suite: Option<String>,
+
+    /// Clear required_completion_suite (sets it to null)
+    #[arg(long, conflicts_with = "required_suite")]
+    pub clear_required_suite: bool,
+
+    /// Restrict agent proofs to declared proof suites only (true|false)
+    #[arg(long)]
+    pub suite_only: Option<bool>,
+
+    /// Require Git working-tree binding on all completion proofs (true|false)
+    #[arg(long)]
+    pub require_git_binding: Option<bool>,
+
+    /// Require proof environment fingerprint to match local host/toolchain (true|false)
+    #[arg(long)]
+    pub require_local_env_proof: Option<bool>,
+
+    /// Allow tasks to reuse clean-tree proofs from other tasks on the same session & branch (true|false)
+    #[arg(long)]
+    pub allow_cross_task_proof_reuse: Option<bool>,
+
+    /// Set Git untracked file hashing policy
+    #[arg(long, value_enum, conflicts_with = "clear_git_untracked_policy")]
+    pub git_untracked_policy: Option<UntrackedPolicyArg>,
+
+    /// Reset git_untracked_policy to default (include_content)
+    #[arg(long, conflicts_with = "git_untracked_policy")]
+    pub clear_git_untracked_policy: bool,
+
+    /// Set proof environment scrubbing mode (scrub|inherit)
+    #[arg(long, value_enum)]
+    pub proof_env_mode: Option<ProofEnvModeArg>,
+
+    /// Set default display timezone offset (e.g. +07:00, -05:00, UTC)
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "clear_display_tz")]
+    pub display_tz: Option<String>,
+
+    /// Clear display_tz (reverts to UTC default)
+    #[arg(long, conflicts_with = "display_tz")]
+    pub clear_display_tz: bool,
+
+    /// Set maximum captured output bytes for GREEN proofs (0 or 256..=16384)
+    #[arg(long, conflicts_with = "clear_green_output_max_bytes")]
+    pub green_output_max_bytes: Option<usize>,
+
+    /// Reset green_output_max_bytes to default (16384)
+    #[arg(long, conflicts_with = "green_output_max_bytes")]
+    pub clear_green_output_max_bytes: bool,
+
+    /// Set workspace file lock acquisition timeout in seconds (1..=60)
+    #[arg(long)]
+    pub lock_timeout_secs: Option<u64>,
+}
+
+impl PolicySetArgs {
+    pub fn has_any_change(&self) -> bool {
+        self.required_suite.is_some()
+            || self.clear_required_suite
+            || self.suite_only.is_some()
+            || self.require_git_binding.is_some()
+            || self.require_local_env_proof.is_some()
+            || self.allow_cross_task_proof_reuse.is_some()
+            || self.git_untracked_policy.is_some()
+            || self.clear_git_untracked_policy
+            || self.proof_env_mode.is_some()
+            || self.display_tz.is_some()
+            || self.clear_display_tz
+            || self.green_output_max_bytes.is_some()
+            || self.clear_green_output_max_bytes
+            || self.lock_timeout_secs.is_some()
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyEnvArgs {
+    #[command(subcommand)]
+    pub command: PolicyEnvCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyEnvCommand {
+    /// Add an environment variable name to proof_env.passthrough
+    AddPassthrough {
+        /// Exact ASCII environment variable name
+        key: String,
+    },
+    /// Remove an environment variable name from proof_env.passthrough
+    RemovePassthrough {
+        /// Exact ASCII environment variable name
+        key: String,
+    },
+    /// Add a literal or single-wildcard pattern to proof_env.extra_deny
+    AddDeny {
+        /// Exact name or leading/trailing `*` pattern (e.g. AWS_*, *_TOKEN)
+        pattern: String,
+    },
+    /// Remove a pattern from proof_env.extra_deny
+    RemoveDeny {
+        /// Pattern to remove
+        pattern: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyDeniedArgsArgs {
+    #[command(subcommand)]
+    pub command: PolicyDeniedArgsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyDeniedArgsCommand {
+    /// Add a denied argument pattern to denied_arg_patterns
+    Add {
+        /// Argument token or space-separated token sequence (e.g. --no-run)
+        #[arg(allow_hyphen_values = true)]
+        pattern: String,
+    },
+    /// Remove a pattern from denied_arg_patterns
+    Remove {
+        /// Pattern to remove
+        #[arg(allow_hyphen_values = true)]
+        pattern: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyWatchedPathsArgs {
+    #[command(subcommand)]
+    pub command: PolicyWatchedPathsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyWatchedPathsCommand {
+    /// Add a relative workspace file path to extra_watched_paths
+    Add {
+        /// Relative file path inside workspace root
+        path: String,
+    },
+    /// Remove a path from extra_watched_paths
+    Remove {
+        /// Relative file path to remove
+        path: String,
     },
 }

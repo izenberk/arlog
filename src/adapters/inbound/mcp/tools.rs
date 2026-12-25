@@ -1035,6 +1035,7 @@ fn handle_record_decision(
         authority_tier: AuthorityTier::AgentRecorded,
         supersedes_seq: None,
         is_proof_waiver: false,
+        waiver_kind: None,
     };
 
     match rt
@@ -1169,6 +1170,7 @@ fn handle_get_audit_digest(
         external_symlinks,
         live_git_error,
         torn_tail_reason: None,
+        allow_cross_task_proof_reuse: rt.allow_cross_task_proof_reuse(),
     };
     match rt.query.get_audit_digest_with_extra_context(
         branch,

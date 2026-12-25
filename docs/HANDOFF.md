@@ -1,22 +1,27 @@
 # Session Handoff — arlog
 
 ### 1. State Snapshot
-- **Slice / Goal:** **Phase 2 (`v2.4.0`) — Slice 40 Complete & Multi-OS CI 100% Green** — Historical session & branch lifecycle CLI implemented, red-team hardened, OS-verified in `arlog`, and followed by full Linux/Windows/macOS CI + MSRV `1.88.0` verification on GitHub Actions.
-- **Git State:** `main` at `add3e47` (plus this docs commit), working tree clean; `Cargo.toml` stays at `2.3.3` until Slice 43 completes `v2.4.0`.
-- **Ledger Session:** `2026-12-24-003` (branch `main`, `slice-40-session-branch-lifecycle` `COMPLETED` with `proof_set: [11, 12, 13]`; `slice-41-cli-audit-proof-detail` queued `PENDING`).
+- **Slice / Goal:** **Phase 2 (`v2.4.0`) — Slice 42 Complete & Red-Team Hardened** — Tier-2 `arlog suite` / `arlog policy` CLI, 8 expanded `init --preset` configs, cooperative `SIGINT`/`SIGTERM` shutdown (`ctrlc`), bounded `digest_truncated` path/reason diagnostics, opt-in clean-tree cross-task proof reuse, and verifiable Tier-2 non-code proof waivers implemented, red-team hardened (all 9 findings remediated), and OS-verified in `arlog`.
+- **Git State:** `main` with Slice 42 changes ready for commit; `Cargo.toml` stays at `2.3.3` until Slice 43 completes `v2.4.0` (1 spec-gated dependency added: `ctrlc = { version = "3", features = ["termination"] }`).
+- **Ledger Session:** `2026-12-25-002` (branch `main`, `slice-42-policy-suite-presets-signals-dogfood` verified via OS proof suite `default`).
 
 ### 2. Completed & Verified
-- **Slice 40 (`5f8435f`):** Frozen Brief 40, locked Spec 40, implemented `arlog session list`, `arlog branch list`, read-only `--session <ID>` (live + `.arlog/archive/` fallback), `arlog session archive`, and `arlog session prune` (`<ID>...`, `--keep-last`, `--before`, `--dry-run`, `--archived`, `--force`), remediated all 6 red-team findings (0 Critical, 2 High, 4 Medium), and updated `skills/arlog-ops/references/cli.md` and `docs/ROADMAP.md`.
-- **Multi-OS GitHub Actions CI Verified Green (`330b39b`..`add3e47`):** All 5 CI jobs (`Format`, `MSRV 1.88.0`, `ubuntu-24.04`, `windows-latest`, `macos-15`) passed on GitHub Actions after fixing Linux multi-threaded `ETXTBSY`, macOS `clippy::needless_bool` and `/usr/bin/python3` `xcrun` startup headroom, CLI `update --version` validation order, Windows mandatory `.arlog/lock` exclusion in Git digest capture, `.gitattributes` LF enforcement for `skills/**`, Windows `Path` casing & `\\?\` verbatim paths, Winsock `Shutdown::Write` TCP FIN, and Windows `taskkill /F /T` + bounded pipe drain.
-- **Cross-Platform Notes Recorded:** Documented all OS/CI findings in `docs/guides/cross-platform-ci.md`.
+- **Slice 41 (`eadb3dc`):** `arlog audit` CLI, `arlog show <seq>`, `arlog proof-detail <seq>`, historical `--session <ID>` support, and MCP `arlog_get_recent_events` `EventFilter` + `scanned_tip_seq` parity.
+- **Slice 42 (Current):**
+  - Frozen Brief 42 ([`docs/briefs/42-v2-4-0-policy-suite-presets-signals-dogfood.md`](briefs/42-v2-4-0-policy-suite-presets-signals-dogfood.md)) and locked Spec 42 ([`docs/specs/42-v2-4-0-policy-suite-presets-signals-dogfood.md`](specs/42-v2-4-0-policy-suite-presets-signals-dogfood.md)).
+  - Implemented `arlog suite` (`list`, `show`, `add`, `remove`) and expanded `arlog policy` (`show`, `set`, `env`, `denied-args`, `watched-paths`) under exclusive lock + pre-parse seal verification + rollback + auto-seal.
+  - Expanded `arlog init --preset` to 8 presets (`rust`, `node`, `pnpm`, `yarn`, `bun`, `go`, `python` + `mypy`, `python-uv` + `mypy`) and lockfile manifest hints (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock`/`bun.lockb`, `uv.lock`).
+  - Wired deadlock-free cooperative `SIGINT`/`SIGTERM` (Unix) & `Ctrl-C`/`Ctrl-Break` (Windows) shutdown via `ctrlc` into `arlog serve run`, `arlog sync watch`, and `arlog tail --follow` (`<= 100 ms` wakeup slice).
+  - Implemented bounded additive `digest_truncated` reason tags + `<= 16` sanitized `truncated_paths`, opt-in clean-tree `allow_cross_task_proof_reuse`, and verifiable Tier-2 `--waive-proof --waiver-kind non-code` waivers (33 audit rules total).
+  - Remediated all 9 red-team findings (0 Critical, 3 High, 6 Medium): source-task post-failure invalidation on cross-task reuse, mixed `ProofSet` `latest_proof_seq` enforcement, `FileDiff.path` + comma-smuggling + `StateUpdate.artifacts` + code-extension checks for non-code waivers, terminal sanitization in `suite`/`policy` text views, pre-parse seal check on corrupt tampered `config.json`, cross-task `is_cited` tracking in `audit.rs`, `LICENSE_*`/`CHANGELOG_*` matching, early signal installation in `sync_watch`, and submodule truncation path propagation.
+  - Updated `skills/arlog-ops/references/cli.md` (`15,979 B <= 16,384 B`) and `docs/ROADMAP.md`.
 
 ### 3. Settled Invariants & Rejected Approaches (Do Not Retry)
-- **Invariants:** Zero new crates (`ADR-0001`/`ADR-0009`/`ADR-0010`), hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, 100% offline `arlog mcp`, `SKILL.md <= 5.5 KiB` slim target (LF enforced via `.gitattributes`), `references/cli.md <= 16 KiB`, MCP `instructions <= 2 KiB`, `v1.0–v2.x` BLAKE3 & `ARLOGBN2` compatibility, and all multi-OS CI invariants in `docs/guides/cross-platform-ci.md`.
-- **Rejected / Gotchas:** Do NOT use `AtomicUsize::try_update` (breaks MSRV `1.88.0`) or `fetch_update` (deprecated in Rust `1.100`); do NOT write executable test scripts directly via `fs::write` in multi-threaded Linux test binaries (`ETXTBSY`); do NOT reject symlinked `session.md` inside `segments::list_segments` (only segment files; `cli_adapter::o10` expects symlinked `session.md` to be ignored on `status`); do NOT skip `.gitattributes` LF rules for `skills/**` (Windows `core.autocrlf=true` blows the `5,500 B` cap).
+- **Invariants:** Hexagonal purity in `src/core/`, `#![forbid(unsafe_code)]`, `panic = "unwind"`, zero async runtime, 100% offline `arlog mcp`, `SKILL.md <= 5.5 KiB` slim target (`5,413 B`), `references/cli.md <= 16 KiB` (`15,979 B`), MCP `instructions <= 2 KiB`, `v1.0–v2.x` BLAKE3 & `ARLOGBN2` compatibility, and `ctrlc` (`termination`) approved in Spec 42 / ADR-0010.
+- **Gotcha (Do Not Repeat):** `src/main.rs` locks `io::stderr().lock()` for the entire CLI run; NEVER write to `io::stderr()` inside a `ctrlc` callback (causes AB-BA deadlock). Always flip the `AtomicBool` in the callback and emit shutdown notices via `&mut WErr` on the main thread.
 
 ### 4. Open Blockers & Unverified Gaps
-- **`Release v2.3.3` macOS publish:** Run `51525588640` passed `Quality Gates` and both Linux musl builds, while both `macos-15` jobs were cancelled by a transient GitHub hosted runner capacity outage; re-run those jobs (or `workflow_dispatch` with `tag: v2.3.3`) to finish publishing `v2.3.3`.
-- **Native Windows 11 dogfood smoke test:** Tracked under Slice 43 (`docs/ROADMAP.md`).
+- **Native Windows 11 smoke test & `v2.4.0` Windows distribution:** Scheduled next in Slice 43 (`docs/ROADMAP.md`).
 
 ### 5. Next Exact Step
-Start `req-analyzer` -> `jit-spec` for **Phase 2 / Slice 41 (`slice-41-cli-audit-proof-detail`)**: `arlog audit` CLI (`--format json|text`, CI exit codes), `arlog proof-detail` / `arlog show <seq>`, and MCP `arlog_get_recent_events` `EventFilter` parity.
+Start `req-analyzer` -> `jit-spec` for **Phase 2 / Slice 43**: Windows `x86_64-pc-windows-msvc` `.zip` release packaging in `.github/workflows/release.yml`, `install.ps1`, `ADR-0004` amendment + Windows `arlog update`, `v2.4.0` version bump & `CHANGELOG.md`, and native Windows 11 smoke verification.

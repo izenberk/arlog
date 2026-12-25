@@ -641,6 +641,8 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
                 untracked_policy: UntrackedPolicy::IncludeContent,
                 digest_truncated: true,
                 mutated_during_proof: true,
+                truncation_reasons: Vec::new(),
+                truncated_paths: Vec::new(),
             }),
             env_fingerprint: None,
             env_scrubbed: None,
@@ -716,6 +718,7 @@ fn o5_audit_digest_risk_flags_and_strict_char_budget() {
             session_id: store.active_session_and_branch().expect("head").0,
             supersedes_seq: None,
             is_proof_waiver: true,
+            waiver_kind: None,
         },
     );
     append_direct_event(

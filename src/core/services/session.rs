@@ -225,6 +225,7 @@ pub fn plan_session_rollover_with_signer<C: Clock, H: Hasher, A: EventSigner>(
             session_id: new_session_id.to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            waiver_kind: None,
         })?;
         carried_decisions = carried_decisions.saturating_add(1);
     }

@@ -1700,6 +1700,7 @@ fn redteam_high4_unsigned_legacy_event_smuggling_after_signed_fails_closed() {
             session_id: sid,
             supersedes_seq: None,
             is_proof_waiver: false,
+            waiver_kind: None,
         },
     };
     smuggled.hash = Blake3Hasher.compute_event_hash(&smuggled).unwrap();

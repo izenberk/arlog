@@ -154,6 +154,8 @@ fn s15_o1_clean_git_proof_and_completion() {
                     untracked_policy,
                     digest_truncated,
                     mutated_during_proof,
+                    truncation_reasons,
+                    truncated_paths,
                 }),
             ..
         } => {
@@ -163,6 +165,8 @@ fn s15_o1_clean_git_proof_and_completion() {
             assert_eq!(*untracked_policy, UntrackedPolicy::IncludeContent);
             assert!(!digest_truncated);
             assert!(!mutated_during_proof);
+            assert!(truncation_reasons.is_empty());
+            assert!(truncated_paths.is_empty());
         }
         other => panic!("expected clean GitStateBinding::Git on Proof, got {other:?}"),
     }
@@ -665,6 +669,7 @@ fn s15_o7_tier2_waiver_escape_hatch() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
+                waiver_kind: None,
             },
         )
         .expect("record waiver");
@@ -1223,6 +1228,8 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     };
     assert!(matches!(
         bad_sha.validate(),
@@ -1239,6 +1246,8 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     };
     assert!(matches!(
         bad_digest.validate(),
@@ -1256,6 +1265,8 @@ fn s15_o13_mcp_structured_remediation_validation_and_projections() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: true,
         mutated_during_proof: true,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     };
     let proof_ev = Event {
         schema_version: 1,

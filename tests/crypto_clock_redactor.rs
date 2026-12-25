@@ -377,6 +377,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
         session_id: "sess-INTERNAL_TOKEN".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: false,
+        waiver_kind: None,
     };
     redactor.sanitize_payload(&mut dec);
     assert_eq!(
@@ -390,6 +391,7 @@ fn o6_payload_redaction_scope_and_structural_key_preservation() {
             session_id: "sess-INTERNAL_TOKEN".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            waiver_kind: None,
         }
     );
 

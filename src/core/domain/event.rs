@@ -2,13 +2,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::core::domain::bounds::{
-    ATTESTATION_ALG_ED25519, MAX_ARTIFACT_PATH_BYTES, MAX_ENV_ARCH_BYTES,
+    ATTESTATION_ALG_ED25519, MAX_ARTIFACT_PATH_BYTES, MAX_DIGEST_TRUNCATED_PATH_BYTES,
+    MAX_DIGEST_TRUNCATED_PATHS, MAX_DIGEST_TRUNCATION_REASONS, MAX_ENV_ARCH_BYTES,
     MAX_ENV_FINGERPRINT_BYTES, MAX_ENV_OS_BYTES, MAX_ENV_TOOLCHAIN_BYTES, MAX_FILE_DIFF_PATHS,
     MAX_HUMAN_OPTIONS, MAX_ID_BYTES, MAX_PROOF_OUTPUT_BYTES, MAX_PROOF_SET_SEQS,
     MAX_RECLAIM_REASON_BYTES, MAX_STATE_UPDATE_ARTIFACTS, MAX_TASK_CONTEXT_FILES,
-    MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char, is_bidi_char, is_lowercase_hex,
-    validate_branch_name, validate_context_path, validate_env_token, validate_identifier,
-    validate_key_id, validate_machine_id, validate_model_id,
+    MAX_TASK_DEPENDS_ON, SCHEMA_VERSION_V1, contains_bidi_char, is_bidi_char,
+    is_invisible_spoof_char, is_lowercase_hex, validate_branch_name, validate_context_path,
+    validate_env_token, validate_identifier, validate_key_id, validate_machine_id,
+    validate_model_id,
 };
 use crate::core::domain::machine::is_canonical_b64url_64;
 use crate::core::domain::policy::validate_env_passed_keys;
@@ -259,6 +261,8 @@ pub enum EventDetail {
         supersedes_seq: Option<u64>,
         #[serde(default)]
         is_proof_waiver: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiver_kind: Option<WaiverKind>,
     },
     SecurityAudit {
         violation_type: SecurityViolation,
@@ -324,6 +328,44 @@ impl UntrackedPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestTruncationReason {
+    FileCount,
+    FileSize,
+    TotalBytes,
+    Submodules,
+    Symlinks,
+    ExtraWatchedPaths,
+}
+
+impl DigestTruncationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileCount => "file_count",
+            Self::FileSize => "file_size",
+            Self::TotalBytes => "total_bytes",
+            Self::Submodules => "submodules",
+            Self::Symlinks => "symlinks",
+            Self::ExtraWatchedPaths => "extra_watched_paths",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaiverKind {
+    NonCode,
+}
+
+impl WaiverKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonCode => "non_code",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GitStateBinding {
@@ -337,6 +379,10 @@ pub enum GitStateBinding {
         digest_truncated: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         mutated_during_proof: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        truncation_reasons: Vec<DigestTruncationReason>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        truncated_paths: Vec<String>,
     },
     NotAGitRepo,
 }
@@ -348,6 +394,9 @@ impl GitStateBinding {
             Self::Git {
                 head_sha,
                 working_tree_digest,
+                digest_truncated,
+                truncation_reasons,
+                truncated_paths,
                 ..
             } => {
                 if let Some(sha) = head_sha
@@ -363,6 +412,50 @@ impl GitStateBinding {
                         field: "git_state.working_tree_digest",
                         reason: "must be a 64-character lowercase hexadecimal BLAKE3 digest",
                     });
+                }
+                if !*digest_truncated
+                    && (!truncation_reasons.is_empty() || !truncated_paths.is_empty())
+                {
+                    return Err(ArlogError::InvalidInput {
+                        field: "git_state.truncation_reasons",
+                        reason: "truncation diagnostics are only permitted when digest_truncated is true",
+                    });
+                }
+                if truncation_reasons.len() > MAX_DIGEST_TRUNCATION_REASONS {
+                    return Err(ArlogError::InvalidInput {
+                        field: "git_state.truncation_reasons",
+                        reason: "exceeds maximum of 6 truncation reasons",
+                    });
+                }
+                for (i, reason) in truncation_reasons.iter().enumerate() {
+                    if truncation_reasons
+                        .get(i.saturating_add(1)..)
+                        .is_some_and(|rest| rest.contains(reason))
+                    {
+                        return Err(ArlogError::InvalidInput {
+                            field: "git_state.truncation_reasons",
+                            reason: "truncation reasons must be unique",
+                        });
+                    }
+                }
+                if truncated_paths.len() > MAX_DIGEST_TRUNCATED_PATHS {
+                    return Err(ArlogError::InvalidInput {
+                        field: "git_state.truncated_paths",
+                        reason: "exceeds maximum of 16 truncated paths",
+                    });
+                }
+                for path in truncated_paths {
+                    if path.is_empty()
+                        || path.len() > MAX_DIGEST_TRUNCATED_PATH_BYTES
+                        || path
+                            .chars()
+                            .any(|c| c.is_control() || is_invisible_spoof_char(c))
+                    {
+                        return Err(ArlogError::InvalidInput {
+                            field: "git_state.truncated_paths",
+                            reason: "each truncated path must be 1..=256 bytes without control or invisible characters",
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -760,6 +853,7 @@ impl EventDetail {
                 authority_tier,
                 session_id,
                 is_proof_waiver,
+                waiver_kind,
                 ..
             } => {
                 if let Some(req_id) = request_id {
@@ -769,6 +863,12 @@ impl EventDetail {
                     validate_identifier("task", task_name)?;
                 }
                 validate_identifier("session_id", session_id)?;
+                if waiver_kind.is_some() && !*is_proof_waiver {
+                    return Err(ArlogError::InvalidInput {
+                        field: "waiver_kind",
+                        reason: "waiver_kind is only permitted when is_proof_waiver is true",
+                    });
+                }
                 if *is_proof_waiver {
                     if *authority_tier != AuthorityTier::HumanCli {
                         return Err(ArlogError::UnauthorizedAuthority {
@@ -842,6 +942,7 @@ impl EventDetail {
                 task,
                 cmd,
                 output_snippet,
+                git_state,
                 env_fingerprint,
                 env_passed_keys,
                 cmd_blake3,
@@ -850,6 +951,14 @@ impl EventDetail {
                 task.zeroize();
                 cmd.zeroize();
                 output_snippet.zeroize();
+                if let Some(GitStateBinding::Git {
+                    truncated_paths, ..
+                }) = git_state
+                {
+                    for p in truncated_paths {
+                        p.zeroize();
+                    }
+                }
                 if let Some(fp) = env_fingerprint {
                     fp.zeroize_sensitive();
                 }

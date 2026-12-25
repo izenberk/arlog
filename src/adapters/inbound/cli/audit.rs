@@ -6,7 +6,7 @@ use crate::adapters::outbound::{Ed25519SignatureVerifier, TextProjector};
 use crate::core::domain::{
     AuthorityTier, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS,
     DEFAULT_PROOF_DETAIL_MAX_BYTES, EventDetail, GitStateBinding, MAX_PROOF_OUTPUT_BYTES,
-    ProofStage, TaskClaimAction, validate_branch_name,
+    ProofStage, TaskClaimAction, format_truncation_diagnostics, validate_branch_name,
 };
 use crate::core::services::{
     AuditDigest, AuditDigestRequest, AuditExtraContext, EventInspection, EventKind, ProofDetail,
@@ -86,6 +86,7 @@ pub(crate) fn handle_audit<WOut: Write>(
             external_symlinks,
             live_git_error,
             torn_tail_reason: None,
+            allow_cross_task_proof_reuse: rt.allow_cross_task_proof_reuse(),
         };
         rt.query.get_audit_digest_with_extra_context(
             &branch,
@@ -555,6 +556,7 @@ fn render_event_inspection_text(inspection: &EventInspection, projector: &TextPr
             session_id,
             supersedes_seq,
             is_proof_waiver,
+            waiver_kind,
         } => {
             let tier = match authority_tier {
                 AuthorityTier::AgentRecorded => "AGENT_RECORDED",
@@ -572,6 +574,9 @@ fn render_event_inspection_text(inspection: &EventInspection, projector: &TextPr
             let _ = writeln!(out, "  Decision:     {}", clean_inline(decision));
             let _ = writeln!(out, "  Rationale:    {}", clean_inline(rationale));
             let _ = writeln!(out, "  Proof Waiver: {is_proof_waiver}");
+            if let Some(kind) = waiver_kind {
+                let _ = writeln!(out, "  Waiver Kind:  {}", kind.as_str());
+            }
             if let Some(sup) = supersedes_seq {
                 let _ = writeln!(out, "  Supersedes:   #{sup}");
             }
@@ -656,6 +661,8 @@ fn append_proof_detail_body(out: &mut String, detail: &ProofDetail) {
                 untracked_policy,
                 digest_truncated,
                 mutated_during_proof,
+                truncation_reasons,
+                truncated_paths,
             } => {
                 let head = head_sha.as_deref().unwrap_or("(none)");
                 let dirty = if *is_dirty { "dirty" } else { "clean" };
@@ -680,6 +687,12 @@ fn append_proof_detail_body(out: &mut String, detail: &ProofDetail) {
                     "  Git State:      head={}, tree={dirty}{extras}",
                     clean_inline(head)
                 );
+                if *digest_truncated {
+                    let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+                    if !diag.is_empty() {
+                        let _ = writeln!(out, "  Truncated:      {}", clean_inline(&diag));
+                    }
+                }
             }
         }
     }

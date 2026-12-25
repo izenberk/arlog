@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::core::domain::bounds::{
-    MAX_DENIED_ARG_PATTERN_BYTES, MAX_DENIED_ARG_PATTERNS, MAX_EXTRA_WATCHED_PATH_BYTES,
-    MAX_EXTRA_WATCHED_PATHS, MAX_MISSING_STEP_DISPLAY_BYTES, MAX_PROOF_ENV_EXTRA_DENY,
-    MAX_PROOF_ENV_KEY_BYTES, MAX_PROOF_ENV_PASSED_KEYS, MAX_PROOF_ENV_PASSED_KEYS_BYTES,
-    MAX_PROOF_ENV_PASSTHROUGH, MAX_PROOF_SANDBOX_ARG_BYTES, MAX_PROOF_SANDBOX_ARGS,
-    MAX_REQUIRED_SUITE_MISSING_REPORTED, MIN_PROOF_ENV_DENY_LITERAL_BYTES, PROOF_CMD_HASH_DOMAIN,
-    is_bidi_char, is_invisible_spoof_char, strip_ansi_escapes,
+    MAX_DENIED_ARG_PATTERN_BYTES, MAX_DENIED_ARG_PATTERNS, MAX_DIGEST_TRUNCATED_PATH_BYTES,
+    MAX_EXTRA_WATCHED_PATH_BYTES, MAX_EXTRA_WATCHED_PATHS, MAX_MISSING_STEP_DISPLAY_BYTES,
+    MAX_PROOF_ENV_EXTRA_DENY, MAX_PROOF_ENV_KEY_BYTES, MAX_PROOF_ENV_PASSED_KEYS,
+    MAX_PROOF_ENV_PASSED_KEYS_BYTES, MAX_PROOF_ENV_PASSTHROUGH, MAX_PROOF_SANDBOX_ARG_BYTES,
+    MAX_PROOF_SANDBOX_ARGS, MAX_REQUIRED_SUITE_MISSING_REPORTED, MIN_PROOF_ENV_DENY_LITERAL_BYTES,
+    PROOF_CMD_HASH_DOMAIN, is_bidi_char, is_invisible_spoof_char, strip_ansi_escapes,
 };
+use crate::core::domain::event::DigestTruncationReason;
 use crate::core::domain::state::{
     AllowlistRule, ProofSuiteStep, has_unsafe_windows_path_syntax, is_forbidden_shell_wrapper,
     validate_program_name,
@@ -911,6 +912,95 @@ pub fn validate_extra_watched_paths(paths: &[String]) -> Result<(), ArlogError> 
         }
     }
     Ok(())
+}
+
+const NON_CODE_EXTENSIONS: &[&str] = &["md", "txt", "rst", "adoc", "svg", "png"];
+
+/// Pure deterministic check classifying whether a recorded relative file path is strictly
+/// non-code documentation/asset/metadata (`*.{md,txt,rst,adoc,svg,png}`, extensionless files
+/// under `docs/`, or extensionless `LICENSE*` / `CHANGELOG*` files). Rejects traversal (`..`),
+/// absolute paths, comma-smuggled strings, control/invisible characters, and code/config
+/// extensions (including under `docs/` or `.arlog/`).
+pub fn is_non_code_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(',')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_invisible_spoof_char(c))
+    {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut rel = normalized.as_str();
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.as_bytes().get(1) == Some(&b':')
+    {
+        return false;
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+
+    let lower = rel.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or("");
+    if let Some((stem, ext)) = basename.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        // Any file with an extension must have an explicitly allowlisted non-code extension
+        // (prevents code/config smuggling such as `docs/build.rs`, `.arlog/config.json`, `LICENSE.rs`).
+        return NON_CODE_EXTENSIONS.contains(&ext);
+    }
+
+    lower.starts_with("docs/")
+        || basename.starts_with("license")
+        || basename.starts_with("changelog")
+}
+
+/// Sanitizes a truncated relative workspace path for ledger persistence: strips control,
+/// BiDi, and invisible spoof characters and truncates safely at a UTF-8 boundary within
+/// `<= MAX_DIGEST_TRUNCATED_PATH_BYTES` (256 B).
+pub fn sanitize_truncated_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_DIGEST_TRUNCATED_PATH_BYTES));
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || is_invisible_spoof_char(ch) {
+            '?'
+        } else {
+            ch
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > MAX_DIGEST_TRUNCATED_PATH_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    if out.is_empty() {
+        "(unnamed)".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Formats bounded truncation reasons and sample paths for CLI/audit/error diagnostics.
+pub fn format_truncation_diagnostics(
+    reasons: &[DigestTruncationReason],
+    paths: &[String],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !reasons.is_empty() {
+        let joined: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+        parts.push(format!("reasons=[{}]", joined.join(",")));
+    }
+    if !paths.is_empty() {
+        parts.push(format!("paths=[{}]", paths.join(", ")));
+    }
+    parts.join(" ")
 }
 
 #[cfg(test)]

@@ -210,6 +210,7 @@ impl SessionState {
                 session_id,
                 supersedes_seq,
                 is_proof_waiver,
+                waiver_kind,
                 ..
             } => {
                 self.decisions.insert(
@@ -221,6 +222,7 @@ impl SessionState {
                         authority_tier: *authority_tier,
                         session_id: session_id.clone(),
                         is_proof_waiver: *is_proof_waiver,
+                        waiver_kind: *waiver_kind,
                         superseded_by: None,
                         summary: truncate_utf8_summary(decision, MAX_DECISION_SUMMARY_BYTES),
                     },

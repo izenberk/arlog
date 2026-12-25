@@ -119,6 +119,7 @@ fn o1_event_jsonl_round_trip_all_variants() {
             session_id: "2026-10-21-001".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: true,
+            waiver_kind: None,
         },
         EventDetail::SecurityAudit {
             violation_type: SecurityViolation::AllowlistDenied,
@@ -578,6 +579,7 @@ fn o7_root_and_fork_state_initialization() {
             authority_tier: AuthorityTier::HumanCli,
             session_id: "2026-10-21-001".to_owned(),
             is_proof_waiver: true,
+            waiver_kind: None,
             superseded_by: None,
             summary: Some("Waived docs proof".to_owned()),
         },
@@ -1080,6 +1082,7 @@ fn rt_high2_secret_debug_redaction_and_event_zeroize() {
         authority_tier: AuthorityTier::HumanCli,
         supersedes_seq: None,
         is_proof_waiver: false,
+        waiver_kind: None,
     };
     let dec_dbg = format!("{dec:?}");
     assert!(!dec_dbg.contains("approve-with-key-999"));
@@ -1196,6 +1199,7 @@ fn rt_med1_illegal_domain_states_rejected() {
         session_id: "s1".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: true,
+        waiver_kind: None,
     };
     assert!(matches!(
         agent_waiver.validate(),
@@ -1215,6 +1219,7 @@ fn rt_med1_illegal_domain_states_rejected() {
         session_id: "s1".to_owned(),
         supersedes_seq: None,
         is_proof_waiver: true,
+        waiver_kind: None,
     };
     assert!(matches!(
         taskless_waiver.validate(),
@@ -1411,6 +1416,7 @@ fn o1_reducer_tracks_failed_proofs_recency_and_decision_summary() {
             session_id: "2026-12-04-001".to_owned(),
             supersedes_seq: None,
             is_proof_waiver: false,
+            waiver_kind: None,
         },
     };
     state.apply_event(&dec_ev);

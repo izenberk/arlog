@@ -86,6 +86,8 @@ fn clean_git(sha: &str) -> GitStateBinding {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     }
 }
 
@@ -97,6 +99,8 @@ fn dirty_git(sha: &str) -> GitStateBinding {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     }
 }
 
@@ -1312,6 +1316,8 @@ fn redteam_high1_unverified_revoked_tampered_mutated_proofs_cannot_suppress_cros
             untracked_policy: UntrackedPolicy::IncludeContent,
             digest_truncated: false,
             mutated_during_proof: true,
+            truncation_reasons: Vec::new(),
+            truncated_paths: Vec::new(),
         };
         let cmd_b = make_v2_cmd(ws, mutated_git, signer_b, Some(linux_env.clone()), false);
         cmd_b.run_proof("main", "t-r2", "cargo", &["test"]).unwrap();
@@ -1437,6 +1443,7 @@ fn redteam_high2_human_waiver_enforces_attestation_in_enrolled_workspace() {
                 authority_tier: AuthorityTier::HumanCli,
                 supersedes_seq: None,
                 is_proof_waiver: true,
+                waiver_kind: None,
             },
         )
         .unwrap();

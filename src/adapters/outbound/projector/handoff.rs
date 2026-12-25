@@ -864,6 +864,7 @@ fn format_delta_event(
             session_id: _,
             supersedes_seq,
             is_proof_waiver,
+            waiver_kind: _,
         } => {
             if let Some(req_id) = request_id {
                 let _ = writeln!(

@@ -6,8 +6,10 @@ mod machine;
 mod policy;
 mod relay;
 mod sessions;
+mod signals;
 pub mod skill;
 mod stats;
+mod suite;
 mod sync;
 mod sync_remote;
 mod sync_remote_config;
@@ -115,6 +117,15 @@ where
             stdout,
             stderr,
         ),
+        Command::Suite(suite_args) => suite::handle_suite(
+            suite_args,
+            cwd,
+            workspace_override,
+            branch_override,
+            tz_flag,
+            stdout,
+            stderr,
+        ),
         Command::Policy(policy_args) => policy::handle_policy(
             policy_args,
             cwd,
@@ -122,6 +133,7 @@ where
             branch_override,
             tz_flag,
             stdout,
+            stderr,
         ),
         Command::Mcp(mcp_args) => match resolve_cli_or_env_tz(tz_flag) {
             Ok(tz_override) => {
@@ -220,7 +232,7 @@ where
                 }
                 Command::Status(a) => handlers::handle_status(a, &rt, branch_override, stdout),
                 Command::Report(a) => handlers::handle_report(a, &rt, branch_override, stdout),
-                Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),
+                Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout, stderr),
                 Command::Stats(a) => stats::handle_stats(a, &rt, branch_override, stdout),
                 Command::Audit(a) => audit::handle_audit(a, &rt, branch_override, stdout),
                 Command::Show(a) => audit::handle_show(a, &rt, branch_override, stdout),
@@ -243,6 +255,7 @@ where
                 Command::Branch(a) => sessions::handle_branch(a, &rt, branch_override, stdout),
                 Command::Claim(a) => handlers::handle_claim(a, &rt, branch_override, stdout),
                 Command::Init(_)
+                | Command::Suite(_)
                 | Command::Policy(_)
                 | Command::Mcp(_)
                 | Command::Machine(_)

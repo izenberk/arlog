@@ -797,6 +797,8 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     });
     let mutated_git = Some(GitStateBinding::Git {
         head_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
@@ -805,6 +807,8 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: false,
         mutated_during_proof: true,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     });
     let dirty_trunc_git = Some(GitStateBinding::Git {
         head_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
@@ -813,6 +817,8 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
         untracked_policy: UntrackedPolicy::IncludeContent,
         digest_truncated: true,
         mutated_during_proof: false,
+        truncation_reasons: Vec::new(),
+        truncated_paths: Vec::new(),
     });
 
     let e1 = make_ev(

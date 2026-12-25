@@ -7,10 +7,10 @@ use crate::core::domain::{
     DEFAULT_AUDIT_DIGEST_MAX_CHARS, EnvFingerprint, Event, EventDetail, GitStateBinding,
     MAX_AUDIT_DIGEST_BYTES, MAX_AUDIT_DIGEST_MAX_CHARS, MIN_AUDIT_DIGEST_MAX_CHARS,
     MachineRegistry, PolicySealStatus, ProofStage, RequiredCompletionSuite, SecurityViolation,
-    SessionState, TaskRecord, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, VERIFIER_ACTOR,
+    SessionState, TaskRecord, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, VERIFIER_ACTOR, WaiverKind,
     evaluate_required_suite_coverage, find_suspicious_test_modification,
-    output_indicates_zero_tests, strip_invisible_spoof_chars, truncate_utf8_summary,
-    validate_identifier,
+    format_truncation_diagnostics, is_non_code_path, output_indicates_zero_tests,
+    strip_invisible_spoof_chars, truncate_utf8_summary, validate_identifier,
 };
 use crate::core::ports::{Hasher, NoopSignatureVerifier, SignatureVerifier};
 use crate::core::services::replay::verify_event_chain;
@@ -84,6 +84,7 @@ pub enum RiskFlagCode {
     UntrustedMachineSignature,
     UnverifiedProof,
     WaiverCompletion,
+    NonCodeWaiverCodeDiff,
     ProofMutatedWorkspace,
     ProofDigestTruncated,
     UnresolvedBlockingGate,
@@ -107,6 +108,8 @@ pub enum RiskFlagCode {
     StaleOpenTask,
     MissingTaskRationale,
     SupersededProofRisk,
+    NonCodeWaiverCompletion,
+    CrossTaskProofReuse,
     SingleIdentityExecution,
 }
 
@@ -119,6 +122,7 @@ impl RiskFlagCode {
             Self::UntrustedMachineSignature => "UNTRUSTED_MACHINE_SIGNATURE",
             Self::UnverifiedProof => "UNVERIFIED_PROOF",
             Self::WaiverCompletion => "WAIVER_COMPLETION",
+            Self::NonCodeWaiverCodeDiff => "NON_CODE_WAIVER_CODE_DIFF",
             Self::ProofMutatedWorkspace => "PROOF_MUTATED_WORKSPACE",
             Self::ProofDigestTruncated => "PROOF_DIGEST_TRUNCATED",
             Self::UnresolvedBlockingGate => "UNRESOLVED_BLOCKING_GATE",
@@ -142,6 +146,8 @@ impl RiskFlagCode {
             Self::StaleOpenTask => "STALE_OPEN_TASK",
             Self::MissingTaskRationale => "MISSING_TASK_RATIONALE",
             Self::SupersededProofRisk => "SUPERSEDED_PROOF_RISK",
+            Self::NonCodeWaiverCompletion => "NON_CODE_WAIVER_COMPLETION",
+            Self::CrossTaskProofReuse => "CROSS_TASK_PROOF_REUSE",
             Self::SingleIdentityExecution => "SINGLE_IDENTITY_EXECUTION",
         }
     }
@@ -154,6 +160,7 @@ pub struct AuditExtraContext {
     pub external_symlinks: Vec<String>,
     pub live_git_error: Option<String>,
     pub torn_tail_reason: Option<String>,
+    pub allow_cross_task_proof_reuse: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -403,6 +410,7 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
             suite,
             req.task.as_deref(),
             req.since_seq,
+            extra.allow_cross_task_proof_reuse,
             &mut flags,
         );
     }
@@ -656,6 +664,19 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
         }
     }
 
+    let mut cited_proof_seqs: BTreeSet<u64> = BTreeSet::new();
+    for rec in state.tasks.values() {
+        match rec.completion_evidence.as_ref() {
+            Some(CompletionEvidence::Proof { seq }) => {
+                cited_proof_seqs.insert(*seq);
+            }
+            Some(CompletionEvidence::ProofSet { seqs }) => {
+                cited_proof_seqs.extend(seqs.iter().copied());
+            }
+            Some(CompletionEvidence::HumanWaiver { .. }) | None => {}
+        }
+    }
+
     let mut grouped: BTreeMap<(RiskSeverity, RiskFlagCode, String), (u64, usize)> = BTreeMap::new();
     let mut grouped_env_mismatch: BTreeMap<String, (u64, usize, String)> = BTreeMap::new();
 
@@ -674,14 +695,7 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
             continue;
         };
 
-        let task_rec = state.tasks.get(task.as_str());
-        let is_cited = task_rec
-            .and_then(|r| r.completion_evidence.as_ref())
-            .is_some_and(|ce| match ce {
-                CompletionEvidence::Proof { seq } => *seq == ev.seq,
-                CompletionEvidence::ProofSet { seqs } => seqs.contains(&ev.seq),
-                CompletionEvidence::HumanWaiver { .. } => false,
-            });
+        let is_cited = cited_proof_seqs.contains(&ev.seq);
 
         if !verified_by_os {
             record_grouped(
@@ -799,6 +813,8 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
         }
     }
 
+    let event_by_seq: BTreeMap<u64, &Event> = all_events.iter().map(|ev| (ev.seq, ev)).collect();
+
     for ((severity, code, task), (latest_seq, count)) in grouped {
         let label = match code {
             RiskFlagCode::UnverifiedProof => "proof not verified by OS",
@@ -813,11 +829,31 @@ fn collect_proof_flags<H: Hasher, V: SignatureVerifier>(
             }
             _ => "proof risk condition",
         };
-        let detail = if count > 1 {
+        let mut raw_detail = if count > 1 {
             format!("{count}x {label} (latest #{latest_seq})")
         } else {
             format!("{label} (#{latest_seq})")
         };
+        if code == RiskFlagCode::ProofDigestTruncated
+            && let Some(ev) = event_by_seq.get(&latest_seq)
+            && let EventDetail::Proof {
+                git_state:
+                    Some(GitStateBinding::Git {
+                        truncation_reasons,
+                        truncated_paths,
+                        ..
+                    }),
+                ..
+            } = &ev.detail
+        {
+            let diag = format_truncation_diagnostics(truncation_reasons, truncated_paths);
+            if !diag.is_empty() {
+                raw_detail.push_str(": ");
+                raw_detail.push_str(&diag);
+            }
+        }
+        let detail =
+            truncate_utf8_summary(&raw_detail, MAX_FLAG_DETAIL_BYTES).unwrap_or(raw_detail);
         flags.push(AuditRiskFlag {
             severity,
             code,
@@ -947,6 +983,7 @@ fn collect_required_suite_flags<H: Hasher, V: SignatureVerifier>(
     suite: &RequiredCompletionSuite,
     task_filter: Option<&str>,
     since_seq: Option<u64>,
+    allow_cross_task_proof_reuse: bool,
     flags: &mut Vec<AuditRiskFlag>,
 ) {
     let event_by_seq: BTreeMap<u64, &Event> = events.iter().map(|ev| (ev.seq, ev)).collect();
@@ -1017,7 +1054,18 @@ fn collect_required_suite_flags<H: Hasher, V: SignatureVerifier>(
                 cmd_blake3,
                 ..
             } = &ev.detail
-                && task == name
+                && (task == name
+                    || (allow_cross_task_proof_reuse
+                        && matches!(
+                            git_state,
+                            Some(GitStateBinding::Git {
+                                head_sha: Some(_),
+                                is_dirty: false,
+                                digest_truncated: false,
+                                mutated_during_proof: false,
+                                ..
+                            })
+                        )))
                 && !matches!(
                     git_state,
                     Some(GitStateBinding::Git {
@@ -1063,22 +1111,113 @@ fn collect_task_flags(
     flags: &mut Vec<AuditRiskFlag>,
 ) {
     let task_activity = compute_task_last_activity(state, events);
+    let event_by_seq: BTreeMap<u64, &Event> = events.iter().map(|ev| (ev.seq, ev)).collect();
 
     for (name, rec) in &state.tasks {
         if task_filter.is_some_and(|t| name != t) {
             continue;
         }
 
-        if rec.status == TaskStatus::Completed
-            && let Some(CompletionEvidence::HumanWaiver { decision_seq }) = &rec.completion_evidence
-        {
-            flags.push(AuditRiskFlag {
-                severity: RiskSeverity::High,
-                code: RiskFlagCode::WaiverCompletion,
-                task: Some(name.clone()),
-                seq: Some(*decision_seq),
-                detail: format!("completed via Tier-2 human waiver #{decision_seq}"),
-            });
+        if rec.status == TaskStatus::Completed {
+            match &rec.completion_evidence {
+                Some(CompletionEvidence::HumanWaiver { decision_seq }) => {
+                    let waiver_kind = state
+                        .decisions
+                        .get(decision_seq)
+                        .and_then(|d| d.waiver_kind);
+                    if waiver_kind == Some(WaiverKind::NonCode) {
+                        if let Some(offending) =
+                            find_first_code_diff_path_for_task(name, rec, events)
+                        {
+                            let raw = format!(
+                                "non-code waiver #{decision_seq} cited on task with code/config diff `{offending}`"
+                            );
+                            flags.push(AuditRiskFlag {
+                                severity: RiskSeverity::High,
+                                code: RiskFlagCode::NonCodeWaiverCodeDiff,
+                                task: Some(name.clone()),
+                                seq: Some(*decision_seq),
+                                detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "non-code waiver #{decision_seq} cited with code/config diff"
+                                        )
+                                    }),
+                            });
+                        } else {
+                            flags.push(AuditRiskFlag {
+                                severity: RiskSeverity::Low,
+                                code: RiskFlagCode::NonCodeWaiverCompletion,
+                                task: Some(name.clone()),
+                                seq: Some(*decision_seq),
+                                detail: format!(
+                                    "completed via Tier-2 non-code human waiver #{decision_seq}"
+                                ),
+                            });
+                        }
+                    } else {
+                        flags.push(AuditRiskFlag {
+                            severity: RiskSeverity::High,
+                            code: RiskFlagCode::WaiverCompletion,
+                            task: Some(name.clone()),
+                            seq: Some(*decision_seq),
+                            detail: format!("completed via Tier-2 human waiver #{decision_seq}"),
+                        });
+                    }
+                }
+                Some(CompletionEvidence::Proof { seq }) => {
+                    if let Some(ev) = event_by_seq.get(seq)
+                        && let EventDetail::Proof {
+                            task: proof_task, ..
+                        } = &ev.detail
+                        && proof_task != name
+                    {
+                        let raw = format!(
+                            "reused clean-tree proof #{seq} originally recorded for task `{proof_task}`"
+                        );
+                        flags.push(AuditRiskFlag {
+                            severity: RiskSeverity::Low,
+                            code: RiskFlagCode::CrossTaskProofReuse,
+                            task: Some(name.clone()),
+                            seq: Some(*seq),
+                            detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                                .unwrap_or_else(|| format!("reused cross-task proof #{seq}")),
+                        });
+                    }
+                }
+                Some(CompletionEvidence::ProofSet { seqs }) => {
+                    let mut reused_sources: BTreeSet<&str> = BTreeSet::new();
+                    let mut latest_reused_seq: Option<u64> = None;
+                    for &seq in seqs {
+                        if let Some(ev) = event_by_seq.get(&seq)
+                            && let EventDetail::Proof {
+                                task: proof_task, ..
+                            } = &ev.detail
+                            && proof_task != name
+                        {
+                            reused_sources.insert(proof_task.as_str());
+                            latest_reused_seq =
+                                Some(latest_reused_seq.map_or(seq, |prev| prev.max(seq)));
+                        }
+                    }
+                    if let Some(r_seq) = latest_reused_seq {
+                        let sources: Vec<&str> = reused_sources.into_iter().collect();
+                        let raw = format!(
+                            "reused clean-tree proof_set including proof #{r_seq} from task(s): {}",
+                            sources.join(", ")
+                        );
+                        flags.push(AuditRiskFlag {
+                            severity: RiskSeverity::Low,
+                            code: RiskFlagCode::CrossTaskProofReuse,
+                            task: Some(name.clone()),
+                            seq: Some(r_seq),
+                            detail: truncate_utf8_summary(&raw, MAX_FLAG_DETAIL_BYTES)
+                                .unwrap_or_else(|| format!("reused cross-task proof #{r_seq}")),
+                        });
+                    }
+                }
+                None => {}
+            }
         }
 
         if let Some(reclaim) = &rec.last_reclaim {
@@ -1164,6 +1303,63 @@ fn collect_task_flags(
             });
         }
     }
+}
+
+fn find_first_code_diff_path_for_task<'a>(
+    task_name: &str,
+    rec: &'a TaskRecord,
+    events: &'a [Event],
+) -> Option<&'a str> {
+    for ev in events {
+        match &ev.detail {
+            EventDetail::FileDiff {
+                task: Some(ev_task),
+                path,
+                paths,
+                ..
+            } if ev_task == task_name => {
+                if paths.is_empty() && path.contains(',') {
+                    for segment in path.split(',') {
+                        let trimmed = segment.trim();
+                        if !trimmed.is_empty() && !is_non_code_path(trimmed) {
+                            return Some(trimmed);
+                        }
+                    }
+                } else {
+                    let trimmed = path.trim();
+                    if !trimmed.is_empty() && !is_non_code_path(trimmed) {
+                        return Some(trimmed);
+                    }
+                }
+                for entry in paths {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() && !is_non_code_path(trimmed) {
+                        return Some(trimmed);
+                    }
+                }
+            }
+            EventDetail::StateUpdate {
+                task: ev_task,
+                artifacts,
+                ..
+            } if ev_task == task_name => {
+                for artifact in artifacts {
+                    let trimmed = artifact.trim();
+                    if !trimmed.is_empty() && !is_non_code_path(trimmed) {
+                        return Some(trimmed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for modified in &rec.modified_files {
+        let trimmed = modified.trim();
+        if !trimmed.is_empty() && !is_non_code_path(trimmed) {
+            return Some(trimmed);
+        }
+    }
+    None
 }
 
 fn map_security_violation_flag(violation: SecurityViolation) -> RiskFlagCode {

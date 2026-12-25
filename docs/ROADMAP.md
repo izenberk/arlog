@@ -50,11 +50,11 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] `arlog show <seq>` and `arlog proof-detail <seq>` for bounded UTF-8 proof output slicing, `--raw` piping, capture provenance, and `env_passed_keys` inspection (with `--session <ID>` parity and terminal text sanitization).
 - [x] Add `EventFilter` (`types`, `task`, `actor`, `stage`) and single-snapshot `scanned_tip_seq` parity to MCP `arlog_get_recent_events`.
 
-### Slice 42 — Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (`P1/P2`)
-- [ ] Tier-2 `arlog suite` / policy configuration commands with atomic lock + auto-seal.
-- [ ] Expand `init --preset` for `pnpm`/`yarn`/`bun` (Node) and `uv`/`mypy` (Python).
-- [ ] Wire cooperative `SIGINT`/`SIGTERM` shutdown into `arlog serve`, `arlog sync watch`, and `arlog tail --follow` (preserving connection drain and `Zeroizing` drop guards).
-- [ ] Dogfood follow-ups: `digest_truncated` path diagnostics, cross-task clean-tree proof reuse, and non-code task proof waiver design.
+### Slice 42 — Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (`P1/P2`) — **Done (Red-Team Hardened)**
+- [x] Tier-2 `arlog suite` (`list`, `show`, `add`, `remove`) & `arlog policy` (`show`, `set`, `env`, `denied-args`, `watched-paths`) commands with atomic lock + pre-parse seal check + rollback + auto-seal.
+- [x] Expand `init --preset` to 8 presets (`rust`, `node`, `pnpm`, `yarn`, `bun`, `go`, `python` + `mypy`, `python-uv` + `mypy`) with lockfile manifest hints.
+- [x] Wire cooperative `SIGINT`/`SIGTERM` (Unix) & `Ctrl-C`/`Ctrl-Break` (Windows) shutdown via `ctrlc` into `arlog serve run`, `arlog sync watch`, and `arlog tail --follow` (preserving connection drain and `Zeroizing` drop guards).
+- [x] Dogfood follow-ups: bounded additive `digest_truncated` reason/path diagnostics, opt-in clean-tree cross-task proof reuse (`allow_cross_task_proof_reuse`), and verifiable Tier-2 non-code proof waivers (`--waive-proof --waiver-kind non-code`).
 
 ### Slice 43 — Windows Release Packaging & Cross-Platform `arlog update` (`P1`)
 - [ ] Add `x86_64-pc-windows-msvc` `.zip` build & checksum artifacts to `.github/workflows/release.yml`.

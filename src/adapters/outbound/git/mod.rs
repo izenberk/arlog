@@ -205,7 +205,7 @@ impl GitWorkspaceStateProvider {
         &self,
         git_toplevel: &Path,
         entries: &[porcelain::PorcelainEntry],
-    ) -> Result<(Vec<String>, bool), ArlogError> {
+    ) -> Result<(Vec<String>, bool, Vec<String>), ArlogError> {
         let has_gitmodules = std::fs::symlink_metadata(git_toplevel.join(".gitmodules")).is_ok();
         let has_dir_entry = !has_gitmodules
             && entries.iter().any(|e| {
@@ -215,7 +215,7 @@ impl GitWorkspaceStateProvider {
                     .is_some_and(|m| m.file_type().is_dir())
             });
         if !has_gitmodules && !has_dir_entry {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, Vec::new()));
         }
 
         let out = self
@@ -239,8 +239,18 @@ impl GitWorkspaceStateProvider {
             .map(ToOwned::to_owned)
             .collect();
         raw_lines.sort();
+        let mut truncated_paths: Vec<String> = Vec::new();
         let mut truncated = raw_lines.len() > MAX_GIT_SUBMODULES;
         if truncated {
+            for overflow in raw_lines
+                .iter()
+                .skip(MAX_GIT_SUBMODULES)
+                .take(crate::core::domain::MAX_DIGEST_TRUNCATED_PATHS)
+            {
+                if let Some(sub_rel) = parse_submodule_status_path(overflow) {
+                    truncated_paths.push(sub_rel.to_owned());
+                }
+            }
             raw_lines.truncate(MAX_GIT_SUBMODULES);
         }
 
@@ -301,11 +311,28 @@ impl GitWorkspaceStateProvider {
                             tracked_symlinks_truncated: false,
                             submodule_lines: &[],
                             submodules_truncated: false,
+                            submodule_truncated_paths: &[],
                             extra_watched_paths: &[],
                             caps: self.caps,
                         })?;
                         if sub_digest.truncated {
                             truncated = true;
+                            if sub_digest.truncated_paths.is_empty() {
+                                if truncated_paths.len()
+                                    < crate::core::domain::MAX_DIGEST_TRUNCATED_PATHS
+                                {
+                                    truncated_paths.push(sub_rel.to_owned());
+                                }
+                            } else {
+                                for p in &sub_digest.truncated_paths {
+                                    if truncated_paths.len()
+                                        >= crate::core::domain::MAX_DIGEST_TRUNCATED_PATHS
+                                    {
+                                        break;
+                                    }
+                                    truncated_paths.push(format!("{sub_rel}/{p}"));
+                                }
+                            }
                         }
                         full_entry.push_str(" dirty:");
                         full_entry.push_str(&sub_digest.digest);
@@ -315,7 +342,7 @@ impl GitWorkspaceStateProvider {
             enriched.push(full_entry);
         }
 
-        Ok((enriched, truncated))
+        Ok((enriched, truncated, truncated_paths))
     }
 
     fn collect_tracked_symlinks(&self) -> Result<(Vec<String>, bool), ArlogError> {
@@ -442,7 +469,7 @@ impl GitWorkspaceStateProvider {
         };
 
         let (tracked_symlinks, tracked_symlinks_truncated) = self.collect_tracked_symlinks()?;
-        let (submodule_lines, submodules_truncated) =
+        let (submodule_lines, submodules_truncated, submodule_truncated_paths) =
             self.probe_submodules(&git_toplevel, &entries)?;
 
         let digest_res = compute_working_tree_digest(&DigestInputs {
@@ -455,6 +482,7 @@ impl GitWorkspaceStateProvider {
             tracked_symlinks_truncated,
             submodule_lines: &submodule_lines,
             submodules_truncated,
+            submodule_truncated_paths: &submodule_truncated_paths,
             extra_watched_paths: &self.extra_watched_paths,
             caps: self.caps,
         })?;
@@ -467,6 +495,8 @@ impl GitWorkspaceStateProvider {
                 untracked_policy: self.untracked_policy,
                 digest_truncated: digest_res.truncated,
                 mutated_during_proof: false,
+                truncation_reasons: digest_res.truncation_reasons,
+                truncated_paths: digest_res.truncated_paths,
             },
             external_symlinks: digest_res.external_symlinks,
         })

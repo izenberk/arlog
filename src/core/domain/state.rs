@@ -15,7 +15,7 @@ use crate::core::domain::bounds::{
 };
 use crate::core::domain::event::{
     A2HIntent, AuthorityTier, CompletionEvidence, EnvFingerprint, Event, GitStateBinding,
-    ProofStage, SecurityViolation, TaskStatus, UntrackedPolicy,
+    ProofStage, SecurityViolation, TaskStatus, UntrackedPolicy, WaiverKind,
 };
 use crate::core::domain::policy::{
     ProofEnvPolicy, ProofSandboxConfig, RequiredCompletionSuite, allowlist_permits_command,
@@ -273,6 +273,8 @@ pub struct RecordedDecision {
     pub authority_tier: AuthorityTier,
     pub session_id: String,
     pub is_proof_waiver: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiver_kind: Option<WaiverKind>,
     pub superseded_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -472,6 +474,8 @@ pub struct Config {
     pub extra_watched_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_git_binding: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_cross_task_proof_reuse: bool,
 }
 
 impl Default for Config {
@@ -494,6 +498,7 @@ impl Default for Config {
             denied_arg_patterns: Vec::new(),
             extra_watched_paths: Vec::new(),
             require_git_binding: false,
+            allow_cross_task_proof_reuse: false,
         }
     }
 }
@@ -838,6 +843,7 @@ pub struct HumanDecisionInput {
     pub authority_tier: AuthorityTier,
     pub supersedes_seq: Option<u64>,
     pub is_proof_waiver: bool,
+    pub waiver_kind: Option<WaiverKind>,
 }
 
 impl fmt::Debug for HumanDecisionInput {
@@ -850,6 +856,7 @@ impl fmt::Debug for HumanDecisionInput {
             .field("authority_tier", &self.authority_tier)
             .field("supersedes_seq", &self.supersedes_seq)
             .field("is_proof_waiver", &self.is_proof_waiver)
+            .field("waiver_kind", &self.waiver_kind)
             .finish()
     }
 }
