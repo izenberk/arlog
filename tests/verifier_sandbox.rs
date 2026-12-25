@@ -378,6 +378,10 @@ fn o3_scrubbed_env_pinned_cwd_and_null_stdin() {
                 .iter()
                 .chain(WINDOWS_SAFE_ENV_BASELINE.iter())
                 .any(|a| a.eq_ignore_ascii_case(key))
+        } else if cfg!(target_os = "macos") && *key == "__CF_USER_TEXT_ENCODING" {
+            // CoreFoundation/launchd injects __CF_USER_TEXT_ENCODING into spawned macOS
+            // processes even after Command::env_clear().
+            true
         } else {
             allowed.contains(key)
         };
@@ -471,13 +475,7 @@ fn o5_timeout_kills_process_group_and_redacts_partial_output() {
         dir.path(),
         vec![
             rule_for_helper("helper_timeout_with_grandchild", None),
-            AllowlistRule {
-                program: "/usr/bin/python3".to_owned(),
-                allowed_arg_prefixes: vec!["-c".to_owned()],
-                // Allow enough headroom for macOS's `/usr/bin/python3` xcrun shim startup
-                // before the timeout fires.
-                timeout_secs: Some(3),
-            },
+            rule_for_helper("helper_sigign_with_grandchild", Some(1)),
         ],
         builtin_redactor(),
     )
@@ -520,35 +518,45 @@ fn o5_timeout_kills_process_group_and_redacts_partial_output() {
         );
     }
 
-    // Also exercise SIGTERM-ignored -> 2s grace -> SIGKILL escalation when python3 is present
+    // Also exercise SIGTERM-ignored -> 2s grace -> SIGKILL escalation via native Rust helper
+    // (avoids macOS `/usr/bin/python3` xcrun shim cold-startup latency on Intel runners).
     #[cfg(unix)]
-    if Path::new("/usr/bin/python3").exists() {
-        let script = r#"
-import signal, subprocess, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-p = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
-with open("sigign_gc.pid", "w") as f:
-    f.write(str(p.pid))
-print("SIGIGN_DIAG ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ", flush=True)
-time.sleep(60)
-"#;
+    {
         let start = Instant::now();
-        let py_res = verifier
-            .execute_proof("/usr/bin/python3", &["-c", script], 10, 4096)
+        let sigign_res = verifier
+            .execute_proof(
+                &exe,
+                &[
+                    "--exact",
+                    "helper_sigign_with_grandchild",
+                    "--ignored",
+                    "--nocapture",
+                ],
+                10,
+                4096,
+            )
             .expect("sigterm-ignored timeout returns Ok");
         let elapsed = start.elapsed();
-        assert!(py_res.timed_out);
-        assert_ne!(py_res.exit_code, 0);
-        assert!(py_res.output_snippet.contains("SIGIGN_DIAG"));
-        assert!(py_res.output_snippet.contains("[REDACTED:GITHUB_TOKEN]"));
+        assert!(sigign_res.timed_out);
+        assert_ne!(sigign_res.exit_code, 0);
         assert!(
-            !py_res
+            sigign_res.output_snippet.contains("SIGIGN_DIAG"),
+            "output: {}",
+            sigign_res.output_snippet
+        );
+        assert!(
+            sigign_res
+                .output_snippet
+                .contains("[REDACTED:GITHUB_TOKEN]")
+        );
+        assert!(
+            !sigign_res
                 .output_snippet
                 .contains("ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         );
         assert!(
-            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_secs(9),
-            "expected ~3s timeout + 2s grace -> SIGKILL, took {elapsed:?}"
+            elapsed >= Duration::from_millis(2_500) && elapsed < Duration::from_secs(8),
+            "expected ~1s timeout + 2s grace -> SIGKILL, took {elapsed:?}"
         );
         let gc_pid: i32 = fs::read_to_string(dir.path().join("sigign_gc.pid"))
             .expect("sigign grandchild pid")
@@ -826,38 +834,38 @@ fn rt_high2_error_cmd_redacts_secrets() {
 #[test]
 #[cfg(unix)]
 fn rt_med2_sigterm_handler_exiting_zero_still_reports_timeout_nonzero() {
-    if !Path::new("/usr/bin/python3").exists() {
-        return;
-    }
     let dir = TempDir::new().expect("tempdir");
     let verifier = OsProofVerifier::new(
         dir.path(),
-        vec![AllowlistRule {
-            program: "/usr/bin/python3".to_owned(),
-            allowed_arg_prefixes: vec!["-c".to_owned()],
-            // Allow enough headroom for macOS's `/usr/bin/python3` xcrun shim startup
-            // before SIGTERM is sent.
-            timeout_secs: Some(3),
-        }],
+        vec![rule_for_helper("helper_trap_sigterm_exit_zero", Some(1))],
         builtin_redactor(),
     )
     .expect("verifier");
 
-    let script = r#"
-import signal, sys, time
-signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-print("TRAPPED_TERM_READY", flush=True)
-time.sleep(60)
-"#;
+    let exe = current_exe_str();
     let res = verifier
-        .execute_proof("/usr/bin/python3", &["-c", script], 10, 4096)
+        .execute_proof(
+            &exe,
+            &[
+                "--exact",
+                "helper_trap_sigterm_exit_zero",
+                "--ignored",
+                "--nocapture",
+            ],
+            10,
+            4096,
+        )
         .expect("timeout returns Ok");
     assert!(res.timed_out);
     assert_eq!(
         res.exit_code, 124,
         "child exiting 0 on SIGTERM after timeout must still map to non-zero 124"
     );
-    assert!(res.output_snippet.contains("TRAPPED_TERM_READY"));
+    assert!(
+        res.output_snippet.contains("TRAPPED_TERM_READY"),
+        "output: {}",
+        res.output_snippet
+    );
 }
 
 // ============================================================================
@@ -941,6 +949,44 @@ fn helper_timeout_with_grandchild() {
     println!("BEFORE_HANG_DIAGNOSTIC ghp_1234567890abcdefghijklmnopqrstuvwxyz");
     let _ = io::stdout().flush();
     let _ = child.wait();
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sigign_leaf() {
+    let _ = ctrlc::set_handler(|| {});
+    fs::write("sigign_gc.pid", std::process::id().to_string()).expect("write sigign gc pid");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_sigign_with_grandchild() {
+    let _ = ctrlc::set_handler(|| {});
+    let exe = current_exe_str();
+    let mut child = Command::new(&exe)
+        .args(["--exact", "helper_sigign_leaf", "--ignored"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn sigign grandchild");
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !Path::new("sigign_gc.pid").exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("SIGIGN_DIAG ghp_9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    let _ = io::stdout().flush();
+    let _ = child.wait();
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by verifier acceptance tests"]
+fn helper_trap_sigterm_exit_zero() {
+    let _ = ctrlc::set_handler(|| std::process::exit(0));
+    println!("TRAPPED_TERM_READY");
+    let _ = io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(60));
 }
 
 #[test]
