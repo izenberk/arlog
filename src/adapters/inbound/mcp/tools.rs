@@ -8,12 +8,15 @@ use crate::core::domain::{
     A2HIntent, AuthorityTier, CompletionEvidence, DEFAULT_AUDIT_DIGEST_MAX_CHARS,
     DEFAULT_PROOF_DETAIL_MAX_BYTES, DEFAULT_TASK_HANDOFF_BYTES, EventDetail, HumanDecisionInput,
     HumanRequestInput, MAX_AUDIT_DIGEST_MAX_CHARS, MAX_PROOF_DETAIL_MAX_BYTES,
-    MAX_TASK_HANDOFF_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS, MIN_PROOF_DETAIL_MAX_BYTES,
-    MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage, TaskClaimAction, TaskStatus,
-    UNTRUSTED_DATA_TRUST_LABEL,
+    MAX_TAIL_TYPE_FILTERS, MAX_TASK_HANDOFF_BYTES, MIN_AUDIT_DIGEST_MAX_CHARS,
+    MIN_PROOF_DETAIL_MAX_BYTES, MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage,
+    TaskClaimAction, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, validate_branch_name,
 };
 use crate::core::ports::{CommandPort, LedgerStore, QueryPort};
-use crate::core::services::{AuditDigestRequest, AuditExtraContext, ProofDetailRequest};
+use crate::core::services::{
+    AuditDigestRequest, AuditExtraContext, EventFilter, EventKind, ProofDetailRequest,
+    parse_proof_stage_filter,
+};
 use crate::error::ArlogError;
 
 use super::protocol::ProtocolError;
@@ -57,6 +60,10 @@ struct GetRecentEventsArgs {
     branch: Option<String>,
     limit: Option<usize>,
     since_seq: Option<u64>,
+    types: Option<Vec<String>>,
+    task: Option<String>,
+    actor: Option<String>,
+    stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -665,12 +672,57 @@ fn handle_get_recent_events(
     let branch = args.branch.as_deref().unwrap_or(active_branch);
     let limit = args.limit.unwrap_or(DEFAULT_MCP_RECENT_LIMIT);
 
-    match rt.query.get_recent_events(branch, limit, args.since_seq) {
-        Ok(events) => encode_json_result(
+    let mut types = Vec::new();
+    if let Some(raw_types) = args.types {
+        if raw_types.is_empty() {
+            return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+                field: "type",
+                reason: "must contain between 1 and 9 event types when provided",
+            });
+        }
+        if raw_types.len() > MAX_TAIL_TYPE_FILTERS {
+            return ToolDispatchOutcome::ToolError(ArlogError::InvalidInput {
+                field: "type",
+                reason: "exceeds maximum of 9 event type filters",
+            });
+        }
+        for raw_kind in &raw_types {
+            match EventKind::from_str_name(raw_kind) {
+                Ok(kind) => {
+                    if !types.contains(&kind) {
+                        types.push(kind);
+                    }
+                }
+                Err(err) => return ToolDispatchOutcome::ToolError(err),
+            }
+        }
+    }
+
+    let stage = match args.stage.as_deref() {
+        Some(raw_stage) => match parse_proof_stage_filter(raw_stage) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => return ToolDispatchOutcome::ToolError(err),
+        },
+        None => None,
+    };
+
+    let filter = EventFilter {
+        types,
+        task: args.task,
+        actor: args.actor,
+        stage,
+    };
+
+    match rt
+        .query
+        .get_filtered_events_with_tip(branch, &filter, limit, args.since_seq)
+    {
+        Ok((events, scanned_tip_seq)) => encode_json_result(
             &json!({
                 "data_trust": UNTRUSTED_DATA_TRUST_LABEL,
                 "branch": branch,
                 "count": events.len(),
+                "scanned_tip_seq": scanned_tip_seq,
                 "events": events,
             }),
             "serialize recent events",
@@ -1090,11 +1142,17 @@ fn handle_get_audit_digest(
         Err(out) => return out,
     };
     let branch = args.branch.as_deref().unwrap_or(active_branch);
+    if let Err(err) = validate_branch_name(branch) {
+        return ToolDispatchOutcome::ToolError(err);
+    }
     let req = AuditDigestRequest {
         task: args.task,
         since_seq: args.since_seq,
         max_chars: args.max_chars.unwrap_or(DEFAULT_AUDIT_DIGEST_MAX_CHARS),
     };
+    if let Err(err) = req.validate() {
+        return ToolDispatchOutcome::ToolError(err);
+    }
     let registry = match rt.store.load_machine_registry() {
         Ok(reg) => reg,
         Err(err) => return ToolDispatchOutcome::ToolError(err),
@@ -1172,14 +1230,36 @@ pub fn tool_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "arlog_get_recent_events",
-            "description": "Read recent ledger events on the target branch bounded by limit and optional monotonic since_seq cursor.",
+            "description": "Read recent ledger events on the target branch bounded by limit, optional monotonic since_seq cursor, and optional EventFilter (`types`, `task`, `actor`, `stage`). Returns `scanned_tip_seq` for cursor advancement.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "branch": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
-                    "since_seq": { "type": "integer", "minimum": 0 }
+                    "since_seq": { "type": "integer", "minimum": 0 },
+                    "types": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_TAIL_TYPE_FILTERS,
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "intent",
+                                "rationale",
+                                "tool_call",
+                                "file_diff",
+                                "proof",
+                                "state_update",
+                                "human_request",
+                                "human_decision",
+                                "security_audit"
+                            ]
+                        }
+                    },
+                    "task": { "type": "string" },
+                    "actor": { "type": "string" },
+                    "stage": { "type": "string", "enum": ["RED", "GREEN"] }
                 }
             }
         }),

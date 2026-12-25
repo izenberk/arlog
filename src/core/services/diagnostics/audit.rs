@@ -30,6 +30,21 @@ pub struct AuditDigestRequest {
     pub max_chars: usize,
 }
 
+impl AuditDigestRequest {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&self.max_chars) {
+            return Err(ArlogError::InvalidInput {
+                field: "max_chars",
+                reason: "must be between 512 and 16384 characters",
+            });
+        }
+        if let Some(task) = &self.task {
+            validate_identifier("task", task)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for AuditDigestRequest {
     fn default() -> Self {
         Self {
@@ -47,6 +62,17 @@ pub enum RiskSeverity {
     High,
     Medium,
     Low,
+}
+
+impl RiskSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -82,6 +108,43 @@ pub enum RiskFlagCode {
     MissingTaskRationale,
     SupersededProofRisk,
     SingleIdentityExecution,
+}
+
+impl RiskFlagCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BranchHalted => "BRANCH_HALTED",
+            Self::ChainIntegrityFailed => "CHAIN_INTEGRITY_FAILED",
+            Self::ConfigSealMismatch => "CONFIG_SEAL_MISMATCH",
+            Self::UntrustedMachineSignature => "UNTRUSTED_MACHINE_SIGNATURE",
+            Self::UnverifiedProof => "UNVERIFIED_PROOF",
+            Self::WaiverCompletion => "WAIVER_COMPLETION",
+            Self::ProofMutatedWorkspace => "PROOF_MUTATED_WORKSPACE",
+            Self::ProofDigestTruncated => "PROOF_DIGEST_TRUNCATED",
+            Self::UnresolvedBlockingGate => "UNRESOLVED_BLOCKING_GATE",
+            Self::TaskClaimViolation => "TASK_CLAIM_VIOLATION",
+            Self::SecurityAlert => "SECURITY_ALERT",
+            Self::ForcedClaimReclaim => "FORCED_CLAIM_RECLAIM",
+            Self::FailedProofUnrecovered => "FAILED_PROOF_UNRECOVERED",
+            Self::HighRetryLoop => "HIGH_RETRY_LOOP",
+            Self::CrossEnvProofMismatch => "CROSS_ENV_PROOF_MISMATCH",
+            Self::MissingRequiredSuiteProof => "MISSING_REQUIRED_SUITE_PROOF",
+            Self::ProofEnvUnscrubbed => "PROOF_ENV_UNSCRUBBED",
+            Self::ZeroTestsDetected => "ZERO_TESTS_DETECTED",
+            Self::TestSuiteModified => "TEST_SUITE_MODIFIED",
+            Self::AbandonedFailedTask => "ABANDONED_FAILED_TASK",
+            Self::ExternalSymlinkInTree => "EXTERNAL_SYMLINK_IN_TREE",
+            Self::PostCompletionDrift => "POST_COMPLETION_DRIFT",
+            Self::LiveWorkspaceProbeFailed => "LIVE_WORKSPACE_PROBE_FAILED",
+            Self::UnsealedConfig => "UNSEALED_CONFIG",
+            Self::ProofDirtyTree => "PROOF_DIRTY_TREE",
+            Self::ProofNonGit => "PROOF_NON_GIT",
+            Self::StaleOpenTask => "STALE_OPEN_TASK",
+            Self::MissingTaskRationale => "MISSING_TASK_RATIONALE",
+            Self::SupersededProofRisk => "SUPERSEDED_PROOF_RISK",
+            Self::SingleIdentityExecution => "SINGLE_IDENTITY_EXECUTION",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,6 +235,7 @@ fn is_zero(v: &usize) -> bool {
 pub struct AuditDigestOutput {
     pub digest: AuditDigest,
     pub serialized_json: String,
+    pub highest_severity: Option<RiskSeverity>,
 }
 
 pub fn build_audit_digest<H: Hasher>(
@@ -251,15 +315,7 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
     extra: &AuditExtraContext,
     req: &AuditDigestRequest,
 ) -> Result<AuditDigestOutput, ArlogError> {
-    if !(MIN_AUDIT_DIGEST_MAX_CHARS..=MAX_AUDIT_DIGEST_MAX_CHARS).contains(&req.max_chars) {
-        return Err(ArlogError::InvalidInput {
-            field: "max_chars",
-            reason: "must be between 512 and 16384 characters",
-        });
-    }
-    if let Some(task) = &req.task {
-        validate_identifier("task", task)?;
-    }
+    req.validate()?;
 
     let (hash_chain_verified, hash_chain_error) =
         match verify_event_chain(&state.branch, events, hasher) {
@@ -372,6 +428,8 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
             .then_with(|| a.task.cmp(&b.task))
     });
 
+    let highest_severity = flags.first().map(|f| f.severity);
+
     for flag in &mut flags {
         flag.detail = strip_invisible_spoof_chars(&flag.detail);
     }
@@ -410,6 +468,7 @@ pub fn build_audit_digest_with_extra_context<H: Hasher, V: SignatureVerifier>(
     Ok(AuditDigestOutput {
         digest,
         serialized_json,
+        highest_severity,
     })
 }
 

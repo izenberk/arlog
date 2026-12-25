@@ -205,6 +205,24 @@ pub struct ProofDetailRequest {
     pub max_bytes: usize,
 }
 
+impl ProofDetailRequest {
+    pub fn validate(&self) -> Result<(), ArlogError> {
+        if self.seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "must be >= 1",
+            });
+        }
+        if !(MIN_PROOF_DETAIL_MAX_BYTES..=MAX_PROOF_DETAIL_MAX_BYTES).contains(&self.max_bytes) {
+            return Err(ArlogError::InvalidInput {
+                field: "max_bytes",
+                reason: "must be between 1 and 16384 bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProofDetail {
     pub data_trust: &'static str,
@@ -242,32 +260,21 @@ pub struct ProofDetail {
     pub content: String,
 }
 
-pub fn extract_proof_detail(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventInspection {
+    pub data_trust: &'static str,
+    pub branch: String,
+    pub event: Event,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_detail: Option<ProofDetail>,
+}
+
+pub fn extract_proof_detail_from_event(
     branch: &str,
-    events: &[Event],
+    event: &Event,
     req: &ProofDetailRequest,
 ) -> Result<ProofDetail, ArlogError> {
-    if req.seq == 0 {
-        return Err(ArlogError::InvalidInput {
-            field: "seq",
-            reason: "must be >= 1",
-        });
-    }
-    if !(MIN_PROOF_DETAIL_MAX_BYTES..=MAX_PROOF_DETAIL_MAX_BYTES).contains(&req.max_bytes) {
-        return Err(ArlogError::InvalidInput {
-            field: "max_bytes",
-            reason: "must be between 1 and 16384 bytes",
-        });
-    }
-
-    let event =
-        events
-            .iter()
-            .find(|ev| ev.seq == req.seq)
-            .ok_or_else(|| ArlogError::EventNotFound {
-                branch: branch.to_owned(),
-                seq: req.seq,
-            })?;
+    req.validate()?;
 
     let EventDetail::Proof {
         task,
@@ -344,6 +351,25 @@ pub fn extract_proof_detail(
         next_offset: end,
         content,
     })
+}
+
+pub fn extract_proof_detail(
+    branch: &str,
+    events: &[Event],
+    req: &ProofDetailRequest,
+) -> Result<ProofDetail, ArlogError> {
+    req.validate()?;
+
+    let event =
+        events
+            .iter()
+            .find(|ev| ev.seq == req.seq)
+            .ok_or_else(|| ArlogError::EventNotFound {
+                branch: branch.to_owned(),
+                seq: req.seq,
+            })?;
+
+    extract_proof_detail_from_event(branch, event, req)
 }
 
 #[inline]

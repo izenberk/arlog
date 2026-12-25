@@ -176,7 +176,11 @@ impl WorkspaceRuntime {
             GitWorkspaceStateProvider::new(&root, config.effective_git_untracked_policy())
                 .with_extra_watched_paths(config.extra_watched_paths.clone()),
         );
-        let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
+        let local_env = if session_override.is_some() {
+            None
+        } else {
+            capture_canonical_local_env(&env_provider, redactor.as_ref())
+        };
         let command = build_command_service(
             &root,
             &store,
@@ -252,6 +256,9 @@ impl WorkspaceRuntime {
     }
 
     pub fn local_env(&self) -> Option<EnvFingerprint> {
+        if self.store.pinned_session().is_some() {
+            return None;
+        }
         capture_canonical_local_env(&self.env_provider, self.redactor.as_ref())
     }
 
@@ -344,7 +351,11 @@ impl WorkspaceRuntime {
             GitWorkspaceStateProvider::new(&self.root, config.effective_git_untracked_policy())
                 .with_extra_watched_paths(config.extra_watched_paths.clone()),
         );
-        let local_env = capture_canonical_local_env(&env_provider, redactor.as_ref());
+        let local_env = if self.store.pinned_session().is_some() {
+            None
+        } else {
+            capture_canonical_local_env(&env_provider, redactor.as_ref())
+        };
         self.command = build_command_service(
             &self.root,
             &self.store,

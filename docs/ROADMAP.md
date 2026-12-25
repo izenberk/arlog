@@ -45,10 +45,10 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] `arlog branch list` CLI parity with MCP `arlog_get_branch_state`.
 - [x] `arlog session archive` / `prune` management before hitting the `MAX_SYNC_SESSIONS` (1,024) sync ceiling.
 
-### Slice 41 — CLI Audit & Proof Inspection Parity (`P1`)
-- [ ] `arlog audit` CLI exposing the 30-rule audit engine (`--format json|text`, CI exit codes).
-- [ ] `arlog proof-detail` / `arlog show <seq>` for bounded proof output slicing and `env_passed_keys` inspection.
-- [ ] Add `EventFilter` (`type`, `task`, `actor`, `stage`) to MCP `arlog_get_recent_events`.
+### Slice 41 — CLI Audit & Proof Inspection Parity (`P1`) — **Done (Red-Team Hardened)**
+- [x] `arlog audit` CLI exposing the 30-rule audit engine (`--format json|text`, `--json`, `--fail-on <critical|high|medium|low>`, CI exit codes `0/1/2/3`, pre-truncation severity tracking, and ledger-only `--session <ID>` mode).
+- [x] `arlog show <seq>` and `arlog proof-detail <seq>` for bounded UTF-8 proof output slicing, `--raw` piping, capture provenance, and `env_passed_keys` inspection (with `--session <ID>` parity and terminal text sanitization).
+- [x] Add `EventFilter` (`types`, `task`, `actor`, `stage`) and single-snapshot `scanned_tip_seq` parity to MCP `arlog_get_recent_events`.
 
 ### Slice 42 — Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (`P1/P2`)
 - [ ] Tier-2 `arlog suite` / policy configuration commands with atomic lock + auto-seal.

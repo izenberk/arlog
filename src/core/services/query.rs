@@ -1,18 +1,21 @@
 use std::collections::BTreeMap;
 
 use crate::core::domain::{
-    AuthorityTier, CompletionGateSummary, EnvFingerprint, Event, MAX_HANDOFF_BUDGET_BYTES,
+    AuthorityTier, CompletionGateSummary, EnvFingerprint, Event, EventDetail,
+    MAX_HANDOFF_BUDGET_BYTES, MAX_PROOF_DETAIL_MAX_BYTES, MIN_PROOF_DETAIL_MAX_BYTES,
     MachineRegistry, PendingHumanGate, RecordedDecision, RequiredCompletionSuite, SaeRateWindow,
-    SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus, validate_branch_name,
-    validate_identifier, validate_task_handoff_budget,
+    SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus,
+    UNTRUSTED_DATA_TRUST_LABEL, validate_branch_name, validate_identifier,
+    validate_task_handoff_budget,
 };
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort, SignatureVerifier};
 use crate::error::ArlogError;
 
 use super::diagnostics::{
-    AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, LedgerStats,
-    ProofDetail, ProofDetailRequest, build_audit_digest_with_extra_context, compute_ledger_stats,
-    extract_proof_detail, filter_recent_events,
+    AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, EventInspection,
+    LedgerStats, ProofDetail, ProofDetailRequest, build_audit_digest_with_extra_context,
+    compute_ledger_stats, extract_proof_detail, extract_proof_detail_from_event,
+    filter_recent_events,
 };
 use super::replay::{
     AttestationVerificationSummary, replay_state_until, verify_event_attestations,
@@ -201,6 +204,7 @@ where
         req: &AuditDigestRequest,
     ) -> Result<AuditDigestOutput, ArlogError> {
         validate_branch_name(branch)?;
+        req.validate()?;
         let (state, events, torn_tail_reason) =
             self.store.read_branch_for_audit_with_anomalies(branch)?;
         let mut effective_extra = extra.clone();
@@ -231,12 +235,82 @@ where
         verify_event_attestations(branch, &events, registry, sig_verifier)
     }
 
+    pub fn get_event(&self, branch: &str, seq: u64) -> Result<Event, ArlogError> {
+        validate_branch_name(branch)?;
+        if seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "must be >= 1",
+            });
+        }
+        let events = self.store.read_all(branch)?;
+        events
+            .into_iter()
+            .find(|ev| ev.seq == seq)
+            .ok_or_else(|| ArlogError::EventNotFound {
+                branch: branch.to_owned(),
+                seq,
+            })
+    }
+
+    pub fn get_event_inspection(
+        &self,
+        branch: &str,
+        seq: u64,
+        proof_offset: usize,
+        proof_max_bytes: usize,
+        require_proof_slice_flags: bool,
+    ) -> Result<EventInspection, ArlogError> {
+        validate_branch_name(branch)?;
+        if seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "must be >= 1",
+            });
+        }
+        if !(MIN_PROOF_DETAIL_MAX_BYTES..=MAX_PROOF_DETAIL_MAX_BYTES).contains(&proof_max_bytes) {
+            return Err(ArlogError::InvalidInput {
+                field: "max_bytes",
+                reason: "must be between 1 and 16384 bytes",
+            });
+        }
+
+        let event = self.get_event(branch, seq)?;
+        if matches!(event.detail, EventDetail::Proof { .. }) {
+            let req = ProofDetailRequest {
+                seq,
+                offset: proof_offset,
+                max_bytes: proof_max_bytes,
+            };
+            let detail = extract_proof_detail_from_event(branch, &event, &req)?;
+            Ok(EventInspection {
+                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
+                branch: branch.to_owned(),
+                event,
+                proof_detail: Some(detail),
+            })
+        } else if require_proof_slice_flags {
+            Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "`--offset`, `--max-bytes`, and `--raw` are only valid for proof events",
+            })
+        } else {
+            Ok(EventInspection {
+                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
+                branch: branch.to_owned(),
+                event,
+                proof_detail: None,
+            })
+        }
+    }
+
     pub fn get_proof_detail(
         &self,
         branch: &str,
         req: &ProofDetailRequest,
     ) -> Result<ProofDetail, ArlogError> {
         validate_branch_name(branch)?;
+        req.validate()?;
         let events = self.store.read_all(branch)?;
         extract_proof_detail(branch, &events, req)
     }

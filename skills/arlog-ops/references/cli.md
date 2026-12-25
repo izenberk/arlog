@@ -8,7 +8,7 @@ Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 Supported on workspace commands:
 - `--workspace <PATH>`: Override workspace root (otherwise searches upward up to 64 levels for `.arlog/`).
 - `--branch <NAME>`: Target branch (`<= 64` B, `[A-Za-z0-9._-]`, no leading `.`/`-`, no trailing `.`, no `..`).
-- `--session <ID>`: Strictly read-only target historical/archived session (resolves `.arlog/sessions/<ID>` then `.arlog/archive/<ID>`). Allowed only on `status` (without `--write-session-md`), `report` (without `--write`), `tail` (without `--follow`), `stats`, `verify`, `replay`, and `branch list`.
+- `--session <ID>`: Strictly read-only target historical/archived session (resolves `.arlog/sessions/<ID>` then `.arlog/archive/<ID>`). Allowed only on `status` (without `--write-session-md`), `report` (without `--write`), `tail` (without `--follow`), `stats`, `audit` (ledger-only; skips live Git/env/seal probes), `show`, `proof-detail`, `verify`, `replay`, and `branch list`.
 - `--tz <OFFSET>`: Display timezone (`UTC`, `Z`, or `±HH:MM` in `-12:00..=+14:00`; overrides `ARLOG_TZ` and `.arlog/config.json` `display_tz`).
 
 Restrictions: `--branch` and `--tz` are rejected on `init`, `policy`, `update`, `skill`, `machine`, `key`, `sync`, and `serve`; `--workspace` is rejected on `update`, `serve`, `skill print`, and `skill install` unless `--project` is passed; `--branch` is rejected on `allowlist`, `branch list`, and `session list|archive|prune`.
@@ -28,6 +28,12 @@ tools for those.
   - `--csv` enforces RFC-4180 escaping and OWASP formula-injection neutralization.
 - `arlog stats [--json]`
   - Read-only event/byte breakdown, task & proof health, stale open tasks, handoff budget meter, and `session.md` freshness.
+- `arlog audit [--task <TASK>] [--since-seq <SEQ>] [--max-chars <512..=16384>] [--format <text|json> | --json] [--fail-on <critical|high|medium|low>]`
+  - Runs inline BLAKE3/attestation verification + 30-rule audit engine; always prints digest before exiting (`3` on `!integrity_ok`, `1` on `--fail-on` threshold breach, `0` otherwise). With `--session <ID>`, runs deterministic ledger-only audit (skipping live working-tree probes).
+- `arlog show <SEQ> [--offset <N>] [--max-bytes <1..=16384>] [--json | --raw]`
+  - Inspects any single event (metadata, payload, display TZ). For `Proof` events, renders full provenance, `env_passed_keys`, `hint`, and bounded UTF-8 slicing (`--offset`/`--max-bytes`/`--raw` rejected on non-proof events).
+- `arlog proof-detail <SEQ> [--offset <N>] [--max-bytes <1..=16384>] [--json | --raw]`
+  - Proof-only CLI parity with MCP `arlog_get_proof_detail` (rejects non-proof events with exit `2`; `--raw` emits exact captured UTF-8 slice verbatim).
 - `arlog verify`
   - Verifies BLAKE3 hash chain from `GENESIS` to tip plus Ed25519 event attestations when `.arlog/machines.json` is present.
 - `arlog replay --at <SEQ> [--json]`

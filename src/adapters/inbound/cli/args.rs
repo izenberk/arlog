@@ -52,6 +52,12 @@ pub enum Command {
     Tail(TailArgs),
     /// Display read-only ledger telemetry, byte share, task health, and handoff budget
     Stats(StatsArgs),
+    /// Run inline BLAKE3/attestation verification and the 30-rule audit engine
+    Audit(AuditArgs),
+    /// Inspect a single ledger event by sequence number (with bounded proof slicing on Proof events)
+    Show(ShowArgs),
+    /// Inspect a Proof event's bounded UTF-8 output slice, provenance, and env_passed_keys
+    ProofDetail(ProofDetailArgs),
     /// Verify BLAKE3 cryptographic hash chain integrity from genesis
     Verify,
     /// Deterministically replay branch state at a specific sequence number
@@ -262,6 +268,92 @@ pub struct StatsArgs {
     /// Emit ledger statistics as pretty JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum AuditFormatArg {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuditFailOnArg {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Scope audit findings and events to a specific task identifier
+    #[arg(long)]
+    pub task: Option<String>,
+
+    /// Only inspect events strictly after this sequence number
+    #[arg(long)]
+    pub since_seq: Option<u64>,
+
+    /// Maximum character budget for the serialized JSON digest (512..=16384, default 8192)
+    #[arg(long)]
+    pub max_chars: Option<usize>,
+
+    /// Output format (`text` or `json`; conflicts with `--json`)
+    #[arg(long, value_enum, conflicts_with = "json")]
+    pub format: Option<AuditFormatArg>,
+
+    /// Shorthand for `--format json` (conflicts with `--format`)
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+
+    /// Exit with code 1 when any risk flag meets or exceeds this severity (integrity failures always exit 3)
+    #[arg(long, value_enum)]
+    pub fail_on: Option<AuditFailOnArg>,
+}
+
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    /// Event sequence number (>= 1) to inspect
+    pub seq: u64,
+
+    /// Byte offset into a Proof event's output_snippet (Proof events only)
+    #[arg(long)]
+    pub offset: Option<usize>,
+
+    /// Maximum UTF-8 bytes of a Proof event's output_snippet to return (1..=16384, default 4096; Proof events only)
+    #[arg(long)]
+    pub max_bytes: Option<usize>,
+
+    /// Emit full event inspection envelope as pretty JSON (conflicts with `--raw`)
+    #[arg(long, conflicts_with = "raw")]
+    pub json: bool,
+
+    /// Emit exact captured Proof output slice verbatim to stdout (Proof events only; conflicts with `--json`)
+    #[arg(long, conflicts_with = "json")]
+    pub raw: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProofDetailArgs {
+    /// Proof event sequence number (>= 1) to inspect
+    pub seq: u64,
+
+    /// Byte offset into the Proof event's output_snippet (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+
+    /// Maximum UTF-8 bytes of the Proof event's output_snippet to return (1..=16384, default 4096)
+    #[arg(long)]
+    pub max_bytes: Option<usize>,
+
+    /// Emit ProofDetail as pretty JSON matching MCP arlog_get_proof_detail (conflicts with `--raw`)
+    #[arg(long, conflicts_with = "raw")]
+    pub json: bool,
+
+    /// Emit exact captured Proof output slice verbatim to stdout (conflicts with `--json`)
+    #[arg(long, conflicts_with = "json")]
+    pub raw: bool,
 }
 
 #[derive(Debug, Args)]

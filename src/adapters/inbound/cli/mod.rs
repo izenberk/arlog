@@ -1,5 +1,6 @@
 mod allowlist;
 pub mod args;
+mod audit;
 mod handlers;
 mod machine;
 mod policy;
@@ -221,6 +222,11 @@ where
                 Command::Report(a) => handlers::handle_report(a, &rt, branch_override, stdout),
                 Command::Tail(a) => handlers::handle_tail(a, &rt, branch_override, stdout),
                 Command::Stats(a) => stats::handle_stats(a, &rt, branch_override, stdout),
+                Command::Audit(a) => audit::handle_audit(a, &rt, branch_override, stdout),
+                Command::Show(a) => audit::handle_show(a, &rt, branch_override, stdout),
+                Command::ProofDetail(a) => {
+                    audit::handle_proof_detail(a, &rt, branch_override, stdout)
+                }
                 Command::Verify => handlers::handle_verify(&rt, branch_override, stdout),
                 Command::Replay(a) => handlers::handle_replay(a, &rt, branch_override, stdout),
                 Command::Fork(a) => handlers::handle_fork(a, &rt, branch_override, stdout),
@@ -280,6 +286,9 @@ fn validate_session_flag_allowed(cmd: &Command) -> Result<(), ArlogError> {
         }),
         Command::Tail(_) => Ok(()),
         Command::Stats(_)
+        | Command::Audit(_)
+        | Command::Show(_)
+        | Command::ProofDetail(_)
         | Command::Verify
         | Command::Replay(_)
         | Command::Branch(BranchArgs {
@@ -287,7 +296,7 @@ fn validate_session_flag_allowed(cmd: &Command) -> Result<(), ArlogError> {
         }) => Ok(()),
         _ => Err(ArlogError::InvalidInput {
             field: "session",
-            reason: "`--session` is only supported on read-only commands (`status`, `report`, `tail`, `stats`, `verify`, `replay`, `branch list`)",
+            reason: "`--session` is only supported on read-only commands (`status`, `report`, `tail`, `stats`, `audit`, `show`, `proof-detail`, `verify`, `replay`, `branch list`)",
         }),
     }
 }
