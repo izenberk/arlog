@@ -24,7 +24,7 @@ use arlog::core::domain::{
     output_indicates_zero_tests, strip_ansi_escapes, validate_windows_batch_invocation,
 };
 use arlog::core::ports::{CommandPort, LedgerStore, ProofRunner};
-use arlog::core::services::{AuditDigestRequest, CommandService, build_audit_digest};
+use arlog::core::services::{AuditContext, AuditDigestRequest, CommandService, build_audit_digest};
 use arlog::error::ArlogError;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -650,6 +650,7 @@ fn o8_non_blocking_inform_not_in_pending_gates_while_other_intents_remain_gated(
         &state_now,
         &events,
         &Blake3Hasher,
+        &AuditContext::minimal(),
         &AuditDigestRequest::default(),
     )
     .expect("audit digest");

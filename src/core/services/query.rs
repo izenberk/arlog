@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
 
 use crate::core::domain::{
-    AuthorityTier, CompletionGateSummary, EnvFingerprint, Event, EventDetail,
-    MAX_HANDOFF_BUDGET_BYTES, MAX_PROOF_DETAIL_MAX_BYTES, MIN_PROOF_DETAIL_MAX_BYTES,
-    MachineRegistry, PendingHumanGate, RecordedDecision, RequiredCompletionSuite, SaeRateWindow,
-    SecurityViolation, SessionState, TaskContextPacket, TaskDependencyStatus,
-    UNTRUSTED_DATA_TRUST_LABEL, validate_branch_name, validate_identifier,
+    AuthorityTier, CompletionGateSummary, Event, EventDetail, MAX_HANDOFF_BUDGET_BYTES,
+    MAX_PROOF_DETAIL_MAX_BYTES, MIN_PROOF_DETAIL_MAX_BYTES, MachineRegistry, PendingHumanGate,
+    RecordedDecision, SaeRateWindow, SecurityViolation, SessionState, TaskContextPacket,
+    TaskDependencyStatus, UNTRUSTED_DATA_TRUST_LABEL, validate_branch_name, validate_identifier,
     validate_task_handoff_budget,
 };
 use crate::core::ports::{Hasher, LedgerStore, Projector, QueryPort, SignatureVerifier};
 use crate::error::ArlogError;
 
 use super::diagnostics::{
-    AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter, EventInspection,
-    LedgerStats, ProofDetail, ProofDetailRequest, build_audit_digest_with_extra_context,
+    AuditContext, AuditDigestOutput, AuditDigestRequest, AuditExtraContext, EventFilter,
+    EventInspection, LedgerStats, ProofDetail, ProofDetailRequest, build_audit_digest,
     compute_ledger_stats, extract_proof_detail_from_event, filter_recent_events,
 };
 use super::replay::{
@@ -50,8 +49,36 @@ where
         self.required_completion_suite = suite;
         self
     }
+}
 
-    pub fn get_filtered_events_with_tip(
+impl<S, H, P> QueryPort for QueryService<S, H, P>
+where
+    S: LedgerStore,
+    H: Hasher,
+    P: Projector,
+{
+    fn get_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+        validate_branch_name(branch)?;
+        self.store.load_state(branch)
+    }
+
+    fn get_recent_events(
+        &self,
+        branch: &str,
+        limit: usize,
+        since_seq: Option<u64>,
+    ) -> Result<Vec<Event>, ArlogError> {
+        validate_branch_name(branch)?;
+        if limit == 0 || limit > MAX_RECENT_EVENTS_LIMIT {
+            return Err(ArlogError::InvalidInput {
+                field: "limit",
+                reason: "must be between 1 and 1000",
+            });
+        }
+        self.store.read_recent(branch, limit, since_seq)
+    }
+
+    fn get_filtered_events_with_tip(
         &self,
         branch: &str,
         filter: &EventFilter,
@@ -75,265 +102,24 @@ where
         Ok((matched.into_iter().cloned().collect(), scanned_tip_seq))
     }
 
-    pub fn get_filtered_events(
-        &self,
-        branch: &str,
-        filter: &EventFilter,
-        limit: usize,
-        since_seq: Option<u64>,
-    ) -> Result<Vec<Event>, ArlogError> {
-        self.get_filtered_events_with_tip(branch, filter, limit, since_seq)
-            .map(|(events, _)| events)
-    }
-
-    pub fn get_ledger_stats(
-        &self,
-        branch: &str,
-        session_md_last_seq: Option<u64>,
-    ) -> Result<LedgerStats, ArlogError> {
+    fn get_handoff(&self, branch: &str, tail_limit: usize) -> Result<String, ArlogError> {
         validate_branch_name(branch)?;
-        let (state, events) = self.store.read_branch_for_audit(branch)?;
-        if !state.halted {
-            verify_event_chain(branch, &events, &self.hasher)?;
+        if tail_limit > MAX_HANDOFF_TAIL_LIMIT {
+            return Err(ArlogError::InvalidInput {
+                field: "tail_limit",
+                reason: "must be <= 100",
+            });
         }
-        let delta = if state.halted {
-            &[][..]
+        let state = self.store.load_state(branch)?;
+        let delta = if tail_limit == 0 || state.halted {
+            Vec::new()
         } else {
-            let skip = events.len().saturating_sub(DEFAULT_STATS_HANDOFF_TAIL);
-            events.get(skip..).unwrap_or(&[])
+            self.store.read_recent(branch, tail_limit, None)?
         };
-        let handoff = self.projector.to_compact_handoff(&state, delta);
-        Ok(compute_ledger_stats(
-            &state,
-            &events,
-            handoff.len(),
-            MAX_HANDOFF_BUDGET_BYTES,
-            session_md_last_seq,
-        ))
+        Ok(self.projector.to_compact_handoff(&state, &delta))
     }
 
-    pub fn get_audit_digest(
-        &self,
-        branch: &str,
-        req: &AuditDigestRequest,
-    ) -> Result<AuditDigestOutput, ArlogError> {
-        self.get_audit_digest_with_extra_context(
-            branch,
-            None,
-            &crate::core::ports::NoopSignatureVerifier,
-            None,
-            None,
-            &AuditExtraContext::default(),
-            req,
-        )
-    }
-
-    pub fn get_audit_digest_with_attestation<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        registry: Option<&MachineRegistry>,
-        sig_verifier: &V,
-        req: &AuditDigestRequest,
-    ) -> Result<AuditDigestOutput, ArlogError> {
-        self.get_audit_digest_with_extra_context(
-            branch,
-            registry,
-            sig_verifier,
-            None,
-            None,
-            &AuditExtraContext::default(),
-            req,
-        )
-    }
-
-    pub fn get_audit_digest_with_context<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        registry: Option<&MachineRegistry>,
-        sig_verifier: &V,
-        local_env: Option<&EnvFingerprint>,
-        req: &AuditDigestRequest,
-    ) -> Result<AuditDigestOutput, ArlogError> {
-        self.get_audit_digest_with_extra_context(
-            branch,
-            registry,
-            sig_verifier,
-            local_env,
-            None,
-            &AuditExtraContext::default(),
-            req,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_audit_digest_with_full_context<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        registry: Option<&MachineRegistry>,
-        sig_verifier: &V,
-        local_env: Option<&EnvFingerprint>,
-        required_suite: Option<&RequiredCompletionSuite>,
-        req: &AuditDigestRequest,
-    ) -> Result<AuditDigestOutput, ArlogError> {
-        self.get_audit_digest_with_extra_context(
-            branch,
-            registry,
-            sig_verifier,
-            local_env,
-            required_suite,
-            &AuditExtraContext::default(),
-            req,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_audit_digest_with_extra_context<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        registry: Option<&MachineRegistry>,
-        sig_verifier: &V,
-        local_env: Option<&EnvFingerprint>,
-        required_suite: Option<&RequiredCompletionSuite>,
-        extra: &AuditExtraContext,
-        req: &AuditDigestRequest,
-    ) -> Result<AuditDigestOutput, ArlogError> {
-        validate_branch_name(branch)?;
-        req.validate()?;
-        let (state, events, torn_tail_reason) =
-            self.store.read_branch_for_audit_with_anomalies(branch)?;
-        let mut effective_extra = extra.clone();
-        if effective_extra.torn_tail_reason.is_none() {
-            effective_extra.torn_tail_reason = torn_tail_reason;
-        }
-        build_audit_digest_with_extra_context(
-            &state,
-            &events,
-            &self.hasher,
-            registry,
-            sig_verifier,
-            local_env,
-            required_suite,
-            &effective_extra,
-            req,
-        )
-    }
-
-    /// Single-pass full verification combining strict hash-chain verification and
-    /// Ed25519 attestation checks under a single shared store lock without double hashing.
-    pub fn verify_branch_full<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        sig_verifier: &V,
-    ) -> Result<ChainVerificationReport, ArlogError> {
-        validate_branch_name(branch)?;
-        let (events, registry, hashes_verified) =
-            self.store.read_strict_chain_for_verification(branch)?;
-        let verified_events =
-            verify_event_chain_with_hash_mode(branch, &events, &self.hasher, !hashes_verified)?;
-        let attestations =
-            verify_event_attestations(branch, &events, registry.as_ref(), sig_verifier)?;
-        Ok(ChainVerificationReport {
-            verified_events,
-            attestations,
-        })
-    }
-
-    pub fn verify_attestations<V: SignatureVerifier>(
-        &self,
-        branch: &str,
-        registry: Option<&MachineRegistry>,
-        sig_verifier: &V,
-    ) -> Result<AttestationVerificationSummary, ArlogError> {
-        validate_branch_name(branch)?;
-        let events = self.store.read_all_strict(branch)?;
-        verify_event_attestations(branch, &events, registry, sig_verifier)
-    }
-
-    pub fn get_event(&self, branch: &str, seq: u64) -> Result<Event, ArlogError> {
-        validate_branch_name(branch)?;
-        if seq == 0 {
-            return Err(ArlogError::InvalidInput {
-                field: "seq",
-                reason: "must be >= 1",
-            });
-        }
-        self.store
-            .read_event(branch, seq)?
-            .ok_or_else(|| ArlogError::EventNotFound {
-                branch: branch.to_owned(),
-                seq,
-            })
-    }
-
-    pub fn get_event_inspection(
-        &self,
-        branch: &str,
-        seq: u64,
-        proof_offset: usize,
-        proof_max_bytes: usize,
-        require_proof_slice_flags: bool,
-    ) -> Result<EventInspection, ArlogError> {
-        validate_branch_name(branch)?;
-        if seq == 0 {
-            return Err(ArlogError::InvalidInput {
-                field: "seq",
-                reason: "must be >= 1",
-            });
-        }
-        if !(MIN_PROOF_DETAIL_MAX_BYTES..=MAX_PROOF_DETAIL_MAX_BYTES).contains(&proof_max_bytes) {
-            return Err(ArlogError::InvalidInput {
-                field: "max_bytes",
-                reason: "must be between 1 and 16384 bytes",
-            });
-        }
-
-        let event = self.get_event(branch, seq)?;
-        if matches!(event.detail, EventDetail::Proof { .. }) {
-            let req = ProofDetailRequest {
-                seq,
-                offset: proof_offset,
-                max_bytes: proof_max_bytes,
-            };
-            let detail = extract_proof_detail_from_event(branch, &event, &req)?;
-            Ok(EventInspection {
-                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
-                branch: branch.to_owned(),
-                event,
-                proof_detail: Some(detail),
-            })
-        } else if require_proof_slice_flags {
-            Err(ArlogError::InvalidInput {
-                field: "seq",
-                reason: "`--offset`, `--max-bytes`, and `--raw` are only valid for proof events",
-            })
-        } else {
-            Ok(EventInspection {
-                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
-                branch: branch.to_owned(),
-                event,
-                proof_detail: None,
-            })
-        }
-    }
-
-    pub fn get_proof_detail(
-        &self,
-        branch: &str,
-        req: &ProofDetailRequest,
-    ) -> Result<ProofDetail, ArlogError> {
-        validate_branch_name(branch)?;
-        req.validate()?;
-        let event =
-            self.store
-                .read_event(branch, req.seq)?
-                .ok_or_else(|| ArlogError::EventNotFound {
-                    branch: branch.to_owned(),
-                    seq: req.seq,
-                })?;
-        extract_proof_detail_from_event(branch, &event, req)
-    }
-
-    pub fn get_task_handoff(
+    fn get_task_handoff(
         &self,
         branch: &str,
         task: &str,
@@ -346,11 +132,7 @@ where
         self.projector.to_task_handoff(&state, task, max_bytes)
     }
 
-    pub fn get_task_context(
-        &self,
-        branch: &str,
-        task: &str,
-    ) -> Result<TaskContextPacket, ArlogError> {
+    fn get_task_context(&self, branch: &str, task: &str) -> Result<TaskContextPacket, ArlogError> {
         validate_branch_name(branch)?;
         validate_identifier("task", task)?;
         let state = self.store.load_state(branch)?;
@@ -426,50 +208,142 @@ where
             decisions,
         })
     }
-}
 
-impl<S, H, P> QueryPort for QueryService<S, H, P>
-where
-    S: LedgerStore,
-    H: Hasher,
-    P: Projector,
-{
-    fn get_state(&self, branch: &str) -> Result<SessionState, ArlogError> {
+    fn get_event(&self, branch: &str, seq: u64) -> Result<Event, ArlogError> {
         validate_branch_name(branch)?;
-        self.store.load_state(branch)
+        if seq == 0 {
+            return Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "must be >= 1",
+            });
+        }
+        self.store
+            .read_event(branch, seq)?
+            .ok_or_else(|| ArlogError::EventNotFound {
+                branch: branch.to_owned(),
+                seq,
+            })
     }
 
-    fn get_recent_events(
+    fn get_event_inspection(
         &self,
         branch: &str,
-        limit: usize,
-        since_seq: Option<u64>,
-    ) -> Result<Vec<Event>, ArlogError> {
+        seq: u64,
+        proof_offset: usize,
+        proof_max_bytes: usize,
+        require_proof_slice_flags: bool,
+    ) -> Result<EventInspection, ArlogError> {
         validate_branch_name(branch)?;
-        if limit == 0 || limit > MAX_RECENT_EVENTS_LIMIT {
+        if seq == 0 {
             return Err(ArlogError::InvalidInput {
-                field: "limit",
-                reason: "must be between 1 and 1000",
+                field: "seq",
+                reason: "must be >= 1",
             });
         }
-        self.store.read_recent(branch, limit, since_seq)
+        if !(MIN_PROOF_DETAIL_MAX_BYTES..=MAX_PROOF_DETAIL_MAX_BYTES).contains(&proof_max_bytes) {
+            return Err(ArlogError::InvalidInput {
+                field: "max_bytes",
+                reason: "must be between 1 and 16384 bytes",
+            });
+        }
+
+        let event = self.get_event(branch, seq)?;
+        if matches!(event.detail, EventDetail::Proof { .. }) {
+            let req = ProofDetailRequest {
+                seq,
+                offset: proof_offset,
+                max_bytes: proof_max_bytes,
+            };
+            let detail = extract_proof_detail_from_event(branch, &event, &req)?;
+            Ok(EventInspection {
+                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
+                branch: branch.to_owned(),
+                event,
+                proof_detail: Some(detail),
+            })
+        } else if require_proof_slice_flags {
+            Err(ArlogError::InvalidInput {
+                field: "seq",
+                reason: "`--offset`, `--max-bytes`, and `--raw` are only valid for proof events",
+            })
+        } else {
+            Ok(EventInspection {
+                data_trust: UNTRUSTED_DATA_TRUST_LABEL,
+                branch: branch.to_owned(),
+                event,
+                proof_detail: None,
+            })
+        }
     }
 
-    fn get_handoff(&self, branch: &str, tail_limit: usize) -> Result<String, ArlogError> {
+    fn get_proof_detail(
+        &self,
+        branch: &str,
+        req: &ProofDetailRequest,
+    ) -> Result<ProofDetail, ArlogError> {
         validate_branch_name(branch)?;
-        if tail_limit > MAX_HANDOFF_TAIL_LIMIT {
-            return Err(ArlogError::InvalidInput {
-                field: "tail_limit",
-                reason: "must be <= 100",
-            });
+        req.validate()?;
+        let event =
+            self.store
+                .read_event(branch, req.seq)?
+                .ok_or_else(|| ArlogError::EventNotFound {
+                    branch: branch.to_owned(),
+                    seq: req.seq,
+                })?;
+        extract_proof_detail_from_event(branch, &event, req)
+    }
+
+    fn get_ledger_stats(
+        &self,
+        branch: &str,
+        session_md_last_seq: Option<u64>,
+    ) -> Result<LedgerStats, ArlogError> {
+        validate_branch_name(branch)?;
+        let (state, events) = self.store.read_branch_for_audit(branch)?;
+        if !state.halted {
+            verify_event_chain(branch, &events, &self.hasher)?;
         }
-        let state = self.store.load_state(branch)?;
-        let delta = if tail_limit == 0 || state.halted {
-            Vec::new()
+        let delta = if state.halted {
+            &[][..]
         } else {
-            self.store.read_recent(branch, tail_limit, None)?
+            let skip = events.len().saturating_sub(DEFAULT_STATS_HANDOFF_TAIL);
+            events.get(skip..).unwrap_or(&[])
         };
-        Ok(self.projector.to_compact_handoff(&state, &delta))
+        let handoff = self.projector.to_compact_handoff(&state, delta);
+        Ok(compute_ledger_stats(
+            &state,
+            &events,
+            handoff.len(),
+            MAX_HANDOFF_BUDGET_BYTES,
+            session_md_last_seq,
+        ))
+    }
+
+    fn get_audit_digest<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        ctx: &AuditContext<'_, V>,
+        req: &AuditDigestRequest,
+    ) -> Result<AuditDigestOutput, ArlogError> {
+        validate_branch_name(branch)?;
+        req.validate()?;
+        let (state, events, torn_tail_reason) =
+            self.store.read_branch_for_audit_with_anomalies(branch)?;
+        let mut effective_extra = ctx
+            .extra
+            .cloned()
+            .unwrap_or_else(AuditExtraContext::default);
+        if effective_extra.torn_tail_reason.is_none() {
+            effective_extra.torn_tail_reason = torn_tail_reason;
+        }
+        let effective_ctx = AuditContext {
+            registry: ctx.registry,
+            sig_verifier: ctx.sig_verifier,
+            local_env: ctx.local_env,
+            required_suite: ctx.required_suite,
+            extra: Some(&effective_extra),
+        };
+        build_audit_digest(&state, &events, &self.hasher, &effective_ctx, req)
     }
 
     fn verify_chain(&self, branch: &str) -> Result<u64, ArlogError> {
@@ -477,6 +351,35 @@ where
         let (events, _registry, hashes_verified) =
             self.store.read_strict_chain_for_verification(branch)?;
         verify_event_chain_with_hash_mode(branch, &events, &self.hasher, !hashes_verified)
+    }
+
+    fn verify_branch_full<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        sig_verifier: &V,
+    ) -> Result<ChainVerificationReport, ArlogError> {
+        validate_branch_name(branch)?;
+        let (events, registry, hashes_verified) =
+            self.store.read_strict_chain_for_verification(branch)?;
+        let verified_events =
+            verify_event_chain_with_hash_mode(branch, &events, &self.hasher, !hashes_verified)?;
+        let attestations =
+            verify_event_attestations(branch, &events, registry.as_ref(), sig_verifier)?;
+        Ok(ChainVerificationReport {
+            verified_events,
+            attestations,
+        })
+    }
+
+    fn verify_attestations<V: SignatureVerifier>(
+        &self,
+        branch: &str,
+        registry: Option<&MachineRegistry>,
+        sig_verifier: &V,
+    ) -> Result<AttestationVerificationSummary, ArlogError> {
+        validate_branch_name(branch)?;
+        let events = self.store.read_all_strict(branch)?;
+        verify_event_attestations(branch, &events, registry, sig_verifier)
     }
 
     fn replay_at(&self, branch: &str, target_seq: u64) -> Result<SessionState, ArlogError> {

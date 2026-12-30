@@ -5,7 +5,7 @@ description: >
   handoffs, milestone logging, claims, OS-verified proofs, gates, and audits.
 ---
 
-# arlog Operations Adapter (v2.3)
+# arlog Operations Adapter (v2.5)
 
 Operate within Tier-1 (`AgentRecorded`) vs. Tier-2 (`HumanCli`) boundaries.
 CLI reference: `references/cli.md` (`arlog skill print --cli-ref`).

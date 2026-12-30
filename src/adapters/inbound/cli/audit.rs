@@ -8,9 +8,10 @@ use crate::core::domain::{
     DEFAULT_PROOF_DETAIL_MAX_BYTES, EventDetail, GitStateBinding, MAX_PROOF_OUTPUT_BYTES,
     ProofStage, TaskClaimAction, format_truncation_diagnostics, validate_branch_name,
 };
+use crate::core::ports::QueryPort;
 use crate::core::services::{
-    AuditDigest, AuditDigestRequest, AuditExtraContext, EventInspection, EventKind, ProofDetail,
-    ProofDetailRequest, RiskSeverity,
+    AuditContext, AuditDigest, AuditDigestRequest, AuditExtraContext, EventInspection, EventKind,
+    ProofDetail, ProofDetailRequest, RiskSeverity,
 };
 use crate::error::ArlogError;
 
@@ -64,15 +65,10 @@ pub(crate) fn handle_audit<WOut: Write>(
     let registry = rt.store.load_machine_registry()?;
     let output = if rt.store.pinned_session().is_some() {
         let extra = AuditExtraContext::default();
-        rt.query.get_audit_digest_with_extra_context(
-            &branch,
-            registry.as_ref(),
-            &Ed25519SignatureVerifier,
-            None,
-            None,
-            &extra,
-            &req,
-        )?
+        let ctx = AuditContext::new(&Ed25519SignatureVerifier)
+            .with_registry(registry.as_ref())
+            .with_extra(&extra);
+        rt.query.get_audit_digest(&branch, &ctx, &req)?
     } else {
         let local_env = rt.local_env();
         let (live_git_state, external_symlinks, live_git_error) =
@@ -88,15 +84,12 @@ pub(crate) fn handle_audit<WOut: Write>(
             torn_tail_reason: None,
             allow_cross_task_proof_reuse: rt.allow_cross_task_proof_reuse(),
         };
-        rt.query.get_audit_digest_with_extra_context(
-            &branch,
-            registry.as_ref(),
-            &Ed25519SignatureVerifier,
-            local_env.as_ref(),
-            rt.required_completion_suite(),
-            &extra,
-            &req,
-        )?
+        let ctx = AuditContext::new(&Ed25519SignatureVerifier)
+            .with_registry(registry.as_ref())
+            .with_local_env(local_env.as_ref())
+            .with_required_suite(rt.required_completion_suite())
+            .with_extra(&extra);
+        rt.query.get_audit_digest(&branch, &ctx, &req)?
     };
 
     let is_json = args.json || matches!(args.format, Some(AuditFormatArg::Json));

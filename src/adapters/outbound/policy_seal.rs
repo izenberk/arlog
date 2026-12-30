@@ -1,5 +1,5 @@
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, DirBuilder};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::adapters::outbound::filestore::io::sync_dir;
+use crate::adapters::outbound::secure_fs::{SecureOpenError, read_regular_file_bounded_secure};
 use crate::core::domain::{
     MAX_POLICY_SEAL_FILE_BYTES, POLICY_DIR_ENV_VAR, POLICY_WORKSPACE_HASH_DOMAIN, PolicySealStatus,
     is_lowercase_hex,
@@ -214,9 +215,13 @@ pub fn verify_workspace_policy_seal_with_dirs(
         };
     }
 
-    let meta = match fs::symlink_metadata(&seal_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    let raw_seal = match read_regular_file_bounded_secure(
+        &seal_path,
+        MAX_POLICY_SEAL_FILE_BYTES,
+        true,
+    ) {
+        Ok(bytes) => bytes,
+        Err(SecureOpenError::NotFound(_)) => {
             if let Some(leg_dir) = legacy_dir
                 && let Ok((_, _, leg_seal_path)) =
                     resolve_validated_seal_path(leg_dir, workspace_root)
@@ -240,46 +245,52 @@ pub fn verify_workspace_policy_seal_with_dirs(
                 actual_config_blake3,
             };
         }
-        Err(err) => {
+        Err(SecureOpenError::Symlink | SecureOpenError::NotRegularFile) => {
             return PolicySealInfo {
                 status: PolicySealStatus::InvalidSeal {
-                    reason: format!("failed to stat policy seal: {err}"),
+                    reason: "policy seal path must be a regular file (symlinks are forbidden)"
+                        .to_owned(),
                 },
                 seal_path: Some(seal_path),
                 actual_config_blake3,
             };
         }
-    };
-
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return PolicySealInfo {
-            status: PolicySealStatus::InvalidSeal {
-                reason: "policy seal path must be a regular file (symlinks are forbidden)"
-                    .to_owned(),
-            },
-            seal_path: Some(seal_path),
-            actual_config_blake3,
-        };
-    }
-
-    if meta.len() > MAX_POLICY_SEAL_FILE_BYTES {
-        return PolicySealInfo {
-            status: PolicySealStatus::InvalidSeal {
-                reason: format!(
-                    "policy seal exceeds maximum size of {MAX_POLICY_SEAL_FILE_BYTES} bytes"
-                ),
-            },
-            seal_path: Some(seal_path),
-            actual_config_blake3,
-        };
-    }
-
-    let raw_seal = match read_regular_file_bounded(&seal_path, &meta, MAX_POLICY_SEAL_FILE_BYTES) {
-        Ok(bytes) => bytes,
-        Err(err) => {
+        Err(SecureOpenError::ConcurrentSwap) => {
             return PolicySealInfo {
                 status: PolicySealStatus::InvalidSeal {
-                    reason: err.to_string(),
+                    reason: "policy seal file changed concurrently during open".to_owned(),
+                },
+                seal_path: Some(seal_path),
+                actual_config_blake3,
+            };
+        }
+        Err(SecureOpenError::InsecurePermissions { mode }) => {
+            return PolicySealInfo {
+                status: PolicySealStatus::InvalidSeal {
+                    reason: format!(
+                        "policy seal file has overly permissive mode {:04o} (expected 0600)",
+                        mode
+                    ),
+                },
+                seal_path: Some(seal_path),
+                actual_config_blake3,
+            };
+        }
+        Err(SecureOpenError::TooLarge { .. }) => {
+            return PolicySealInfo {
+                status: PolicySealStatus::InvalidSeal {
+                    reason: format!(
+                        "policy seal exceeds maximum size of {MAX_POLICY_SEAL_FILE_BYTES} bytes"
+                    ),
+                },
+                seal_path: Some(seal_path),
+                actual_config_blake3,
+            };
+        }
+        Err(SecureOpenError::Io(err)) => {
+            return PolicySealInfo {
+                status: PolicySealStatus::InvalidSeal {
+                    reason: format!("failed to read policy seal: {err}"),
                 },
                 seal_path: Some(seal_path),
                 actual_config_blake3,
@@ -577,110 +588,5 @@ fn validate_existing_policy_dir_security(dir: &Path) -> Result<(), String> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("failed to stat policy seal directory: {err}")),
-    }
-}
-
-fn read_regular_file_bounded(
-    path: &Path,
-    lmeta: &fs::Metadata,
-    max_bytes: u64,
-) -> Result<Vec<u8>, ArlogError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-    }
-
-    let file = opts.open(path).map_err(|source| {
-        if is_symlink_loop_io_err(&source) {
-            ArlogError::ConfigSealMismatch {
-                reason: "policy seal path must be a regular file (symlinks are forbidden)"
-                    .to_owned(),
-            }
-        } else {
-            ArlogError::Io {
-                context: "open policy seal file",
-                source,
-            }
-        }
-    })?;
-    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-        context: "stat opened policy seal file",
-        source,
-    })?;
-    if !fmeta.is_file() {
-        return Err(ArlogError::ConfigSealMismatch {
-            reason: "policy seal path must be a regular file (symlinks are forbidden)".to_owned(),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err(ArlogError::ConfigSealMismatch {
-                reason: "policy seal file changed concurrently during open".to_owned(),
-            });
-        }
-        let mode = fmeta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(ArlogError::ConfigSealMismatch {
-                reason: format!(
-                    "policy seal file has overly permissive mode {:04o} (expected 0600)",
-                    mode
-                ),
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = lmeta;
-
-    if fmeta.len() > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        });
-    }
-
-    let mut out = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|source| ArlogError::Io {
-            context: "read policy seal file",
-            source,
-        })?;
-    if out.len() as u64 > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: out.len(),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        });
-    }
-    Ok(out)
-}
-
-fn is_symlink_loop_io_err(err: &io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        err.raw_os_error() == Some(40) // ELOOP
-    }
-    #[cfg(target_os = "macos")]
-    {
-        err.raw_os_error() == Some(62) // ELOOP
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = err;
-        false
     }
 }

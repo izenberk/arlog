@@ -929,8 +929,9 @@ fn s43_o5_release_workflow_install_ps1_adr0004_and_v2_4_0_hygiene() {
     assert!(adr0004.contains("System32"));
     assert!(adr0004.contains("arlog.exe.old"));
 
+    let pkg_version = env!("CARGO_PKG_VERSION");
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(cargo_toml.contains("version = \"2.4.0\""));
+    assert!(cargo_toml.contains(&format!("version = \"{pkg_version}\"")));
     assert!(cargo_toml.contains("sha2 = \"0.10\""));
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
@@ -938,7 +939,7 @@ fn s43_o5_release_workflow_install_ps1_adr0004_and_v2_4_0_hygiene() {
 
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
     assert!(readme.contains("install.ps1"));
-    assert!(readme.contains("v2.4.0"));
+    assert!(readme.contains(&format!("v{pkg_version}")));
 
     assert!(EMBEDDED_ARLOG_OPS_SKILL.len() <= 5_500);
     assert!(EMBEDDED_ARLOG_CLI_REF.len() <= 16_384);

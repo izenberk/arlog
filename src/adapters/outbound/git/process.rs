@@ -1,12 +1,16 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
+
+use crate::adapters::outbound::process_guard::{
+    ManagedProcessGuard, configure_isolated_process_group,
+};
 
 pub(crate) const GIT_SAFE_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -80,125 +84,6 @@ pub(crate) enum GitRunError {
     TimedOut { timeout_secs: u64 },
     StdoutOverflow { max_bytes: usize },
     Unavailable(String),
-}
-
-struct GitProcessGuard<'a> {
-    child: Child,
-    stop_stdin: &'a AtomicBool,
-    reaped: bool,
-    group_killed: bool,
-    #[cfg(not(unix))]
-    cached_status: Option<ExitStatus>,
-}
-
-impl<'a> GitProcessGuard<'a> {
-    fn new(child: Child, stop_stdin: &'a AtomicBool) -> Self {
-        Self {
-            child,
-            stop_stdin,
-            reaped: false,
-            group_killed: false,
-            #[cfg(not(unix))]
-            cached_status: None,
-        }
-    }
-
-    fn poll_exited_unreaped(&mut self) -> io::Result<bool> {
-        if self.reaped {
-            return Ok(true);
-        }
-        #[cfg(unix)]
-        {
-            let Ok(raw_pid) = i32::try_from(self.child.id()) else {
-                return Ok(true);
-            };
-            let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
-                return Ok(true);
-            };
-            let opts = rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOHANG
-                | rustix::process::WaitIdOptions::NOWAIT;
-            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), opts) {
-                Ok(Some(_)) => Ok(true),
-                Ok(None) => Ok(false),
-                Err(rustix::io::Errno::INTR) => Ok(false),
-                Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error())),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if self.cached_status.is_some() {
-                return Ok(true);
-            }
-            if let Some(status) = self.child.try_wait()? {
-                self.cached_status = Some(status);
-                self.reaped = true;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-    }
-
-    fn reap_blocking(&mut self) -> Option<ExitStatus> {
-        #[cfg(not(unix))]
-        if let Some(status) = self.cached_status.take() {
-            return Some(status);
-        }
-        if self.reaped {
-            return None;
-        }
-        let status = self.child.wait().ok();
-        self.reaped = true;
-        status
-    }
-
-    fn kill_group_term(&self) {
-        #[cfg(unix)]
-        {
-            if let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.id();
-        }
-    }
-
-    fn kill_group_hard(&mut self) {
-        self.stop_stdin.store(true, Ordering::Release);
-        #[cfg(unix)]
-        {
-            if !self.reaped
-                && let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if !self.reaped {
-                let _ = self.child.kill();
-            }
-        }
-        self.group_killed = true;
-    }
-}
-
-impl Drop for GitProcessGuard<'_> {
-    fn drop(&mut self) {
-        self.stop_stdin.store(true, Ordering::Release);
-        if !self.group_killed {
-            self.kill_group_hard();
-        }
-        if !self.reaped {
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-    }
 }
 
 fn read_pipe_bounded<R: Read>(
@@ -328,10 +213,7 @@ pub(crate) fn run_git_bounded_with_options(
             cmd.env(k, v);
         }
 
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+        configure_isolated_process_group(&mut cmd);
 
         cmd.spawn().map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
@@ -362,11 +244,11 @@ pub(crate) fn run_git_bounded_with_options(
     let stderr_overflow = AtomicBool::new(false);
     let stop_stdin = AtomicBool::new(false);
 
-    // Construct `GitProcessGuard` INSIDE `thread::scope` so that if any subsequent
+    // Construct `ManagedProcessGuard` INSIDE `thread::scope` so that if any subsequent
     // `spawn_scoped` fails, `guard`'s `Drop` kills and reaps the child (closing all pipes)
     // BEFORE `thread::scope` joins already-spawned reader/writer threads.
     thread::scope(|scope| {
-        let mut guard = GitProcessGuard::new(child, &stop_stdin);
+        let mut guard = ManagedProcessGuard::with_stop_flag(child, &stop_stdin);
 
         let stdin_handle = match (stdin_pipe, stdin_bytes) {
             (Some(pipe), Some(bytes)) => Some(

@@ -1,10 +1,12 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use fs4::fs_std::FileExt;
 
+use crate::adapters::outbound::secure_fs::{SecureOpenError, open_lock_file_secure};
+use crate::core::domain::DEFAULT_BRANCH;
 use crate::error::ArlogError;
 
 const INITIAL_BACKOFF_MS: u64 = 2;
@@ -24,16 +26,52 @@ impl FileLockGuard {
     }
 
     fn acquire(lock_path: &Path, timeout_secs: u64, exclusive: bool) -> Result<Self, ArlogError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(|source| ArlogError::Io {
+        let file = open_lock_file_secure(lock_path, false).map_err(|err| match err {
+            SecureOpenError::NotFound(source) | SecureOpenError::Io(source) => ArlogError::Io {
                 context: "open workspace lock file",
                 source,
-            })?;
+            },
+            SecureOpenError::Symlink => ArlogError::CorruptLedger {
+                branch: DEFAULT_BRANCH.to_owned(),
+                seq: None,
+                reason: format!(
+                    "workspace lock `{}` must be a regular non-symlink file",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::NotRegularFile => ArlogError::CorruptLedger {
+                branch: DEFAULT_BRANCH.to_owned(),
+                seq: None,
+                reason: format!(
+                    "workspace lock `{}` must be a regular file",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::ConcurrentSwap => ArlogError::CorruptLedger {
+                branch: DEFAULT_BRANCH.to_owned(),
+                seq: None,
+                reason: format!(
+                    "workspace lock `{}` changed concurrently during open",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::InsecurePermissions { mode } => ArlogError::CorruptLedger {
+                branch: DEFAULT_BRANCH.to_owned(),
+                seq: None,
+                reason: format!(
+                    "workspace lock `{}` has insecure permissions {:04o}",
+                    lock_path.display(),
+                    mode
+                ),
+            },
+            SecureOpenError::TooLarge {
+                size_bytes,
+                max_bytes,
+            } => ArlogError::PayloadLimitExceeded {
+                size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+                max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            },
+        })?;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut backoff_ms = INITIAL_BACKOFF_MS;

@@ -11,14 +11,12 @@ pub mod session;
 pub mod sync_planner;
 pub mod watch;
 
-pub use command::CommandService;
+pub use command::{CommandPorts, CommandService, CommandServiceConfig};
 pub use diagnostics::{
-    AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditExtraContext,
-    AuditRiskFlag, AuditTaskSummary, EventFilter, EventInspection, EventKind, EventTypeStat,
-    HandoffBudgetStat, LedgerStats, ProofDetail, ProofDetailRequest, ProofStats, RiskFlagCode,
-    RiskSeverity, SessionMdStat, TAIL_CSV_HEADER, TaskStats, build_audit_digest,
-    build_audit_digest_with_attestation, build_audit_digest_with_context,
-    build_audit_digest_with_extra_context, build_audit_digest_with_full_context,
+    AuditContext, AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef,
+    AuditExtraContext, AuditRiskFlag, AuditTaskSummary, EventFilter, EventInspection, EventKind,
+    EventTypeStat, HandoffBudgetStat, LedgerStats, ProofDetail, ProofDetailRequest, ProofStats,
+    RiskFlagCode, RiskSeverity, SessionMdStat, TAIL_CSV_HEADER, TaskStats, build_audit_digest,
     compute_ledger_stats, event_task_name, extract_proof_detail, extract_proof_detail_from_event,
     filter_recent_events, format_csv_field, format_event_csv_row, neutralize_spreadsheet_cell,
     parse_proof_stage_filter,

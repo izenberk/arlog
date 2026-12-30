@@ -10,7 +10,6 @@ pub mod sync;
 pub use relay_store::FileRelayStore;
 
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +31,7 @@ use crate::adapters::outbound::filestore::recovery::{
 use crate::adapters::outbound::filestore::segments::{
     append_line_with_rotation, segment_path_for_index,
 };
+use crate::adapters::outbound::secure_fs::{SecureOpenError, read_regular_file_bounded_secure};
 use crate::core::domain::{
     BranchMeta, Config, DEFAULT_BRANCH, Event, GENESIS_HASH, LOCK_TIMEOUT_SECS,
     MAX_MACHINES_JSON_BYTES, MAX_SESSIONS_PER_UTC_DAY, MachineRegistry, SCHEMA_VERSION_V1,
@@ -1322,106 +1322,36 @@ fn list_branches_in_dir(branches_root: &Path) -> Result<Vec<String>, ArlogError>
 }
 
 fn read_regular_config_bytes_bounded(config_path: &Path) -> Result<Vec<u8>, ArlogError> {
-    let lmeta = fs::symlink_metadata(config_path).map_err(|source| ArlogError::Io {
-        context: "stat workspace config",
-        source,
-    })?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(ArlogError::InvalidInput {
+    match read_regular_file_bounded_secure(config_path, MAX_METADATA_JSON_BYTES, false) {
+        Ok(bytes) => Ok(bytes),
+        Err(SecureOpenError::NotFound(source) | SecureOpenError::Io(source)) => {
+            Err(ArlogError::Io {
+                context: "read workspace config",
+                source,
+            })
+        }
+        Err(SecureOpenError::Symlink) => Err(ArlogError::InvalidInput {
             field: "config.json",
             reason: "workspace config must be a regular non-symlink file",
-        });
-    }
-    if lmeta.len() > MAX_METADATA_JSON_BYTES {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(lmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
-        });
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-    }
-    let file = opts.open(config_path).map_err(|source| {
-        if is_symlink_loop_io_err(&source) {
-            ArlogError::InvalidInput {
-                field: "config.json",
-                reason: "workspace config must be a regular non-symlink file",
-            }
-        } else {
-            ArlogError::Io {
-                context: "open workspace config",
-                source,
-            }
-        }
-    })?;
-    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-        context: "stat opened workspace config",
-        source,
-    })?;
-    if !fmeta.is_file() {
-        return Err(ArlogError::InvalidInput {
+        }),
+        Err(SecureOpenError::NotRegularFile) => Err(ArlogError::InvalidInput {
             field: "config.json",
             reason: "workspace config must be a regular file",
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err(ArlogError::InvalidInput {
-                field: "config.json",
-                reason: "workspace config changed concurrently during open",
-            });
-        }
-    }
-    if fmeta.len() > MAX_METADATA_JSON_BYTES {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
-        });
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
-    file.take(MAX_METADATA_JSON_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| ArlogError::Io {
-            context: "read workspace config",
-            source,
-        })?;
-    if (bytes.len() as u64) > MAX_METADATA_JSON_BYTES {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: bytes.len(),
-            max_bytes: usize::try_from(MAX_METADATA_JSON_BYTES).unwrap_or(usize::MAX),
-        });
-    }
-    Ok(bytes)
-}
-
-fn is_symlink_loop_io_err(err: &std::io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        err.raw_os_error() == Some(40) // ELOOP
-    }
-    #[cfg(target_os = "macos")]
-    {
-        err.raw_os_error() == Some(62) // ELOOP
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = err;
-        false
+        }),
+        Err(SecureOpenError::ConcurrentSwap) => Err(ArlogError::InvalidInput {
+            field: "config.json",
+            reason: "workspace config changed concurrently during open",
+        }),
+        Err(SecureOpenError::TooLarge {
+            size_bytes,
+            max_bytes,
+        }) => Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        }),
+        Err(SecureOpenError::InsecurePermissions { .. }) => Err(ArlogError::InvalidInput {
+            field: "config.json",
+            reason: "workspace config has insecure permissions",
+        }),
     }
 }

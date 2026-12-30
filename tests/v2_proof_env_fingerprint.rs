@@ -27,8 +27,8 @@ use arlog::core::ports::{
     WorkspaceStateProvider,
 };
 use arlog::core::services::{
-    AuditDigestRequest, CommandService, ProofDetailRequest, RiskFlagCode, RiskSeverity,
-    build_audit_digest_with_context, extract_proof_detail,
+    AuditContext, AuditDigestRequest, CommandPorts, CommandService, CommandServiceConfig,
+    ProofDetailRequest, RiskFlagCode, RiskSeverity, build_audit_digest, extract_proof_detail,
 };
 use arlog::error::ArlogError;
 use serde_json::Value;
@@ -157,17 +157,22 @@ fn make_v2_cmd(
     StaticEnvProvider,
     Ed25519SignatureVerifier,
 > {
-    CommandService::with_v2_ports(
+    CommandService::with_ports(
         FileStore::new(ws, Blake3Hasher, SystemClock::new()),
         SystemClock::new(),
         RegexRedactor::default_rules(),
         Blake3Hasher,
         AlwaysGreenRunner,
-        StaticWorkspaceState(git),
-        signer,
-        StaticEnvProvider(env_fp),
-        Ed25519SignatureVerifier,
-        require_local_env_proof,
+        CommandPorts {
+            workspace_state: StaticWorkspaceState(git),
+            signer,
+            env_provider: StaticEnvProvider(env_fp),
+            sig_verifier: Ed25519SignatureVerifier,
+        },
+        CommandServiceConfig {
+            require_local_env_proof,
+            ..CommandServiceConfig::default()
+        },
     )
 }
 
@@ -945,13 +950,13 @@ fn o6_audit_digest_cross_env_mismatch_and_superseding() {
     let events = store.read_all("main").unwrap();
 
     // 1. Audit on linux_env flags Medium CrossEnvProofMismatch while preserving integrity_ok = true.
-    let out = build_audit_digest_with_context(
+    let out = build_audit_digest(
         &state,
         &events,
         &Blake3Hasher,
-        Some(&reg),
-        &Ed25519SignatureVerifier,
-        Some(&linux_env),
+        &AuditContext::new(&Ed25519SignatureVerifier)
+            .with_registry(Some(&reg))
+            .with_local_env(Some(&linux_env)),
         &AuditDigestRequest::default(),
     )
     .unwrap();
@@ -968,17 +973,18 @@ fn o6_audit_digest_cross_env_mismatch_and_superseding() {
     assert!(out.serialized_json.contains("CROSS_ENV_PROOF_MISMATCH"));
 
     // 2. Same-env audit produces NO CrossEnvProofMismatch flag.
-    let same_out = build_audit_digest_with_context(
+    let same_env = EnvFingerprint {
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        toolchain: Some("rustc 1.85.0".to_owned()),
+    };
+    let same_out = build_audit_digest(
         &state,
         &events,
         &Blake3Hasher,
-        Some(&reg),
-        &Ed25519SignatureVerifier,
-        Some(&EnvFingerprint {
-            os: "macos".to_owned(),
-            arch: "aarch64".to_owned(),
-            toolchain: Some("rustc 1.85.0".to_owned()),
-        }),
+        &AuditContext::new(&Ed25519SignatureVerifier)
+            .with_registry(Some(&reg))
+            .with_local_env(Some(&same_env)),
         &AuditDigestRequest::default(),
     )
     .unwrap();
@@ -1004,13 +1010,13 @@ fn o6_audit_digest_cross_env_mismatch_and_superseding() {
 
     let state2 = store.load_state("main").unwrap();
     let events2 = store.read_all("main").unwrap();
-    let out2 = build_audit_digest_with_context(
+    let out2 = build_audit_digest(
         &state2,
         &events2,
         &Blake3Hasher,
-        Some(&reg),
-        &Ed25519SignatureVerifier,
-        Some(&linux_env),
+        &AuditContext::new(&Ed25519SignatureVerifier)
+            .with_registry(Some(&reg))
+            .with_local_env(Some(&linux_env)),
         &AuditDigestRequest::default(),
     )
     .unwrap();
@@ -1217,17 +1223,16 @@ fn o7_projections_render_proof_env_mismatch_and_respect_budgets() {
     let s = Arc::new(FileStore::new(tmp.path(), Blake3Hasher, SystemClock::new()));
     let r = Arc::new(RegexRedactor::default_rules());
     let v = Arc::new(OsProofVerifier::new(tmp.path(), vec![], Arc::clone(&r)).unwrap());
-    let _svc = CommandService::with_v2_ports(
+    let _svc = CommandService::with_ports(
         s,
         Arc::new(SystemClock::new()),
         r,
         Arc::new(Blake3Hasher),
         v,
-        arlog::core::ports::NoopWorkspaceStateProvider,
-        arlog::core::ports::NoopEventSigner,
-        Arc::new(OsEnvironmentProvider::new(tmp.path())),
-        Ed25519SignatureVerifier,
-        false,
+        CommandPorts::default()
+            .with_env_provider(Arc::new(OsEnvironmentProvider::new(tmp.path())))
+            .with_sig_verifier(Ed25519SignatureVerifier),
+        CommandServiceConfig::default(),
     );
 }
 
@@ -1276,13 +1281,13 @@ fn redteam_high1_unverified_revoked_tampered_mutated_proofs_cannot_suppress_cros
 
         let state = store.load_state("main").unwrap();
         let events = store.read_all("main").unwrap();
-        let digest = build_audit_digest_with_context(
+        let digest = build_audit_digest(
             &state,
             &events,
             &Blake3Hasher,
-            Some(&reg),
-            &Ed25519SignatureVerifier,
-            Some(&linux_env),
+            &AuditContext::new(&Ed25519SignatureVerifier)
+                .with_registry(Some(&reg))
+                .with_local_env(Some(&linux_env)),
             &AuditDigestRequest::default(),
         )
         .unwrap();
@@ -1325,13 +1330,13 @@ fn redteam_high1_unverified_revoked_tampered_mutated_proofs_cannot_suppress_cros
         let reg = store.load_machine_registry().unwrap().unwrap();
         let state = store.load_state("main").unwrap();
         let events = store.read_all("main").unwrap();
-        let digest = build_audit_digest_with_context(
+        let digest = build_audit_digest(
             &state,
             &events,
             &Blake3Hasher,
-            Some(&reg),
-            &Ed25519SignatureVerifier,
-            Some(&linux_env),
+            &AuditContext::new(&Ed25519SignatureVerifier)
+                .with_registry(Some(&reg))
+                .with_local_env(Some(&linux_env)),
             &AuditDigestRequest::default(),
         )
         .unwrap();
@@ -1385,13 +1390,13 @@ fn redteam_high1_unverified_revoked_tampered_mutated_proofs_cannot_suppress_cros
         let reg = store.load_machine_registry().unwrap().unwrap();
         let state = store.load_state("main").unwrap();
         let events = store.read_all("main").unwrap();
-        let digest = build_audit_digest_with_context(
+        let digest = build_audit_digest(
             &state,
             &events,
             &Blake3Hasher,
-            Some(&reg),
-            &Ed25519SignatureVerifier,
-            Some(&linux_env),
+            &AuditContext::new(&Ed25519SignatureVerifier)
+                .with_registry(Some(&reg))
+                .with_local_env(Some(&linux_env)),
             &AuditDigestRequest::default(),
         )
         .unwrap();

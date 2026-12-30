@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+use crate::core::ports::QueryPort;
 use crate::core::services::LedgerStats;
 use crate::error::ArlogError;
 

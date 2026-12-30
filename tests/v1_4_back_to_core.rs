@@ -21,7 +21,9 @@ use arlog::core::domain::{
     SessionState, TaskStatus, UntrackedPolicy,
 };
 use arlog::core::ports::{Hasher, LedgerStore};
-use arlog::core::services::{AuditDigestRequest, RiskFlagCode, RiskSeverity, build_audit_digest};
+use arlog::core::services::{
+    AuditContext, AuditDigestRequest, RiskFlagCode, RiskSeverity, build_audit_digest,
+};
 use arlog::error::ArlogError;
 
 fn cli(cwd: &Path, args: &[&str]) -> (u8, String, String) {
@@ -866,7 +868,14 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
     let mut st = SessionState::new_root("2026-12-08-001", "main");
     st.apply_event(&e1);
     st.apply_event(&e2);
-    let out = build_audit_digest(&st, &[e1, e2], &hasher, &AuditDigestRequest::default()).unwrap();
+    let out = build_audit_digest(
+        &st,
+        &[e1, e2],
+        &hasher,
+        &AuditContext::minimal(),
+        &AuditDigestRequest::default(),
+    )
+    .unwrap();
     assert!(
         out.digest.risk_flags.iter().any(
             |f| f.code == RiskFlagCode::UnverifiedProof && f.severity == RiskSeverity::Critical
@@ -943,8 +952,14 @@ fn o8a_superseded_proof_risk_downgrade_and_guards() {
     st2.apply_event(&c1);
     st2.apply_event(&c2);
     st2.apply_event(&c3);
-    let out2 =
-        build_audit_digest(&st2, &[c1, c2, c3], &hasher, &AuditDigestRequest::default()).unwrap();
+    let out2 = build_audit_digest(
+        &st2,
+        &[c1, c2, c3],
+        &hasher,
+        &AuditContext::minimal(),
+        &AuditDigestRequest::default(),
+    )
+    .unwrap();
     assert!(
         out2.digest
             .risk_flags
@@ -1305,7 +1320,14 @@ fn o8c_projections_truncation_claim_rendering_and_seq0_fix() {
     let mut st = SessionState::new_root("2026-12-01-001", "main");
     st.apply_event(&e1);
     st.tasks.get_mut("old-task").unwrap().last_updated_seq = 0;
-    let d_out = build_audit_digest(&st, &[e1], &hasher, &AuditDigestRequest::default()).unwrap();
+    let d_out = build_audit_digest(
+        &st,
+        &[e1],
+        &hasher,
+        &AuditContext::minimal(),
+        &AuditDigestRequest::default(),
+    )
+    .unwrap();
     let missing_flag = d_out
         .digest
         .risk_flags

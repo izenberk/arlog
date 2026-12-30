@@ -16,9 +16,7 @@ use arlog::core::domain::{
     UntrackedPolicy, VERIFIER_ACTOR, build_preset_config, canonical_proof_cmd_bytes,
 };
 use arlog::core::ports::{Hasher, QueryPort};
-use arlog::core::services::{
-    AuditDigestRequest, RiskFlagCode, build_audit_digest_with_full_context,
-};
+use arlog::core::services::{AuditContext, AuditDigestRequest, RiskFlagCode, build_audit_digest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -548,7 +546,7 @@ fn oracle_8_v2_2_release_version_skill_caps_and_mcp_instructions() {
     assert!(skill_out.status.success());
     let skill_text = String::from_utf8_lossy(&skill_out.stdout);
     assert!(skill_text.len() <= MAX_EMBEDDED_CORE_SKILL_BYTES);
-    assert!(skill_text.contains("v2.3"));
+    assert!(skill_text.contains("v2."));
     assert!(skill_text.contains("completion_gate.required_suite"));
     assert!(skill_text.contains("REQUIRED_SUITE_INCOMPLETE"));
 
@@ -798,14 +796,14 @@ fn redteam_h1_h2_m2_audit_attestation_revoked_waiver_mutated_proof_and_since_seq
         },
     );
 
-    let out = build_audit_digest_with_full_context(
+    let ctx = AuditContext::new(&Ed25519SignatureVerifier)
+        .with_registry(Some(&reg))
+        .with_required_suite(Some(&req_suite));
+    let out = build_audit_digest(
         &state,
         &[unsigned_ev, mutated_ev],
         &hasher,
-        Some(&reg),
-        &Ed25519SignatureVerifier,
-        None,
-        Some(&req_suite),
+        &ctx,
         &AuditDigestRequest::default(),
     )
     .expect("audit digest");

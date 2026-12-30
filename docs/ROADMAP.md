@@ -13,7 +13,7 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 | :--- | :--- | :--- | :--- |
 | **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Done** |
 | **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | **Done (Pending Native Win11 Tag Smoke)** |
-| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | In Progress (Slice 44 Done) |
+| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | **Done (Red-Team Hardened)** |
 
 ---
 
@@ -73,10 +73,10 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] Backward-segment scanning (`filestore/backward.rs`) for `read_recent`, `read_recent_with_tip`, `read_event(seq)`, `FileWriteTx::read_event`/`create_fork`, `get_event`, `get_proof_detail`, and empty-filter `get_filtered_events_with_tip`.
 - [x] Single-lock snapshot (`read_branch_snapshot`) for `render_markdown_report`, skip `read_full_chain` on `session new` when `!carry_open`, and eliminate unused/duplicate config parsing in `FileStore` (`lock_and_load_workspace` raw-byte check + `lock_and_load_head` on non-config callers).
 
-### Slice 45 — Cross-Platform Portability & Modularity Refactor (`P2`)
-- [ ] Consolidate 4× hardcoded `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` helpers onto a shared `rustix`-based Unix secure-file module (fixing BSD & non-`x86_64`/`aarch64` Linux).
-- [ ] Consolidate 3× duplicated process-group RAII guards (`verifier/process.rs`, `git/process.rs`, `env.rs`) and add Windows Job Object child-tree cleanup on timeout/flood kill.
-- [ ] Reconcile `CommandPort` / `QueryPort` with actual services, replace telescoping `CommandService`/`audit` signatures with context/options structs, and split oversized modules (`command.rs`, `watch.rs`, `keystore.rs`, `audit.rs`).
+### Slice 45 — Cross-Platform Portability & Modularity Refactor (`P2`) — **Done**
+- [x] Consolidate all 10 hardcoded `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` helpers onto a shared `rustix`-based Unix secure-file module (`secure_fs.rs`, fixing BSD & non-`x86_64`/`aarch64` Linux and closing the missing `O_NONBLOCK` FIFO gap in `relay/state.rs`).
+- [x] Consolidate 3× duplicated process-group RAII guards (`verifier/process.rs`, `git/process.rs`, `env.rs`) onto `ManagedProcessGuard` (`process_guard.rs`) and add Windows Job Object (`win32job`) child-tree cleanup on timeout/flood/drop with safe nested-job fallback.
+- [x] Reconcile `CommandPort` / `QueryPort` with actual services, replace telescoping `CommandService`/`audit` signatures with `CommandPorts`/`CommandServiceConfig`/`ActorContext`/`AuditContext`, split oversized modules (`command/`, `watch/`, `keystore/`, `audit/`), and bump `v2.5.0` release metadata.
 
 ---
 

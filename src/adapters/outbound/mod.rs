@@ -5,9 +5,11 @@ pub mod filestore;
 pub mod git;
 pub mod hasher;
 pub mod policy_seal;
+pub(crate) mod process_guard;
 pub mod projector;
 pub mod redactor;
 pub mod relay;
+pub(crate) mod secure_fs;
 pub mod sync_remote;
 pub mod verifier;
 

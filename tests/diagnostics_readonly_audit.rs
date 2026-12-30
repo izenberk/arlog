@@ -13,7 +13,9 @@ use arlog::core::domain::{
     SecurityViolation, TaskStatus, UntrackedPolicy, VERIFIER_ACTOR,
 };
 use arlog::core::ports::{Hasher, LedgerStore, LedgerWriteTx};
-use arlog::core::services::{AuditDigestRequest, TAIL_CSV_HEADER, build_audit_digest};
+use arlog::core::services::{
+    AuditContext, AuditDigestRequest, TAIL_CSV_HEADER, build_audit_digest,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -1171,6 +1173,7 @@ fn o8_broken_pipe_clean_exit_and_skill_bounds() {
         &state,
         &events,
         &Blake3Hasher,
+        &AuditContext::minimal(),
         &AuditDigestRequest::default(),
     )
     .expect("digest 1");
@@ -1178,6 +1181,7 @@ fn o8_broken_pipe_clean_exit_and_skill_bounds() {
         &state,
         &events,
         &Blake3Hasher,
+        &AuditContext::minimal(),
         &AuditDigestRequest::default(),
     )
     .expect("digest 2");

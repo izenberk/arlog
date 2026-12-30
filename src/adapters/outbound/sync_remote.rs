@@ -1,4 +1,4 @@
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::thread;
@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use fs4::fs_std::FileExt;
 
 use crate::adapters::outbound::crypto::keystore::{
-    atomic_write_owner_only, ensure_owner_only_dir_safe, is_symlink_loop_io_err,
-    read_owner_only_bounded, reject_leaf_symlink_or_non_dir, resolve_keystore_dir_with_legacy,
-    validate_existing_dir_safe, validate_keystore_outside_workspace,
+    atomic_write_owner_only, ensure_owner_only_dir_safe, read_owner_only_bounded,
+    reject_leaf_symlink_or_non_dir, resolve_keystore_dir_with_legacy, validate_existing_dir_safe,
+    validate_keystore_outside_workspace,
 };
 use crate::adapters::outbound::filestore::ARLOG_DIR_NAME;
 use crate::adapters::outbound::relay::parse_relay_url;
+use crate::adapters::outbound::secure_fs::{SecureOpenError, open_lock_file_secure};
 use crate::core::domain::{
     LOCK_TIMEOUT_SECS, MAX_SYNC_REMOTE_PATH_BYTES, MAX_SYNC_REMOTE_WORKSPACES,
     MAX_SYNC_REMOTES_FILE_BYTES, SYNC_RELAY_ENV_VAR, SYNC_REMOTE_WORKSPACE_HASH_DOMAIN,
@@ -84,103 +85,46 @@ struct SyncRemoteLockGuard {
 
 impl SyncRemoteLockGuard {
     fn acquire(lock_path: &Path, exclusive: bool, timeout_secs: u64) -> Result<Self, ArlogError> {
-        let pre_meta = match fs::symlink_metadata(lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(ArlogError::KeystoreSecurityViolation {
-                        reason: format!(
-                            "sync remote lock `{}` must be a regular non-symlink file",
-                            lock_path.display()
-                        ),
-                    });
-                }
-                Some(meta)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(ArlogError::Io {
-                    context: "stat sync remote lock file",
-                    source,
-                });
-            }
-        };
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-        }
-
-        let file = opts.open(lock_path).map_err(|source| {
-            if is_symlink_loop_io_err(&source) {
-                ArlogError::KeystoreSecurityViolation {
-                    reason: format!(
-                        "sync remote lock `{}` must be a regular non-symlink file",
-                        lock_path.display()
-                    ),
-                }
-            } else {
-                ArlogError::Io {
-                    context: "open sync remote lock file",
-                    source,
-                }
-            }
-        })?;
-        let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-            context: "stat opened sync remote lock file",
-            source,
-        })?;
-        if !fmeta.is_file() {
-            return Err(ArlogError::KeystoreSecurityViolation {
+        let file = open_lock_file_secure(lock_path, true).map_err(|err| match err {
+            SecureOpenError::NotFound(source) | SecureOpenError::Io(source) => ArlogError::Io {
+                context: "open sync remote lock file",
+                source,
+            },
+            SecureOpenError::Symlink => ArlogError::KeystoreSecurityViolation {
+                reason: format!(
+                    "sync remote lock `{}` must be a regular non-symlink file",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::NotRegularFile => ArlogError::KeystoreSecurityViolation {
                 reason: format!(
                     "sync remote lock `{}` must be a regular file",
                     lock_path.display()
                 ),
-            });
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if let Some(lmeta) = pre_meta
-                && (lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino())
-            {
-                return Err(ArlogError::KeystoreSecurityViolation {
-                    reason: format!(
-                        "sync remote lock `{}` changed concurrently during open",
-                        lock_path.display()
-                    ),
-                });
-            }
-            let mode = fmeta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(ArlogError::KeystoreSecurityViolation {
+            },
+            SecureOpenError::ConcurrentSwap => ArlogError::KeystoreSecurityViolation {
+                reason: format!(
+                    "sync remote lock `{}` changed concurrently during open",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::InsecurePermissions { mode } => {
+                ArlogError::KeystoreSecurityViolation {
                     reason: format!(
                         "sync remote lock `{}` has overly permissive mode {:04o} (expected 0600)",
                         lock_path.display(),
                         mode
                     ),
-                });
+                }
             }
-        }
-        #[cfg(not(unix))]
-        let _ = pre_meta;
+            SecureOpenError::TooLarge {
+                size_bytes,
+                max_bytes,
+            } => ArlogError::PayloadLimitExceeded {
+                size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+                max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            },
+        })?;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut backoff_ms = INITIAL_LOCK_BACKOFF_MS;

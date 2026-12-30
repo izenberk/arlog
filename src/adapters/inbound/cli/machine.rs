@@ -1,5 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -7,6 +6,9 @@ use zeroize::Zeroizing;
 use crate::adapters::outbound::crypto::{
     FileKeystore, compute_key_id, decode_ed25519_pubkey, decode_recovery_token, decode_root_token,
     encode_recovery_token, encode_root_token, resolve_keystore_dir,
+};
+use crate::adapters::outbound::secure_fs::{
+    SecureOpenError, read_regular_file_bounded_secure_zeroizing,
 };
 use crate::adapters::outbound::{
     Blake3Hasher, FileStore, RelayClientStateStore, RelayHttpClient, SystemClock, parse_relay_url,
@@ -935,86 +937,41 @@ fn read_token_arg(
     match (token, token_file) {
         (Some(t), None) => Ok(Zeroizing::new(t)),
         (None, Some(path)) => {
-            let lmeta = fs::symlink_metadata(&path).map_err(|source| ArlogError::Io {
-                context: "stat token file",
-                source,
-            })?;
-            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "token file must be a regular non-symlink file",
-                });
-            }
-            if lmeta.len() > max_bytes as u64 {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "token file exceeds 512 bytes",
-                });
-            }
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-            }
-            let file = opts.open(&path).map_err(|source| {
-                if is_symlink_loop_io_err(&source) {
-                    ArlogError::InvalidRecoveryToken {
-                        reason: "token file must be a regular non-symlink file",
+            let raw_bytes =
+                match read_regular_file_bounded_secure_zeroizing(&path, max_bytes as u64, false) {
+                    Ok(bytes) => bytes,
+                    Err(SecureOpenError::NotFound(source) | SecureOpenError::Io(source)) => {
+                        return Err(ArlogError::Io {
+                            context: "read token file",
+                            source,
+                        });
                     }
-                } else {
-                    ArlogError::Io {
-                        context: "open token file",
-                        source,
+                    Err(SecureOpenError::Symlink) => {
+                        return Err(ArlogError::InvalidRecoveryToken {
+                            reason: "token file must be a regular non-symlink file",
+                        });
                     }
-                }
-            })?;
-            let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-                context: "stat opened token file",
-                source,
-            })?;
-            if !fmeta.is_file() {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "token file must be a regular file",
-                });
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-                    return Err(ArlogError::InvalidRecoveryToken {
-                        reason: "token file changed concurrently during open",
-                    });
-                }
-            }
-            if fmeta.len() > max_bytes as u64 {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "token file exceeds 512 bytes",
-                });
-            }
-            let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
-                usize::try_from(fmeta.len()).unwrap_or(0),
-            ));
-            file.take((max_bytes as u64).saturating_add(1))
-                .read_to_end(&mut raw_bytes)
-                .map_err(|source| ArlogError::Io {
-                    context: "read token file",
-                    source,
-                })?;
-            if raw_bytes.len() > max_bytes {
-                return Err(ArlogError::InvalidRecoveryToken {
-                    reason: "token file exceeds 512 bytes",
-                });
-            }
+                    Err(SecureOpenError::NotRegularFile) => {
+                        return Err(ArlogError::InvalidRecoveryToken {
+                            reason: "token file must be a regular file",
+                        });
+                    }
+                    Err(SecureOpenError::ConcurrentSwap) => {
+                        return Err(ArlogError::InvalidRecoveryToken {
+                            reason: "token file changed concurrently during open",
+                        });
+                    }
+                    Err(SecureOpenError::TooLarge { .. }) => {
+                        return Err(ArlogError::InvalidRecoveryToken {
+                            reason: "token file exceeds 512 bytes",
+                        });
+                    }
+                    Err(SecureOpenError::InsecurePermissions { .. }) => {
+                        return Err(ArlogError::InvalidRecoveryToken {
+                            reason: "token file has insecure permissions",
+                        });
+                    }
+                };
             let content = std::str::from_utf8(&raw_bytes)
                 .map_err(|_| ArlogError::InvalidRecoveryToken {
                     reason: "token file is not valid UTF-8",
@@ -1088,98 +1045,46 @@ fn read_passphrase_file_secure(
     path: &Path,
     field: &'static str,
 ) -> Result<Zeroizing<String>, ArlogError> {
-    let max_u64 = MAX_PASSPHRASE_BYTES as u64;
-    let lmeta = fs::symlink_metadata(path).map_err(|source| ArlogError::Io {
-        context: "stat passphrase file",
-        source,
-    })?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(ArlogError::InvalidInput {
-            field,
-            reason: "passphrase file must be a regular non-symlink file",
-        });
-    }
-    if lmeta.len() > max_u64 {
-        return Err(ArlogError::InvalidInput {
-            field,
-            reason: "passphrase file exceeds maximum size of 4096 bytes",
-        });
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-    }
-
-    let file = opts.open(path).map_err(|source| {
-        if is_symlink_loop_io_err(&source) {
-            ArlogError::InvalidInput {
-                field,
-                reason: "passphrase file must be a regular non-symlink file",
+    let raw =
+        match read_regular_file_bounded_secure_zeroizing(path, MAX_PASSPHRASE_BYTES as u64, true) {
+            Ok(bytes) => bytes,
+            Err(SecureOpenError::NotFound(source) | SecureOpenError::Io(source)) => {
+                return Err(ArlogError::Io {
+                    context: "read passphrase file",
+                    source,
+                });
             }
-        } else {
-            ArlogError::Io {
-                context: "open passphrase file",
-                source,
+            Err(SecureOpenError::Symlink) => {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "passphrase file must be a regular non-symlink file",
+                });
             }
-        }
-    })?;
-    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-        context: "stat opened passphrase file",
-        source,
-    })?;
-    if !fmeta.is_file() {
-        return Err(ArlogError::InvalidInput {
-            field,
-            reason: "passphrase file must be a regular file",
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err(ArlogError::InvalidInput {
-                field,
-                reason: "passphrase file changed concurrently during open",
-            });
-        }
-        let mode = fmeta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(ArlogError::InvalidInput {
-                field,
-                reason: "passphrase file must have owner-only Unix permissions (0600 or 0400)",
-            });
-        }
-    }
-    if fmeta.len() > max_u64 {
-        return Err(ArlogError::InvalidInput {
-            field,
-            reason: "passphrase file exceeds maximum size of 4096 bytes",
-        });
-    }
-
-    let mut raw = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(fmeta.len()).unwrap_or(0),
-    ));
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|source| ArlogError::Io {
-            context: "read passphrase file",
-            source,
-        })?;
+            Err(SecureOpenError::NotRegularFile) => {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "passphrase file must be a regular file",
+                });
+            }
+            Err(SecureOpenError::ConcurrentSwap) => {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "passphrase file changed concurrently during open",
+                });
+            }
+            Err(SecureOpenError::TooLarge { .. }) => {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "passphrase file exceeds maximum size of 4096 bytes",
+                });
+            }
+            Err(SecureOpenError::InsecurePermissions { .. }) => {
+                return Err(ArlogError::InvalidInput {
+                    field,
+                    reason: "passphrase file must have owner-only Unix permissions (0600 or 0400)",
+                });
+            }
+        };
     parse_bounded_passphrase_bytes(&raw, field)
 }
 
@@ -1227,20 +1132,4 @@ fn parse_bounded_passphrase_bytes(
         });
     }
     Ok(Zeroizing::new(stripped.to_owned()))
-}
-
-fn is_symlink_loop_io_err(err: &io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        err.raw_os_error() == Some(40) // ELOOP
-    }
-    #[cfg(target_os = "macos")]
-    {
-        err.raw_os_error() == Some(62) // ELOOP
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = err;
-        false
-    }
 }

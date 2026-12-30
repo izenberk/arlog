@@ -1,9 +1,10 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use fs4::fs_std::FileExt;
 
+use crate::adapters::outbound::secure_fs::{SecureOpenError, open_lock_file_secure};
 use crate::core::domain::{
     MAX_RELAY_META_JSON_BYTES, MAX_RELAY_SNAPSHOT_BYTES, RelayWorkspaceMeta, validate_machine_id,
     validate_relay_quota_bytes, validate_workspace_id,
@@ -44,17 +45,29 @@ impl FileRelayStore {
         ensure_safe_dir(&ws_dir)?;
 
         let lock_path = root.join(RELAY_LOCK_FILE);
-        reject_symlink(&lock_path, "relay lock file")?;
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| ArlogError::Io {
+        let lock_file = open_lock_file_secure(&lock_path, false).map_err(|err| match err {
+            SecureOpenError::NotFound(source) | SecureOpenError::Io(source) => ArlogError::Io {
                 context: "open relay lock file",
                 source,
-            })?;
+            },
+            SecureOpenError::Symlink
+            | SecureOpenError::NotRegularFile
+            | SecureOpenError::ConcurrentSwap => ArlogError::InvalidInput {
+                field: "relay lock file",
+                reason: "relay lock file must be a regular non-symlink file",
+            },
+            SecureOpenError::InsecurePermissions { .. } => ArlogError::InvalidInput {
+                field: "relay lock file",
+                reason: "relay lock file has insecure permissions",
+            },
+            SecureOpenError::TooLarge {
+                size_bytes,
+                max_bytes,
+            } => ArlogError::PayloadLimitExceeded {
+                size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+                max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            },
+        })?;
         let acquired =
             FileExt::try_lock_exclusive(&lock_file).map_err(|source| ArlogError::Io {
                 context: "acquire exclusive relay lock",

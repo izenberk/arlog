@@ -18,8 +18,8 @@ use arlog::core::domain::{
 };
 use arlog::core::ports::{CommandPort, Hasher, LedgerStore, SignatureVerifier};
 use arlog::core::services::{
-    AuditDigestRequest, CommandService, RiskFlagCode, RiskSeverity,
-    build_audit_digest_with_attestation,
+    AuditContext, AuditDigestRequest, CommandPorts, CommandService, CommandServiceConfig,
+    RiskFlagCode, RiskSeverity, build_audit_digest,
 };
 use arlog::error::ArlogError;
 use tempfile::TempDir;
@@ -223,12 +223,11 @@ fn o4_tampered_signature_or_forged_event_fails_verify_and_flags_audit() {
     assert!(matches!(status, AttestationStatus::Invalid { .. }));
 
     // Audit digest must flag Critical UntrustedMachineSignature and integrity_ok = false.
-    let digest = build_audit_digest_with_attestation(
+    let digest = build_audit_digest(
         &state,
         &events,
         &Blake3Hasher,
-        Some(&reg),
-        &verifier,
+        &AuditContext::new(&verifier).with_registry(Some(&reg)),
         &AuditDigestRequest::default(),
     )
     .unwrap();
@@ -518,26 +517,26 @@ fn o7_cross_machine_claim_provenance_and_same_actor_isolation() {
 
     let redactor_a = RegexRedactor::new(&[]).unwrap();
     let verifier_a = OsProofVerifier::new(ws, vec![], RegexRedactor::new(&[]).unwrap()).unwrap();
-    let cmd_a = CommandService::with_workspace_state_and_signer(
+    let cmd_a = CommandService::with_ports(
         FileStore::new(ws, Blake3Hasher, SystemClock::new()),
         SystemClock::new(),
         redactor_a,
         Blake3Hasher,
         verifier_a,
-        arlog::core::ports::NoopWorkspaceStateProvider,
-        signer_a,
+        CommandPorts::default().with_signer(signer_a),
+        CommandServiceConfig::default(),
     );
 
     let redactor_b = RegexRedactor::new(&[]).unwrap();
     let verifier_b = OsProofVerifier::new(ws, vec![], RegexRedactor::new(&[]).unwrap()).unwrap();
-    let cmd_b = CommandService::with_workspace_state_and_signer(
+    let cmd_b = CommandService::with_ports(
         FileStore::new(ws, Blake3Hasher, SystemClock::new()),
         SystemClock::new(),
         redactor_b,
         Blake3Hasher,
         verifier_b,
-        arlog::core::ports::NoopWorkspaceStateProvider,
-        signer_b,
+        CommandPorts::default().with_signer(signer_b),
+        CommandServiceConfig::default(),
     );
 
     // Same actor string (`agent-1`) claims task on Machine A.
@@ -663,12 +662,11 @@ fn redteam_critical1_signature_stripping_fails_everywhere() {
     assert!(matches!(status, AttestationStatus::Invalid { .. }));
 
     // 3. AuditDigest must flag Critical UntrustedMachineSignature and integrity_ok = false.
-    let digest = build_audit_digest_with_attestation(
+    let digest = build_audit_digest(
         &state,
         &events,
         &Blake3Hasher,
-        Some(&reg),
-        &verifier,
+        &AuditContext::new(&verifier).with_registry(Some(&reg)),
         &AuditDigestRequest::default(),
     )
     .unwrap();
@@ -924,12 +922,11 @@ fn redteam_high3_and_medium4_scoped_audit_and_grouped_flags_and_mcp_verify() {
 
     // Scoped AuditDigest (since_seq: 5 excludes lap-b's events) MUST still detect lap-b revocation
     // and group all 5 revoked events into 1 compact Critical flag!
-    let digest = build_audit_digest_with_attestation(
+    let digest = build_audit_digest(
         &state,
         &events,
         &Blake3Hasher,
-        Some(&reg),
-        &Ed25519SignatureVerifier,
+        &AuditContext::new(&Ed25519SignatureVerifier).with_registry(Some(&reg)),
         &AuditDigestRequest {
             task: None,
             since_seq: Some(5),

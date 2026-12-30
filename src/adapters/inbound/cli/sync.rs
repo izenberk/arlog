@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -9,6 +9,7 @@ use crate::adapters::outbound::crypto::{
     parse_sync_bundle_envelope, resolve_keystore_dir, seal_sync_bundle, verify_bundle_signature,
 };
 use crate::adapters::outbound::filestore::io::atomic_write_bytes;
+use crate::adapters::outbound::secure_fs::{SecureOpenError, read_regular_file_bounded_secure};
 use crate::adapters::outbound::{Blake3Hasher, FileStore, SystemClock};
 use crate::core::domain::{
     BranchSyncOutcome, BranchSyncSummary, MAX_SYNC_BUNDLE_BYTES, SyncHeadPointer,
@@ -403,88 +404,36 @@ pub(crate) fn format_branch_outcome(outcome: &BranchSyncOutcome) -> String {
 }
 
 fn read_bundle_file_bounded(path: &Path) -> Result<Vec<u8>, ArlogError> {
-    let max_u64 = MAX_SYNC_BUNDLE_BYTES as u64;
-    let lmeta = fs::symlink_metadata(path).map_err(|source| ArlogError::Io {
-        context: "stat sync bundle input file",
-        source,
-    })?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(ArlogError::InvalidInput {
+    match read_regular_file_bounded_secure(path, MAX_SYNC_BUNDLE_BYTES as u64, false) {
+        Ok(bytes) => Ok(bytes),
+        Err(SecureOpenError::NotFound(source) | SecureOpenError::Io(source)) => {
+            Err(ArlogError::Io {
+                context: "read sync bundle input file",
+                source,
+            })
+        }
+        Err(SecureOpenError::Symlink) => Err(ArlogError::InvalidInput {
             field: "--in",
             reason: "sync bundle input must be a regular non-symlink file",
-        });
-    }
-    if lmeta.len() > max_u64 {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(lmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: MAX_SYNC_BUNDLE_BYTES,
-        });
-    }
-
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK | O_NOFOLLOW (blocks FIFO hang and symlink swap TOCTOU).
-        open_opts.custom_flags(0x0800 | 0x20000);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK | O_NOFOLLOW (0o100000) on Linux aarch64.
-        open_opts.custom_flags(0x0800 | 0x8000);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK | O_NOFOLLOW on macOS.
-        open_opts.custom_flags(0x0004 | 0x0100);
-    }
-    let file = open_opts.open(path).map_err(|source| ArlogError::Io {
-        context: "open sync bundle input file",
-        source,
-    })?;
-    let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-        context: "stat opened sync bundle input file",
-        source,
-    })?;
-    if !fmeta.is_file() {
-        return Err(ArlogError::InvalidInput {
+        }),
+        Err(SecureOpenError::NotRegularFile) => Err(ArlogError::InvalidInput {
             field: "--in",
             reason: "sync bundle input must be a regular file",
-        });
+        }),
+        Err(SecureOpenError::ConcurrentSwap) => Err(ArlogError::InvalidInput {
+            field: "--in",
+            reason: "sync bundle input file changed concurrently during open",
+        }),
+        Err(SecureOpenError::TooLarge {
+            size_bytes,
+            max_bytes,
+        }) => Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        }),
+        Err(SecureOpenError::InsecurePermissions { .. }) => Err(ArlogError::InvalidInput {
+            field: "--in",
+            reason: "sync bundle input has insecure permissions",
+        }),
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err(ArlogError::InvalidInput {
-                field: "--in",
-                reason: "sync bundle input file changed concurrently during open",
-            });
-        }
-    }
-    if fmeta.len() > max_u64 {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
-            max_bytes: MAX_SYNC_BUNDLE_BYTES,
-        });
-    }
-
-    let cap = usize::try_from(fmeta.len()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| ArlogError::Io {
-            context: "read sync bundle input file",
-            source,
-        })?;
-    if bytes.len() > MAX_SYNC_BUNDLE_BYTES {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: bytes.len(),
-            max_bytes: MAX_SYNC_BUNDLE_BYTES,
-        });
-    }
-    Ok(bytes)
 }

@@ -1,4 +1,4 @@
-# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.4)
+# arlog CLI Reference (Fallback & Tier-2 Human Operations — v2.5)
 
 Companion reference to `skills/arlog-ops/SKILL.md`. Print directly via
 `arlog skill print --cli-ref`.

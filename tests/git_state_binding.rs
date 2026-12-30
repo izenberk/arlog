@@ -25,7 +25,7 @@ use arlog::core::ports::{
     Clock, CommandPort, Hasher, LedgerStore, LedgerWriteTx, Projector, QueryPort,
     WorkspaceStateProvider,
 };
-use arlog::core::services::CommandService;
+use arlog::core::services::{CommandPorts, CommandService, CommandServiceConfig};
 use arlog::error::ArlogError;
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -1088,13 +1088,14 @@ fn s15_o12_legacy_v1_hash_compat_and_completion() {
         tmp.path(),
         UntrackedPolicy::IncludeContent,
     ));
-    let cmd = CommandService::with_workspace_state(
+    let cmd = CommandService::with_ports(
         store,
         clock,
         redactor,
         hasher,
         verifier,
-        git_provider,
+        CommandPorts::default().with_workspace_state(git_provider),
+        CommandServiceConfig::default(),
     );
     cmd.append_event(
         "main",

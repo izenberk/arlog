@@ -12,10 +12,10 @@ use crate::core::domain::{
     MIN_PROOF_DETAIL_MAX_BYTES, MIN_TASK_HANDOFF_BYTES, PROOF_ENV_SCRUB_RED_HINT, ProofStage,
     TaskClaimAction, TaskStatus, UNTRUSTED_DATA_TRUST_LABEL, validate_branch_name,
 };
-use crate::core::ports::{CommandPort, LedgerStore, QueryPort};
+use crate::core::ports::{ActorContext, CommandPort, LedgerStore, QueryPort};
 use crate::core::services::{
-    AuditDigestRequest, AuditExtraContext, EventFilter, EventKind, ProofDetailRequest,
-    parse_proof_stage_filter,
+    AuditContext, AuditDigestRequest, AuditExtraContext, EventFilter, EventKind,
+    ProofDetailRequest, parse_proof_stage_filter,
 };
 use crate::error::ArlogError;
 
@@ -844,10 +844,9 @@ fn handle_append_event(
         }
     };
 
-    match rt.command.append_event_with_model(
+    match rt.command.append_event(
         branch,
-        actor,
-        model_id,
+        ActorContext::new(actor).with_model_id(model_id),
         AuthorityTier::AgentRecorded,
         detail,
     ) {
@@ -1002,10 +1001,11 @@ fn handle_request_human(
         blocking,
     };
 
-    match rt
-        .command
-        .request_human_with_model(branch, actor, model_id, input)
-    {
+    match rt.command.request_human(
+        branch,
+        ActorContext::new(actor).with_model_id(model_id),
+        input,
+    ) {
         Ok(event) => encode_json_result(&event, "serialize human request event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -1038,10 +1038,11 @@ fn handle_record_decision(
         waiver_kind: None,
     };
 
-    match rt
-        .command
-        .record_human_decision_with_model(branch, actor, model_id, input)
-    {
+    match rt.command.record_human_decision(
+        branch,
+        ActorContext::new(actor).with_model_id(model_id),
+        input,
+    ) {
         Ok(event) => encode_json_result(&event, "serialize decision event"),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }
@@ -1163,15 +1164,12 @@ fn handle_get_audit_digest(
         torn_tail_reason: None,
         allow_cross_task_proof_reuse: rt.allow_cross_task_proof_reuse(),
     };
-    match rt.query.get_audit_digest_with_extra_context(
-        branch,
-        registry.as_ref(),
-        &crate::adapters::outbound::Ed25519SignatureVerifier,
-        local_env.as_ref(),
-        rt.required_completion_suite(),
-        &extra,
-        &req,
-    ) {
+    let ctx = AuditContext::new(&crate::adapters::outbound::Ed25519SignatureVerifier)
+        .with_registry(registry.as_ref())
+        .with_local_env(local_env.as_ref())
+        .with_required_suite(rt.required_completion_suite())
+        .with_extra(&extra);
+    match rt.query.get_audit_digest(branch, &ctx, &req) {
         Ok(output) => ToolDispatchOutcome::Ok(output.serialized_json),
         Err(err) => ToolDispatchOutcome::ToolError(err),
     }

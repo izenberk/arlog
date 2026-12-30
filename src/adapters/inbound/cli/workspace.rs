@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +15,7 @@ use crate::adapters::outbound::git::LiveWorkspaceAudit;
 use crate::adapters::outbound::policy_seal::{
     verify_workspace_policy_seal, workspace_has_existing_seal_file,
 };
+use crate::adapters::outbound::secure_fs::{SecureOpenError, read_regular_file_bounded_secure};
 use crate::adapters::outbound::{
     Blake3Hasher, Ed25519SignatureVerifier, FileStore, GitWorkspaceStateProvider,
     OsEnvironmentProvider, OsProofVerifier, RegexRedactor, SystemClock, TextProjector,
@@ -26,7 +25,9 @@ use crate::core::domain::{
     ProofSuiteStep, RequiredCompletionSuite, parse_tz_offset_secs, validate_identifier,
 };
 use crate::core::ports::{EnvironmentProvider, EventSigner, LedgerStore};
-use crate::core::services::{CommandService, QueryService, sanitize_env_fingerprint};
+use crate::core::services::{
+    CommandPorts, CommandService, CommandServiceConfig, QueryService, sanitize_env_fingerprint,
+};
 use crate::error::ArlogError;
 
 use super::{MAX_MCP_JSON_BYTES, MAX_WORKSPACE_WALK_DEPTH};
@@ -544,21 +545,25 @@ fn build_command_service(
             .with_proof_sandbox(config.proof_sandbox)?
             .with_denied_arg_patterns(config.denied_arg_patterns)?,
     );
-    Ok(CommandService::with_v2_ports(
+    Ok(CommandService::with_ports(
         Arc::clone(store),
         Arc::clone(clock),
         redactor,
         Arc::clone(hasher),
         verifier,
-        workspace_state,
-        signer,
-        env_provider,
-        Ed25519SignatureVerifier,
-        require_local_env_proof,
-    )
-    .with_required_completion_suite(required_completion_suite)
-    .with_require_git_binding(require_git_binding)
-    .with_allow_cross_task_proof_reuse(allow_cross_task_proof_reuse))
+        CommandPorts {
+            workspace_state,
+            signer,
+            env_provider,
+            sig_verifier: Ed25519SignatureVerifier,
+        },
+        CommandServiceConfig {
+            require_local_env_proof,
+            require_git_binding,
+            allow_cross_task_proof_reuse,
+            required_completion_suite,
+        },
+    ))
 }
 
 fn read_regular_file_bounded(
@@ -567,104 +572,34 @@ fn read_regular_file_bounded(
     context: &'static str,
     field: &'static str,
 ) -> Result<Vec<u8>, ArlogError> {
-    // Check symlink_metadata BEFORE File::open to block both symlink redirection
-    // and indefinite blocking on FIFOs / special device files.
-    let lmeta =
-        std::fs::symlink_metadata(path).map_err(|source| ArlogError::Io { context, source })?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(ArlogError::InvalidInput {
+    match read_regular_file_bounded_secure(path, max_bytes, false) {
+        Ok(bytes) => Ok(bytes),
+        Err(SecureOpenError::NotFound(source) | SecureOpenError::Io(source)) => {
+            Err(ArlogError::Io { context, source })
+        }
+        Err(SecureOpenError::Symlink) => Err(ArlogError::InvalidInput {
             field,
             reason: "target must be a regular non-symlink file",
-        });
-    }
-    let initial_len = lmeta.len();
-    if initial_len > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(initial_len).unwrap_or(usize::MAX),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        });
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x20000); // O_NONBLOCK | O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0800 | 0x8000); // O_NONBLOCK | O_NOFOLLOW (0o100000)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0004 | 0x0100); // O_NONBLOCK | O_NOFOLLOW
-    }
-    let file = opts.open(path).map_err(|source| {
-        if is_symlink_loop_io_err(&source) {
-            ArlogError::InvalidInput {
-                field,
-                reason: "target must be a regular non-symlink file",
-            }
-        } else {
-            ArlogError::Io { context, source }
-        }
-    })?;
-    let meta = file
-        .metadata()
-        .map_err(|source| ArlogError::Io { context, source })?;
-    if !meta.is_file() {
-        return Err(ArlogError::InvalidInput {
+        }),
+        Err(SecureOpenError::NotRegularFile) => Err(ArlogError::InvalidInput {
             field,
             reason: "target must be a regular file",
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
-            return Err(ArlogError::InvalidInput {
-                field,
-                reason: "target file changed concurrently during open",
-            });
-        }
-    }
-    let file_len = meta.len();
-    if file_len > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
+        }),
+        Err(SecureOpenError::ConcurrentSwap) => Err(ArlogError::InvalidInput {
+            field,
+            reason: "target file changed concurrently during open",
+        }),
+        Err(SecureOpenError::TooLarge {
+            size_bytes,
+            max_bytes,
+        }) => Err(ArlogError::PayloadLimitExceeded {
+            size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
             max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        });
-    }
-
-    let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| ArlogError::Io { context, source })?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: bytes.len(),
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
-        });
-    }
-    Ok(bytes)
-}
-
-fn is_symlink_loop_io_err(err: &io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        err.raw_os_error() == Some(40) // ELOOP
-    }
-    #[cfg(target_os = "macos")]
-    {
-        err.raw_os_error() == Some(62) // ELOOP
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = err;
-        false
+        }),
+        Err(SecureOpenError::InsecurePermissions { .. }) => Err(ArlogError::InvalidInput {
+            field,
+            reason: "target file has insecure permissions",
+        }),
     }
 }
 
@@ -744,53 +679,12 @@ pub fn write_mcp_json_atomic(workspace_root: &Path, doc: &Value) -> Result<PathB
 }
 
 fn read_existing_mcp_json(path: &Path) -> Result<Map<String, Value>, ArlogError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|source| ArlogError::Io {
-        context: "stat existing .mcp.json",
-        source,
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(ArlogError::InvalidInput {
-            field: ".mcp.json",
-            reason: "existing .mcp.json must be a regular file",
-        });
-    }
-    let file_len = meta.len();
-    let max_u64 = MAX_MCP_JSON_BYTES as u64;
-    if file_len > max_u64 {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
-            max_bytes: MAX_MCP_JSON_BYTES,
-        });
-    }
-
-    let file = File::open(path).map_err(|source| ArlogError::Io {
-        context: "open existing .mcp.json",
-        source,
-    })?;
-    let opened_meta = file.metadata().map_err(|source| ArlogError::Io {
-        context: "stat opened .mcp.json",
-        source,
-    })?;
-    if !opened_meta.is_file() {
-        return Err(ArlogError::InvalidInput {
-            field: ".mcp.json",
-            reason: "existing .mcp.json must be a regular file",
-        });
-    }
-
-    let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| ArlogError::Io {
-            context: "read existing .mcp.json",
-            source,
-        })?;
-    if bytes.len() > MAX_MCP_JSON_BYTES {
-        return Err(ArlogError::PayloadLimitExceeded {
-            size_bytes: bytes.len(),
-            max_bytes: MAX_MCP_JSON_BYTES,
-        });
-    }
+    let bytes = read_regular_file_bounded(
+        path,
+        MAX_MCP_JSON_BYTES as u64,
+        "read existing .mcp.json",
+        ".mcp.json",
+    )?;
 
     let parsed: Value =
         serde_json::from_slice(&bytes).map_err(|source| ArlogError::Serialization {

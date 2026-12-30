@@ -12,10 +12,9 @@ use crate::core::services::MAX_RECENT_EVENTS_LIMIT;
 use crate::error::ArlogError;
 
 pub use audit::{
-    AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef, AuditExtraContext,
-    AuditRiskFlag, AuditTaskSummary, RiskFlagCode, RiskSeverity, build_audit_digest,
-    build_audit_digest_with_attestation, build_audit_digest_with_context,
-    build_audit_digest_with_extra_context, build_audit_digest_with_full_context,
+    AuditContext, AuditDigest, AuditDigestOutput, AuditDigestRequest, AuditEventRef,
+    AuditExtraContext, AuditRiskFlag, AuditTaskSummary, RiskFlagCode, RiskSeverity,
+    build_audit_digest,
 };
 pub use stats::{
     EventTypeStat, HandoffBudgetStat, LedgerStats, ProofStats, SessionMdStat, TaskStats,

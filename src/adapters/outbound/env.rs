@@ -1,13 +1,14 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use crate::adapters::outbound::process_guard::{
+    ManagedProcessGuard, configure_isolated_process_group,
+};
 
 use crate::core::domain::{
     ENV_PROBE_TIMEOUT_SECS, EnvFingerprint, MAX_ENV_PROBE_STDOUT_BYTES, MAX_ENV_TOOLCHAIN_BYTES,
@@ -201,14 +202,11 @@ pub fn probe_command_first_line_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+    configure_isolated_process_group(&mut cmd);
 
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take()?;
-    let mut guard = ProbeProcessGuard::new(child);
+    let mut guard = ManagedProcessGuard::new(child);
 
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
     let _reader_handle = thread::Builder::new()
@@ -406,119 +404,4 @@ fn read_bounded_stdout<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
         }
     }
     out
-}
-
-struct ProbeProcessGuard {
-    child: Child,
-    reaped: bool,
-    group_killed: bool,
-    #[cfg(not(unix))]
-    cached_status: Option<ExitStatus>,
-}
-
-impl ProbeProcessGuard {
-    fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-            group_killed: false,
-            #[cfg(not(unix))]
-            cached_status: None,
-        }
-    }
-
-    fn poll_exited_unreaped(&mut self) -> io::Result<bool> {
-        if self.reaped {
-            return Ok(true);
-        }
-        #[cfg(unix)]
-        {
-            let Ok(raw_pid) = i32::try_from(self.child.id()) else {
-                return Ok(true);
-            };
-            let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
-                return Ok(true);
-            };
-            let opts = rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOHANG
-                | rustix::process::WaitIdOptions::NOWAIT;
-            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), opts) {
-                Ok(Some(_)) => Ok(true),
-                Ok(None) => Ok(false),
-                Err(rustix::io::Errno::INTR) => Ok(false),
-                Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error())),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if self.cached_status.is_some() {
-                return Ok(true);
-            }
-            if let Some(status) = self.child.try_wait()? {
-                self.cached_status = Some(status);
-                self.reaped = true;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-    }
-
-    fn reap_blocking(&mut self) -> Option<ExitStatus> {
-        #[cfg(not(unix))]
-        if let Some(status) = self.cached_status.take() {
-            return Some(status);
-        }
-        if self.reaped {
-            return None;
-        }
-        let status = self.child.wait().ok();
-        self.reaped = true;
-        status
-    }
-
-    fn kill_group_term(&self) {
-        #[cfg(unix)]
-        {
-            if let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.id();
-        }
-    }
-
-    fn kill_group_hard(&mut self) {
-        #[cfg(unix)]
-        {
-            if !self.reaped
-                && let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if !self.reaped {
-                let _ = self.child.kill();
-            }
-        }
-        self.group_killed = true;
-    }
-}
-
-impl Drop for ProbeProcessGuard {
-    fn drop(&mut self) {
-        if !self.group_killed {
-            self.kill_group_hard();
-        }
-        if !self.reaped {
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-    }
 }

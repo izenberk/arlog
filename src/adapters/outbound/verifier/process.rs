@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use crate::adapters::outbound::process_guard::{
+    ManagedProcessGuard, configure_isolated_process_group,
+};
 use crate::core::domain::{
     MAX_WINDOWS_PATH_ENTRIES, ProofEnvPolicy, ProofExecutionResult, ProofSandboxConfig,
     has_unsafe_windows_path_syntax, is_forbidden_shell_wrapper, validate_windows_batch_invocation,
@@ -20,141 +23,9 @@ use super::capture::BoundedCapture;
 use super::{CAPTURE_READ_CHUNK_BYTES, POLL_INTERVAL_MS, POST_EXIT_DRAIN_MS, TIMEOUT_GRACE_MS};
 
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 
 const TIMEOUT_FALLBACK_EXIT_CODE: i32 = 124;
-
-struct ProcessGroupGuard {
-    child: Child,
-    reaped: bool,
-    group_killed: bool,
-    #[cfg(not(unix))]
-    cached_status: Option<ExitStatus>,
-}
-
-impl ProcessGroupGuard {
-    fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-            group_killed: false,
-            #[cfg(not(unix))]
-            cached_status: None,
-        }
-    }
-
-    /// Polls whether the child has exited WITHOUT reaping it on Unix (`WNOWAIT`),
-    /// keeping the zombie leader in the process table so its PID/PGID cannot be
-    /// reused by the OS before `kill_group_hard()` finishes.
-    fn poll_exited_unreaped(&mut self) -> io::Result<bool> {
-        if self.reaped {
-            return Ok(true);
-        }
-        #[cfg(unix)]
-        {
-            let Ok(raw_pid) = i32::try_from(self.child.id()) else {
-                return Ok(true);
-            };
-            let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
-                return Ok(true);
-            };
-            let opts = rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOHANG
-                | rustix::process::WaitIdOptions::NOWAIT;
-            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), opts) {
-                Ok(Some(_)) => Ok(true),
-                Ok(None) => Ok(false),
-                Err(rustix::io::Errno::INTR) => Ok(false),
-                Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error())),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if self.cached_status.is_some() {
-                return Ok(true);
-            }
-            if let Some(status) = self.child.try_wait()? {
-                self.cached_status = Some(status);
-                self.reaped = true;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-    }
-
-    fn reap_blocking(&mut self) -> Option<ExitStatus> {
-        #[cfg(not(unix))]
-        if let Some(status) = self.cached_status.take() {
-            return Some(status);
-        }
-        if self.reaped {
-            return None;
-        }
-        let status = self.child.wait().ok();
-        self.reaped = true;
-        status
-    }
-
-    fn kill_group_term(&self) {
-        #[cfg(unix)]
-        {
-            if let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.id();
-        }
-    }
-
-    fn kill_group_hard(&mut self) {
-        #[cfg(unix)]
-        {
-            if !self.reaped
-                && let Ok(raw_pid) = i32::try_from(self.child.id())
-                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
-            // Fallback direct kill in case the child changed its own PGID before exit.
-            if !self.reaped {
-                let _ = self.child.kill();
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if !self.reaped {
-                #[cfg(windows)]
-                {
-                    let pid = self.child.id();
-                    let _ = Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                let _ = self.child.kill();
-            }
-        }
-        self.group_killed = true;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if !self.group_killed {
-            self.kill_group_hard();
-        }
-        if !self.reaped {
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-    }
-}
 
 struct NotifyOnDrop {
     state: Arc<(Mutex<bool>, Condvar)>,
@@ -426,10 +297,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
             .stdout(Stdio::from(pipe_writer))
             .stderr(Stdio::from(stderr_writer));
 
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+        configure_isolated_process_group(&mut cmd);
 
         cmd.spawn()
             .map_err(|err| ArlogError::ProofExecutionFailed {
@@ -442,7 +310,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
             })?
     };
 
-    let mut guard = ProcessGroupGuard::new(child);
+    let mut guard = ManagedProcessGuard::new(child);
 
     let flood_flag = Arc::new(AtomicBool::new(false));
     let reader_state = Arc::new((Mutex::new(false), Condvar::new()));
@@ -570,7 +438,7 @@ pub(crate) fn run_sandboxed<R: Redactor>(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_timeout<R: Redactor>(
-    guard: &mut ProcessGroupGuard,
+    guard: &mut ManagedProcessGuard<'_>,
     flood_flag: &AtomicBool,
     reader_state: &(Mutex<bool>, Condvar),
     reader_handle: thread::JoinHandle<()>,
@@ -634,7 +502,7 @@ fn handle_timeout<R: Redactor>(
 }
 
 fn abort_on_flood(
-    guard: &mut ProcessGroupGuard,
+    guard: &mut ManagedProcessGuard<'_>,
     reader_state: &(Mutex<bool>, Condvar),
     reader_handle: thread::JoinHandle<()>,
     cmd_display: &str,
@@ -748,13 +616,13 @@ mod tests {
         cmd.arg("60")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
+            .stderr(Stdio::null());
+        configure_isolated_process_group(&mut cmd);
         let child = cmd.spawn().expect("spawn sleep");
         let raw_pid = i32::try_from(child.id()).expect("pid fits i32");
 
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = ProcessGroupGuard::new(child);
+            let _guard = ManagedProcessGuard::new(child);
             panic!("simulated mid-execution panic");
         }));
         assert!(unwind.is_err());

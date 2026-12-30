@@ -2,6 +2,14 @@
 
 All notable releases of `arlog` are summarized below. Full architecture decisions live in [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) and [`docs/adr/`](docs/adr/).
 
+## `v2.5.0` — 2026-12-30
+
+**Incremental Ledger Scaling, Cross-Platform Portability & Modularity Refactor**
+
+- **Incremental Filestore & Single-Pass Verification (Slice 44):** Added plain-text verified tip checkpointing (`TipCheckpoint` in `state.json`) for `O(delta)` routine appends and state loads with `O(1)` newline boundary checks and automatic full-scan fallback; removed `2x` `Event` heap cloning in `read_full_chain`; unified `arlog verify` and `arlog_verify_chain` into a single-lock, single-read, single-hash pass (`QueryPort::verify_branch_full`); added backward-segment scanning (`filestore/backward.rs`) for `read_recent`, `read_event`, `show`, `proof-detail`, and empty-filter `tail --follow`; captured markdown reports under one shared lock, skipped ancestor full-chain loading on `session new` without `--carry-open`, and deduplicated pre/post-lock config parsing via raw-byte equality.
+- **Portable Unix Secure-File & Unified Process/Job Guard (Slice 45):** Consolidated all 10 hardcoded architecture-specific `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` sites (including adding `O_NONBLOCK` FIFO protection to `relay/state.rs`) onto a shared `rustix::fs`-backed `secure_fs.rs` adapter; unified all 3 duplicated subprocess lifecycle guards (`verifier/process.rs`, `git/process.rs`, `env.rs`) onto `ManagedProcessGuard` (`process_guard.rs`) with kernel-enforced Windows Job Object (`win32job` `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) child-tree cleanup and automatic fallback on restricted nested-job hosts.
+- **Reconciled Ports, Canonical Service APIs & Module Splits (Slice 45):** Reconciled `CommandPort` and `QueryPort` with all driving-adapter operations; collapsed 5 telescoping `build_audit_digest*`/`get_audit_digest*` overloads onto `AuditContext` and telescoping `CommandService` constructors/methods onto `CommandPorts`, `CommandServiceConfig`, and `ActorContext`; decomposed `command.rs`, `audit.rs`, `watch.rs`, and `keystore.rs` into focused responsibility-scoped sub-modules with zero CLI/MCP/wire breaking changes.
+
 ## `v2.4.0` — 2026-12-25
 
 **Operator Ergonomics, Historical Inspection, Policy/Suite CLI & Windows Distribution**

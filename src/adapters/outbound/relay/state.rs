@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -12,6 +12,7 @@ use crate::adapters::outbound::crypto::keystore::{
     atomic_write_owner_only, ensure_owner_only_dir_safe, read_owner_only_bounded,
     validate_existing_dir_safe, validate_keystore_outside_workspace,
 };
+use crate::adapters::outbound::secure_fs::{SecureOpenError, open_lock_file_secure};
 use crate::core::domain::{
     LOCK_TIMEOUT_SECS, MAX_RELAY_CLIENT_ENTRIES, MAX_RELAY_CLIENT_STATE_BYTES,
     MAX_RELAY_MACHINES_PER_WORKSPACE, SCHEMA_VERSION_V1, validate_blake3_hex, validate_machine_id,
@@ -110,91 +111,46 @@ struct OwnerOnlyLockGuard {
 
 impl OwnerOnlyLockGuard {
     fn acquire(lock_path: &Path, exclusive: bool, timeout_secs: u64) -> Result<Self, ArlogError> {
-        let pre_meta = match fs::symlink_metadata(lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(ArlogError::KeystoreSecurityViolation {
-                        reason: format!(
-                            "relay state lock `{}` must be a regular non-symlink file",
-                            lock_path.display()
-                        ),
-                    });
-                }
-                Some(meta)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(ArlogError::Io {
-                    context: "stat relay state lock file",
-                    source,
-                });
-            }
-        };
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x20000); // O_NOFOLLOW
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x8000); // O_NOFOLLOW (0o100000)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x0100); // O_NOFOLLOW
-        }
-
-        let file = opts.open(lock_path).map_err(|source| ArlogError::Io {
-            context: "open relay state lock file",
-            source,
-        })?;
-
-        let fmeta = file.metadata().map_err(|source| ArlogError::Io {
-            context: "stat opened relay state lock file",
-            source,
-        })?;
-        if !fmeta.is_file() {
-            return Err(ArlogError::KeystoreSecurityViolation {
+        let file = open_lock_file_secure(lock_path, true).map_err(|err| match err {
+            SecureOpenError::NotFound(source) | SecureOpenError::Io(source) => ArlogError::Io {
+                context: "open relay state lock file",
+                source,
+            },
+            SecureOpenError::Symlink => ArlogError::KeystoreSecurityViolation {
+                reason: format!(
+                    "relay state lock `{}` must be a regular non-symlink file",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::NotRegularFile => ArlogError::KeystoreSecurityViolation {
                 reason: format!(
                     "relay state lock `{}` must be a regular file",
                     lock_path.display()
                 ),
-            });
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if let Some(lmeta) = pre_meta
-                && (lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino())
-            {
-                return Err(ArlogError::KeystoreSecurityViolation {
+            },
+            SecureOpenError::ConcurrentSwap => ArlogError::KeystoreSecurityViolation {
+                reason: format!(
+                    "relay state lock `{}` changed concurrently during open",
+                    lock_path.display()
+                ),
+            },
+            SecureOpenError::InsecurePermissions { mode } => {
+                ArlogError::KeystoreSecurityViolation {
                     reason: format!(
-                        "relay state lock `{}` changed concurrently during open",
-                        lock_path.display()
+                        "relay state lock `{}` has overly permissive mode {:04o} (expected 0600)",
+                        lock_path.display(),
+                        mode
                     ),
-                });
+                }
             }
-            let mode = fmeta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|source| ArlogError::Io {
-                        context: "set 0600 permissions on relay state lock file",
-                        source,
-                    })?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = pre_meta;
+            SecureOpenError::TooLarge {
+                size_bytes,
+                max_bytes,
+            } => ArlogError::PayloadLimitExceeded {
+                size_bytes: usize::try_from(size_bytes).unwrap_or(usize::MAX),
+                max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            },
+        })?;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut backoff_ms = INITIAL_LOCK_BACKOFF_MS;

@@ -17,7 +17,10 @@ use arlog::core::domain::{
     output_indicates_zero_tests,
 };
 use arlog::core::ports::{CommandPort, EnvironmentProvider, LedgerStore, ProofRunner};
-use arlog::core::services::{AuditDigestRequest, CommandService, build_audit_digest};
+use arlog::core::services::{
+    AuditContext, AuditDigestRequest, CommandPorts, CommandService, CommandServiceConfig,
+    build_audit_digest,
+};
 use arlog::error::ArlogError;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -543,17 +546,22 @@ fn o5_fresh_env_fingerprint_detects_mid_session_toolchain_change() {
         fresh_calls: AtomicUsize::new(0),
     });
 
-    let cmd = CommandService::with_v2_ports(
+    let cmd = CommandService::with_ports(
         Arc::clone(&store),
         Arc::clone(&clock),
         redactor,
         Arc::clone(&hasher),
         verifier,
-        Arc::new(arlog::core::ports::NoopWorkspaceStateProvider),
-        Arc::new(arlog::adapters::outbound::OptionalEventSigner::Disabled),
-        Arc::clone(&env_provider),
-        arlog::adapters::outbound::Ed25519SignatureVerifier,
-        true,
+        CommandPorts {
+            workspace_state: Arc::new(arlog::core::ports::NoopWorkspaceStateProvider),
+            signer: Arc::new(arlog::adapters::outbound::OptionalEventSigner::Disabled),
+            env_provider: Arc::clone(&env_provider),
+            sig_verifier: arlog::adapters::outbound::Ed25519SignatureVerifier,
+        },
+        CommandServiceConfig {
+            require_local_env_proof: true,
+            ..CommandServiceConfig::default()
+        },
     );
 
     // Proof captures fresh #0 (`rustc 1.0.0-fresh`)
@@ -591,6 +599,7 @@ fn o5_fresh_env_fingerprint_detects_mid_session_toolchain_change() {
         &state,
         &events,
         hasher.as_ref(),
+        &AuditContext::minimal(),
         &AuditDigestRequest::default(),
     )
     .unwrap();
