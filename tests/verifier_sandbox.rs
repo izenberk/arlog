@@ -910,7 +910,14 @@ fn helper_sigkill_self() {
     #[cfg(unix)]
     {
         let me = rustix::process::getpid();
-        let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
+        if rustix::process::kill_process(me, rustix::process::Signal::KILL).is_ok() {
+            // On Darwin/XNU multi-threaded processes (e.g. libtest), kill(getpid(), SIGKILL)
+            // may return to the calling thread before asynchronous delivery terminates the
+            // process; wait instead of racing into std::process::exit(1).
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
     std::process::exit(1);
 }
