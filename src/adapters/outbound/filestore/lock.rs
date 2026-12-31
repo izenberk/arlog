@@ -9,8 +9,8 @@ use crate::adapters::outbound::secure_fs::{SecureOpenError, open_lock_file_secur
 use crate::core::domain::DEFAULT_BRANCH;
 use crate::error::ArlogError;
 
-const INITIAL_BACKOFF_MS: u64 = 2;
-const MAX_BACKOFF_MS: u64 = 50;
+const INITIAL_BACKOFF_MS: u64 = 1;
+const MAX_BACKOFF_MS: u64 = 10;
 
 pub struct FileLockGuard {
     file: File,
@@ -107,5 +107,6 @@ impl FileLockGuard {
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.file);
+        thread::yield_now();
     }
 }

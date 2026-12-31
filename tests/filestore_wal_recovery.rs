@@ -486,6 +486,12 @@ fn o8_concurrent_multithread_and_multiprocess_torture_test() {
     let tmp_threads = TempDir::new().expect("tempdir threads");
     let store = Arc::new(make_store(tmp_threads.path()));
     store.init().expect("init threads");
+    let mut thread_cfg = store.load_config().expect("load thread cfg");
+    // Slow/virtualized CI disks (notably Windows NTFS FlushFileBuffers under parallel test runs)
+    // can serialize 120 durable transactions beyond the 5s default; short-timeout enforcement is
+    // covered separately by o3_raii_lock_timeout_and_panic_unwind_release.
+    thread_cfg.lock_timeout_secs = 30;
+    store.save_config(&thread_cfg).expect("save thread cfg");
 
     let mut handles = Vec::new();
     for t in 0..8 {
@@ -496,8 +502,9 @@ fn o8_concurrent_multithread_and_multiprocess_torture_test() {
             }
         }));
     }
-    for h in handles {
-        h.join().expect("thread join");
+    let results: Vec<_> = handles.into_iter().map(thread::JoinHandle::join).collect();
+    for res in results {
+        res.expect("thread join");
     }
 
     let all_t = store.read_all(DEFAULT_BRANCH).expect("read all threads");
@@ -517,6 +524,9 @@ fn o8_concurrent_multithread_and_multiprocess_torture_test() {
     let tmp_procs = TempDir::new().expect("tempdir procs");
     let proc_store = make_store(tmp_procs.path());
     proc_store.init().expect("init procs");
+    let mut proc_cfg = proc_store.load_config().expect("load proc cfg");
+    proc_cfg.lock_timeout_secs = 30;
+    proc_store.save_config(&proc_cfg).expect("save proc cfg");
 
     let exe = std::env::current_exe().expect("current test binary");
     let mut children = Vec::new();
