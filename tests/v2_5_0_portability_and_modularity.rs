@@ -5,8 +5,7 @@ use std::sync::Arc;
 use arlog::adapters::inbound::cli::skill::{EMBEDDED_ARLOG_CLI_REF, EMBEDDED_ARLOG_OPS_SKILL};
 use arlog::adapters::inbound::mcp::protocol::MCP_INITIALIZE_INSTRUCTIONS;
 use arlog::adapters::outbound::{
-    Blake3Hasher, Ed25519SignatureVerifier, FileStore, RegexRedactor, RelayClientStateStore,
-    SystemClock, TextProjector,
+    Blake3Hasher, Ed25519SignatureVerifier, FileStore, RegexRedactor, SystemClock, TextProjector,
 };
 use arlog::core::domain::{
     A2HIntent, AuthorityTier, CompletionEvidence, EventDetail, HumanDecisionInput,
@@ -110,6 +109,7 @@ fn o1_zero_hardcoded_unix_flags_and_hexagonal_core_purity() {
 #[cfg(unix)]
 #[test]
 fn o2_relay_state_lock_rejects_symlink_and_fifo_without_blocking() {
+    use arlog::adapters::outbound::RelayClientStateStore;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::{Duration, Instant};
 

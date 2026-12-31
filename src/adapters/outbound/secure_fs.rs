@@ -9,9 +9,16 @@ pub(crate) enum SecureOpenError {
     NotFound(io::Error),
     Symlink,
     NotRegularFile,
+    #[cfg_attr(not(unix), allow(dead_code))]
     ConcurrentSwap,
-    TooLarge { size_bytes: u64, max_bytes: u64 },
-    InsecurePermissions { mode: u32 },
+    TooLarge {
+        size_bytes: u64,
+        max_bytes: u64,
+    },
+    #[cfg_attr(not(unix), allow(dead_code))]
+    InsecurePermissions {
+        mode: u32,
+    },
     Io(io::Error),
 }
 
@@ -123,6 +130,8 @@ pub(crate) fn open_regular_file_secure(
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = options.require_owner_only;
     if let Some(max_bytes) = options.max_bytes
         && fmeta.len() > max_bytes
     {
