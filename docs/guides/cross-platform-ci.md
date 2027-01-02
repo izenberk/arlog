@@ -1,6 +1,6 @@
 # Cross-Platform CI & OS Engineering Notes
 
-Reference notes from verifying `arlog`'s GitHub Actions matrix (`ubuntu-24.04`, `windows-latest`, `macos-15`, MSRV `1.88.0`, and `rustfmt`) across all unit and integration suites. Keep these invariants in mind when adding tests or OS adapters in `v2.4.0`–`v2.5.0`.
+Reference notes from verifying `arlog`'s GitHub Actions matrix (`ubuntu-24.04`, `windows-latest`, `macos-15`, MSRV `1.88.0`, and `rustfmt`) across all unit and integration suites. Keep these invariants in mind when adding tests or OS adapters in `v2.5.0+`.
 
 ---
 
@@ -33,10 +33,14 @@ Reference notes from verifying `arlog`'s GitHub Actions matrix (`ubuntu-24.04`, 
   - Slow-drip / early-rejection HTTP tests must read responses concurrently (e.g., on a cloned socket thread) rather than blindly writing after the server timeout closes the connection.
 
 ### Inherited Pipe Handles & Process-Tree Termination Without `unsafe`
-- **OS behavior:** Under `#![forbid(unsafe_code)]`, `arlog` uses POSIX process groups on Unix (`process_group(0)` + `kill_process_group`), while Windows `Child::kill()` terminates only the direct child. Grandchildren that inherit stdout/stderr pipe handles keep the pipe open until they exit (causing 60s hangs in `reader_handle.join()`).
+- **OS behavior:** Under `#![forbid(unsafe_code)]`, `arlog` uses POSIX process groups on Unix (`process_group(0)` + `kill_process_group`), while Windows `Child::kill()` terminates only the direct child. Grandchildren that inherit stdout/stderr pipe handles keep the pipe open until they exit (causing hangs in `reader_handle.join()`).
 - **Invariant:**
-  - On `#[cfg(windows)]`, `ProcessGroupGuard::kill_group_hard()` runs `taskkill /F /T /PID <pid>` before `child.kill()` to terminate live process trees on timeout/flood.
-  - Output capture is shared via `Arc<Mutex<Option<BoundedCapture>>>` so `#[cfg(not(unix))]` waits the bounded `POST_EXIT_DRAIN_MS` (200 ms) window and extracts captured output without blocking indefinitely if an orphaned grandchild holds the pipe open (until Win32 Job Objects are evaluated in Slice 45).
+  - `ManagedProcessGuard` (`src/adapters/outbound/process_guard.rs`) assigns spawned children on `#[cfg(windows)]` to a Windows Job Object (`win32job` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for kernel-enforced process-tree termination on timeout/flood/drop, automatically falling back to System32-pinned `%SystemRoot%\System32\taskkill.exe /F /T /PID <pid>` on nested-job-restricted hosts.
+  - Output capture is shared via `Arc<Mutex<Option<BoundedCapture>>>` so `#[cfg(not(unix))]` waits the bounded `POST_EXIT_DRAIN_MS` (200 ms) window and extracts captured output without blocking indefinitely if an orphaned grandchild holds the pipe open.
+
+### Slow Disk Lock Contention on Windows CI
+- **Runner behavior:** Shared `windows-latest` runners have higher NTFS/atomic-rename latency under concurrent multi-threaded lock contention, which can starve aggressive backoff loops or exceed tight 5s torture-test timeouts.
+- **Invariant:** Keep `.arlog/lock` retry backoff smooth (`src/adapters/outbound/filestore/lock.rs`) and give heavy concurrency torture tests generous lock timeouts on Windows (`tests/filestore_wal_recovery.rs`).
 
 ### Platform-Specific CLI Validation & `#[cfg]` Hygiene
 - **Invariant:** Validate user-supplied CLI inputs (such as `arlog update --version <TAG>`) *before* host-platform support checks (`detect_release_target`), so usage errors (`EXIT_USAGE = 2`) behave consistently on unsupported hosts. Gate Unix-only test imports/helpers with `#[cfg(unix)]` so Windows `clippy -D warnings` stays clean.
@@ -56,6 +60,10 @@ Reference notes from verifying `arlog`'s GitHub Actions matrix (`ubuntu-24.04`, 
 ### `/usr/bin/python3` `xcrun` Shim Startup Latency
 - **Runner behavior:** On `macos-15`, `/usr/bin/python3` invokes Apple's `xcrun` shim (~1 s cold startup). A `1s` verifier timeout kills the shim before Python prints diagnostic output or installs `SIGTERM` handlers.
 - **Invariant:** Give `/usr/bin/python3` timeout tests at least `3s` of startup headroom (`tests/verifier_sandbox.rs`).
+
+### Darwin XNU `SIGKILL` vs `exit(1)` Race in Self-Signaling Tests
+- **OS behavior:** On macOS (XNU), `kill -KILL $$` inside a shell helper can race with the subsequent statement if the shell does not block while the signal is delivered, causing the process to exit with status `1` instead of dying by signal.
+- **Invariant:** Follow self-signaling commands with a blocking pause (`sleep 5`) in test helpers (`tests/verifier_sandbox.rs`) so the signal is guaranteed to terminate the process before fallback exit code executes.
 
 ### Platform-Specific Clippy Lints & Runner Capacity
 - **Clippy:** Helper functions with `#[cfg(target_os = "linux")]` branches (e.g., `/proc/<pid>/status`) collapse to simpler expressions on macOS and can trigger `clippy::needless_bool` under `-D warnings`. Keep the non-Linux fallback expression direct.

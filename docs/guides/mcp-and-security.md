@@ -41,7 +41,7 @@ arlog mcp --read-only
 | Tool | Read-Only Mode | Purpose |
 | :--- | :---: | :--- |
 | `arlog_get_state` | Yes | Fetch compact branch handoff (`<= 16 KiB`), task-scoped packet (`task`, `512..=8192` B, default `2048` B), or JSON state/packet |
-| `arlog_get_recent_events` | Yes | Fetch recent events bounded by `limit` (`1..=1000`) and optional `since_seq` |
+| `arlog_get_recent_events` | Yes | Fetch recent events bounded by `limit` (`1..=1000`), optional `since_seq`, and `EventFilter` (`types`, `task`, `actor`, `stage`) with single-snapshot `scanned_tip_seq` |
 | `arlog_verify_chain` | Yes | Verify the full BLAKE3 hash chain + Ed25519 attestations from `GENESIS` through branch tip |
 | `arlog_get_branch_state` | Yes | Inspect branch state, list branches, or switch the MCP process's in-memory active branch |
 | `arlog_get_audit_digest` | Yes | Inline BLAKE3 + attestation check + severity-ranked risk flags (`UNTRUSTED_MACHINE_SIGNATURE`, `CROSS_ENV_PROOF_MISMATCH`, etc.) |
@@ -58,15 +58,17 @@ arlog mcp --read-only
 
 Proof execution is **deny-by-default** and forbids shell wrappers (`sh`, `bash`, `cmd`, `pwsh`, `env`, `xargs`, etc.). `.arlog/config.json` is strictly machine-local and is **never synced** across machines.
 
-Manage allowlist rules via CLI:
+Manage allowlist, suite, and policy rules via CLI (all auto-seal `.arlog/config.json` under `.arlog/lock`):
 
 ```bash
 arlog allowlist list
 arlog allowlist add cargo --prefix fmt --prefix clippy --prefix test --timeout 300
 arlog allowlist remove cargo
+arlog suite list
+arlog policy show
 ```
 
-Every `arlog init` auto-seals `.arlog/config.json`, and `arlog init --preset <rust|node|go|python>` populates stack defaults such as:
+Every `arlog init` auto-seals `.arlog/config.json`, and `arlog init --preset <rust|node|pnpm|yarn|bun|go|python|python-uv>` populates stack defaults such as:
 
 ```json
 {
@@ -95,8 +97,8 @@ Every `arlog init` auto-seals `.arlog/config.json`, and `arlog init --preset <ru
   - Prevents cherry-picked or partial fail-fast proof submissions at `COMPLETED` time by verifying canonical `(program, args)` BLAKE3 coverage (`cmd_blake3`) across every required suite step on the current workspace state.
   - Exposes `completion_gate.required_suite` in `arlog_get_state`, rejects incomplete completions with `REQUIRED_SUITE_INCOMPLETE` (superseded by Tier-2 human waivers), keeps `arlog verify`/`replay` deterministic, and flags missing coverage on legacy/cross-machine tasks as `MISSING_REQUIRED_SUITE_PROOF`.
 - **Subprocess, Windows & Stale-Proof Hardening:**
-  - Opt-in `suite_only`, `denied_arg_patterns` (presets block vacuous `--no-run`/`--collect-only`/`-run ^$` flags), hardened read-only git probes (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`), optional fail-closed external `proof_sandbox` wrapper, lock-held freshness capture, submodule + bounded in-workspace symlink + `extra_watched_paths` digesting, opt-in `require_git_binding`, and branch-wide blocking gate freeze.
-  - On Windows, bare allowlisted commands resolve `.exe` → `.cmd` → `.bat` strictly outside the workspace `PATH` and fail closed on `cmd.exe` metacharacters for `.cmd`/`.bat` invocations.
+  - Opt-in `suite_only`, `denied_arg_patterns` (presets block vacuous `--no-run`/`--collect-only`/`-run ^$` flags), hardened read-only git probes (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`), optional fail-closed external `proof_sandbox` wrapper, lock-held freshness capture, submodule + bounded in-workspace symlink + `extra_watched_paths` digesting (with bounded `digest_truncated` diagnostics), opt-in `require_git_binding`, opt-in clean-tree `allow_cross_task_proof_reuse`, verifiable Tier-2 `--waive-proof --waiver-kind non-code` waivers, and branch-wide blocking gate freeze.
+  - On Windows, bare allowlisted commands resolve `.exe` → `.cmd` → `.bat` strictly outside the workspace `PATH`, fail closed on `cmd.exe` metacharacters for `.cmd`/`.bat` invocations, and run under kernel-enforced Windows Job Object (`win32job`) child-tree containment (with System32-pinned `taskkill.exe` fallback on nested-job-restricted hosts).
   - Persisted `output_snippet` undergoes linear `O(n)` ANSI escape stripping before redaction and byte-cap checks (exact raw bytes remain hashed in `output_blake3`).
   - Advisory audit flags in `arlog_get_audit_digest`: `ZERO_TESTS_DETECTED` (including Vitest `"no test files found"`), `TEST_SUITE_MODIFIED` (diff-level heuristic + runner manifests), `ABANDONED_FAILED_TASK`, `EXTERNAL_SYMLINK_IN_TREE`, `POST_COMPLETION_DRIFT`, `CROSS_ENV_PROOF_MISMATCH`.
 - **Cross-Machine Proof Attestation:**
@@ -119,4 +121,4 @@ arlog policy status             # Inspect seal status (exits 3 on tamper/invalid
 arlog policy seal               # Re-seal after manual edits to .arlog/config.json
 ```
 
-> **Important:** Every `arlog init` (with or without `--preset`) and `arlog allowlist add|remove` automatically updates the policy seal. After any **manual** edit to `.arlog/config.json` (e.g., enabling `suite_only`, `require_git_binding`, `extra_watched_paths`, `proof_sandbox`, or editing `proof_env`), run `arlog policy seal` so MCP writes/proofs and CLI `prove` / `allowlist add|remove` do not fail closed with `CONFIG_SEAL_MISMATCH` (`exit 3` on CLI). Read-only audit tools remain online during a seal mismatch.
+> **Important:** `arlog init`, `arlog allowlist add|remove`, `arlog suite add|remove`, and `arlog policy set|env|denied-args|watched-paths` all automatically update the policy seal under `.arlog/lock`. After any **manual** edit to `.arlog/config.json`, run `arlog policy seal` so MCP writes/proofs and CLI `prove` / policy mutations do not fail closed with `CONFIG_SEAL_MISMATCH` (`exit 3` on CLI). Read-only audit tools remain online during a seal mismatch.

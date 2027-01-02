@@ -1,6 +1,6 @@
 # ADR-0010: Post-v2.3.2 Roadmap — Integrity Hardening (`v2.3.3`), Operator Ergonomics & Windows Distribution (`v2.4.0`), and Core Scaling (`v2.5.0`)
 
-- **Status:** PROPOSED (Pending per-slice `req-analyzer` -> `jit-spec` sign-off)
+- **Status:** ACCEPTED (Implemented — `v2.3.3`–`v2.5.0` Shipped)
 - **Date:** 2026-12-24
 - **Related Docs:** `docs/ROADMAP.md`, `docs/BLUEPRINT.md`, `docs/HANDOFF.md`, `docs/adr/0004-cli-self-update.md`, `docs/adr/0008-v2-cross-machine-architecture.md`, `docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md`
 

@@ -770,3 +770,49 @@ Orchestrator (Human / Master Agent)
 
 * **Core & MCP Integrity (`Slice 38`):** ติดตาม `applied_config_digest: Option<[u8; 32]>` ใน `WorkspaceRuntime` (`None` บน Fallback) เพื่อให้ `arlog policy seal` มีผลทันทีโดยไม่ต้องรีสตาร์ต MCP; เพิ่ม `read_all_strict` และ `read_branch_for_audit_with_anomalies` เพื่อแจ้ง Unrecovered Torn Tail เป็น `CorruptLedger` บน `verify` และ `CRITICAL` `CHAIN_INTEGRITY_FAILED` บน `audit`; ปิด TOCTOU ของ `tail --follow` ด้วย `get_filtered_events_with_tip`; คง Pre-Task Non-Blocking Gates ระหว่าง `session new --carry-open`; และเพิ่ม `McpBranchState` (Read-Only Auto-Resync / Fail-Closed `SESSION_BRANCH_STALE` บน Blind Write หลัง Session Rollover)
 * **Policy Seal, Locking & Secret-Free Passphrases (`Slice 39`):** เพิ่ม `O_NONBLOCK | O_NOFOLLOW` (แก้ `aarch64` `0x8000`), `dev`/`ino` Continuity, ตรวจ Unix `0600` บนไฟล์ Seal และ Non-`0o022` Non-Symlink (รวม Trailing-Slash) บนโฟลเดอร์ `policies`; ถือ `.arlog/lock` ตลอด `allowlist` Auto-Seal (ตรวจ Seal ซ้ำใต้ Lock และ Rollback `.arlog/config.json` เมื่อ Mandatory Seal ล้มเหลว), `init` Auto-Seal, `policy seal` (Exclusive), `policy status` และ `WorkspaceRuntime` Open/Reload (Shared); เพิ่ม Env Var (`ARLOG_WRAP_PASSPHRASE`, `ARLOG_LOCK_PASSPHRASE` พร้อมใส่ใน `HARD_DENY_ENV_KEYS`), `--*-file` (`<= 4 KiB`, `0600`/`0400` Non-Symlink บน Unix) และ `--*-stdin` พร้อมคง Argv เดิม; เพิ่ม Multi-OS CI (`ubuntu-24.04`, `windows-latest`, `macos-15`, MSRV `1.88.0`) และ MIT `LICENSE`
+
+---
+
+## 17\. Operator Ergonomics, Inspection Parity & Windows Distribution (`v2.4.0` — Shipped)
+
+`v2.4.0` (Slices 40–43, สอดคล้อง ADR-0010 และ ADR-0004 Amended) เพิ่มความสามารถด้านการจัดการประวัติ Session, CLI Audit/Proof Drill-Down, Tier-2 Policy/Suite CLI, Cooperative Signal Handling และ Windows Release Packaging/Self-Update โดยคง Hexagonal Purity ใน `src/core/`, `#![forbid(unsafe_code)]`, Zero Async Runtime, และ Offline-Only `arlog mcp`
+
+### 17.1 Historical Session & Branch Lifecycle (`Slice 40`)
+
+* **Read-Only Historical Inspection (`--session <ID>`):** รองรับการอ่านย้อนหลังทั้งใน `.arlog/sessions/<ID>` และ `.arlog/archive/<ID>` บนคำสั่ง Read-Only (`status`, `report`, `tail` ไม่มี `--follow`, `stats`, `audit` โหมด Ledger-Only, `show`, `proof-detail`, `verify`, `replay`, `branch list`) โดยปฏิเสธการเขียนและไลฟ์โพรบแบบ Fail-Closed
+* **Session Management & Branch Parity:** เพิ่ม `arlog session list`, `arlog branch list [--json]` (ตรงกับ MCP `arlog_get_branch_state`), และ `arlog session archive` / `prune` ภายใต้ Exclusive Lock เพื่อจัดการขนาดพื้นที่และป้องกันการชนเพดาน `MAX_SYNC_SESSIONS` (`1,024`)
+
+### 17.2 CLI Audit, Proof Drill-Down & MCP `EventFilter` Parity (`Slice 41`)
+
+* **CLI Audit (`arlog audit`):** เปิดใช้ 33-Rule Audit Engine ผ่าน CLI (`--format text|json`, `--json`, `--fail-on <critical|high|medium|low>`, CI Exit Codes `0/1/2/3`, ติดตาม Pre-Truncation Severity และโหมด Ledger-Only เมื่อใช้ `--session <ID>`)
+* **Event & Proof Inspection (`arlog show <SEQ>`, `arlog proof-detail <SEQ>`):** ตรวจดูเหตุการณ์เดี่ยวและผล Proof แบบแบ่งช่วง UTF-8 (`--offset`, `--max-bytes`, `--raw`), Provenance, Truncation Diagnostics และ `env_passed_keys` พร้อม Sanitize ข้อความบน Terminal
+* **MCP `arlog_get_recent_events`:** เพิ่ม `EventFilter` (`types`, `task`, `actor`, `stage`) และ `scanned_tip_seq` จาก Snapshot เดียว
+
+### 17.3 Policy/Suite CLI, Presets, Signals & Dogfood Follow-Ups (`Slice 42`)
+
+* **Tier-2 `arlog suite` & `arlog policy`:** จัดการ Named Suites (`list|show|add|remove`) และ Workspace Policy (`show|set|env|denied-args|watched-paths`) ภายใต้ Exclusive `.arlog/lock` + Pre-Parse Seal Check + Atomic Rollback + Auto-Seal
+* **8 Stack Presets & Signal Handling:** ขยาย `arlog init --preset` เป็น 8 Presets (`rust`, `node`, `pnpm`, `yarn`, `bun`, `go`, `python`, `python-uv`) และเพิ่ม Cooperative `SIGINT`/`SIGTERM` (Unix) / `Ctrl-C`/`Ctrl-Break` (Windows) ผ่าน `ctrlc` ใน `serve run`, `sync watch` และ `tail --follow` เพื่อคง Connection Drain และ `Zeroizing` Drop Guards
+* **Dogfood Follow-Ups:** เพิ่ม `digest_truncated` Reason/Path Diagnostics, Opt-In Clean-Tree `allow_cross_task_proof_reuse`, และ Tier-2 `--waive-proof --waiver-kind non-code` (ตรวจจับ Code-Diff Smuggling ผ่าน `NON_CODE_WAIVER_CODE_DIFF`)
+
+### 17.4 Windows Release Packaging & Cross-Platform `arlog update` (`Slice 43`)
+
+* **Windows Distribution:** เพิ่ม `x86_64-pc-windows-msvc` `.zip` (`arlog.exe`, `README.md`, `LICENSE`) และ LF Checksum Artifacts ใน `.github/workflows/release.yml` พร้อมสคริปต์ติดตั้ง Non-Admin `install.ps1` (`%LOCALAPPDATA%\arlog\bin`, TLS 1.2+, `Get-FileHash`, Bounded `ZipFile` Extraction, Opt-In `-AddToPath`)
+* **Cross-Platform `arlog update` (ADR-0004 Amended):** ใช้ Streaming In-Process `sha2` SHA-256 ข้ามทุก OS, System32-Pinned `curl.exe`/`tar.exe` บน Windows, และการสลับไฟล์แบบ Synchronous Rename-Aside (`arlog.exe` -> `arlog.exe.old`) พร้อม Automatic Rollback และ Cleanup รอบถัดไป
+
+---
+
+## 18\. Incremental Scaling, Cross-Platform Portability & Modularity (`v2.5.0` — Shipped)
+
+`v2.5.0` (Slices 44–45) ยกระดับประสิทธิภาพการอ่าน/เขียน Ledger เป็นระดับ Incremental, รวมศูนย์ OS Adapter เพื่อความเข้ากันได้ข้ามแพลตฟอร์ม และแยกโมดูลขนาดใหญ่โดยไม่เปลี่ยนแปลง CLI/MCP/BLAKE3/`ARLOGBN2` Wire Compatibility
+
+### 18.1 Incremental Filestore & Single-Pass Verification (`Slice 44`)
+
+* **Verified Tip Checkpointing (`TipCheckpoint`):** เก็บ `(segment_index, byte_offset, tip_seq, tip_hash)` ใน `state.json` ทำให้ Routine Appends (`with_write_tx`) และ `load_state` ตรวจสอบเฉพาะ Delta Tail Bytes พร้อม `O(1)` Newline Boundary Check และ Fallback ไป Full Scan อัตโนมัติเมื่อพบความผิดปกติ (ลดความซับซ้อนจาก `O(N^2)` เป็น `O(delta)`)
+* **Zero-Copy Single-Pass Verification & Backward Scanning:** ลดการโคลน `Event` ซ้ำ `2x` ใน `read_full_chain`; รวม `verify_chain` + `verify_attestations` เป็น Single-Lock Single-Pass (`QueryPort::verify_branch_full` + `read_strict_chain_for_verification`); เพิ่ม `filestore/backward.rs` สำหรับ `read_recent`, `read_event`, `show`, `proof-detail` และ Empty-Filter `tail --follow`; อ่าน Markdown Report ใต้ Lock เดียว, ข้าม Ancestor Full-Chain Load ใน `session new` เมื่อไม่มี `--carry-open`, และลดการ Parse Config ซ้ำด้วยการเทียบ Raw Bytes
+
+### 18.2 Cross-Platform Portability, Unified Process Guard & Modularity (`Slice 45`)
+
+* **Portable Secure-File Adapter (`src/adapters/outbound/secure_fs.rs`):** รวมศูนย์จุดเปิดไฟล์/ล็อกไฟล์ที่เคย Hardcode `O_NONBLOCK`/`O_NOFOLLOW`/`ELOOP` ทั้งหมดมาใช้ `rustix::fs` (`OFlags::NOFOLLOW | NONBLOCK`, รองรับ `ELOOP`/`EMLINK`/`EFTYPE` บน Linux/macOS/BSD, Fail-Closed Rejection บน Perm-Tampered Lock Files, และ Zero-Reallocation `Zeroizing` Chunk Read Loop)
+* **Unified Subprocess & Windows Job-Object Guard (`src/adapters/outbound/process_guard.rs`):** รวม RAII Process-Group Guard ทั้ง 3 จุด (`verifier/process.rs`, `git/process.rs`, `env.rs`) เป็น `ManagedProcessGuard` เดียว พร้อม Windows Job Object (`win32job`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) สำหรับตัด Process Tree ทั้งหมดเมื่อ Timeout/Flood/Drop และ Fallback ไปยัง System32-Pinned `%SystemRoot%\System32\taskkill.exe` บนโฮสต์ที่จำกัด Nested Job
+* **Reconciled Ports & Module Decomposition:** ปรับ `CommandPort` และ `QueryPort` (`src/core/ports/inbound.rs`) ให้สอดคล้องกับการใช้งานจริงทั้งหมด, ยุบ Telescoping Signatures เป็น `CommandPorts`/`CommandServiceConfig`/`ActorContext`/`AuditContext`, และแยก `command/`, `diagnostics/audit/`, `relay/watch/`, `crypto/keystore/` เป็น Sub-Modules ที่ชัดเจน
+

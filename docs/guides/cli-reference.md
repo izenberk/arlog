@@ -22,7 +22,7 @@ All workspace commands accept global `--workspace <PATH>`, `--branch <NAME>`, `-
 | `branch` | `arlog branch list [--json]` | Inspect ledger branches for the active or `--session <ID>` target |
 | `skill` | `arlog skill install --gemini --force` | `print` or `install` the bundled `arlog-ops` skill (`--project`, `--claude`, `--codex`, `--gemini`, `--dir`, `--force`) |
 | `claim` | `arlog claim t1 --reclaim --reason "switched host"` | Claim, `--release`, or audited `--reclaim` a task on the active branch (Tier 2) |
-| `goal` | `arlog goal "Ship v2.4"` / `arlog goal --clear` | Set or clear the active branch goal |
+| `goal` | `arlog goal "Ship v2.5"` / `arlog goal --clear` | Set or clear the active branch goal |
 | `prove` | `arlog prove --task t1 --suite default` | Run allowlisted OS command or named suite (`--allow-red` exits `0` on `RED`) |
 | `status` | `arlog status [--task t1] [--handoff] [--all] [--json]` | Show Human Control Dashboard, task-scoped context packet, compact handoff, or JSON state |
 | `report` | `arlog report [--write] [--summary \| --expand-proofs]` | Render Markdown session log (alias: `md`; folds `GREEN` outputs in `<details>` by default) |
@@ -72,15 +72,16 @@ All workspace commands accept global `--workspace <PATH>`, `--branch <NAME>`, `-
     └── snapshots/<machine>.<seq>.arlog  # Latest opaque E2EE ARLOGBN2 snapshot per machine
 
 .arlog/                               # Per-project local execution ledger (add to .gitignore)
-├── lock                              # POSIX flock coordination file
+├── lock                              # POSIX/Windows flock coordination file
 ├── HEAD                              # Active session ID and default branch pointer
 ├── config.json                       # Local-only allowlist, proof_suites, redaction, bounds (NEVER synced)
 ├── machines.json                     # Enrolled & revoked machine Ed25519 public key registry (synced)
 ├── quarantine/                       # Quarantined torn-tail fragments from crash recovery
+├── archive/<session-id>/             # Archived historical sessions (`arlog session archive`, read-only via `--session`)
 └── sessions/<session-id>/branches/
     └── <branch>/
         ├── meta.json                 # Branch/session lineage + auto-fork relocation metadata
-        ├── state.json                # Derived materialized snapshot + persistent SAE windows
+        ├── state.json                # Derived materialized snapshot, verified tip_checkpoint & SAE windows
         ├── events.jsonl              # Append-only SSOT event log (rotates to .partN.jsonl at 5 MB)
         └── session.md                # Optional on-demand Markdown export (`report --write`)
 ```

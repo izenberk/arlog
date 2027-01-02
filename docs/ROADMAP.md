@@ -11,9 +11,9 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 
 | Release | Theme | Slices | Status |
 | :--- | :--- | :--- | :--- |
-| **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Done** |
-| **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | **Done (Pending Native Win11 Tag Smoke)** |
-| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | **Done (Red-Team Hardened)** |
+| **`v2.3.3`** | Integrity Bugfixes, Seal/Lock Hardening, Docs Sync & Multi-OS CI | Slices 38–39 | **Shipped** |
+| **`v2.4.0`** | Operator Ergonomics, Historical Inspection & Windows Distribution | Slices 40–43 | **Shipped (Optional Native Win11 Smoke Pending)** |
+| **`v2.5.0`** | Incremental Ledger Scaling & Architecture Consolidation | Slices 44–45 | **Shipped** |
 
 ---
 
@@ -46,7 +46,7 @@ Architectural rationale and invariants live in [`docs/adr/0010-v2-3-3-to-v2-5-ro
 - [x] `arlog session archive` / `prune` management before hitting the `MAX_SYNC_SESSIONS` (1,024) sync ceiling.
 
 ### Slice 41 — CLI Audit & Proof Inspection Parity (`P1`) — **Done (Red-Team Hardened)**
-- [x] `arlog audit` CLI exposing the 30-rule audit engine (`--format json|text`, `--json`, `--fail-on <critical|high|medium|low>`, CI exit codes `0/1/2/3`, pre-truncation severity tracking, and ledger-only `--session <ID>` mode).
+- [x] `arlog audit` CLI exposing the 33-rule audit engine (`--format json|text`, `--json`, `--fail-on <critical|high|medium|low>`, CI exit codes `0/1/2/3`, pre-truncation severity tracking, and ledger-only `--session <ID>` mode).
 - [x] `arlog show <seq>` and `arlog proof-detail <seq>` for bounded UTF-8 proof output slicing, `--raw` piping, capture provenance, and `env_passed_keys` inspection (with `--session <ID>` parity and terminal text sanitization).
 - [x] Add `EventFilter` (`types`, `task`, `actor`, `stage`) and single-snapshot `scanned_tip_seq` parity to MCP `arlog_get_recent_events`.
 

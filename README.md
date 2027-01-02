@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/izenberk/arlog/main/install.ps1 | iex
 
 ```bash
 # Install directly from GitHub
-cargo install --git https://github.com/izenberk/arlog --tag v2.4.0
+cargo install --git https://github.com/izenberk/arlog --tag v2.5.0
 
 # Or build from a local clone
 cargo build --release --locked
@@ -96,12 +96,13 @@ arlog status                    # Inspect the Human Control Dashboard
 | :--- | :--- |
 | [**MCP Integration & Security Policy**](docs/guides/mcp-and-security.md) | `.mcp.json` setup, all 11 MCP tools, `--read-only` audit mode, `.arlog/config.json` (`allowlist`, `proof_env`, `required_completion_suite`), and out-of-workspace Tier-2 Policy Seal |
 | [**Cross-Machine E2EE Sync**](docs/guides/cross-machine-sync.md) | 3-party zero-knowledge model, live relay (`arlog serve` + `systemd` + UFW + `sync watch`), Git orphan refs (`refs/arlog/*`), offline bundles, remote precedence, and Git → Relay migration |
-| [**CLI Reference & Storage Layout**](docs/guides/cli-reference.md) | Global flags (`--workspace`, `--branch`, `--tz`), full Tier-2 CLI command reference, exit codes (`0/1/2/3`), and workstation/relay/workspace directory layout |
-| [**Changelog**](CHANGELOG.md) | Release history (`v1.0.0` – `v2.4.0`) |
+| [**CLI Reference & Storage Layout**](docs/guides/cli-reference.md) | Global flags (`--workspace`, `--branch`, `--session`, `--tz`), full Tier-2 CLI command reference, exit codes (`0/1/2/3`), and workstation/relay/workspace directory layout |
+| [**Cross-Platform CI & OS Notes**](docs/guides/cross-platform-ci.md) | OS-specific invariants across Linux (`ubuntu-24.04`), Windows (`windows-latest`), and macOS (`macos-15`) |
+| [**Changelog**](CHANGELOG.md) | Release history (`v1.0.0` – `v2.5.0`) |
 
 ### Architecture & Design Docs
 
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Upcoming release roadmap (`v2.3.3` – `v2.5.0`, backed by [`ADR-0010`](docs/adr/0010-v2-3-3-to-v2-5-roadmap.md))
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Completed `v2.3.3`–`v2.5.0` release roadmap (backed by [`ADR-0010`](docs/adr/0010-v2-3-3-to-v2-5-roadmap.md))
 - [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) — Hexagonal architecture specification (`src/core/` has zero OS/filesystem/process/network dependencies, statically wired to `src/adapters/` in `src/main.rs`)
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records (including [`ADR-0008`](docs/adr/0008-v2-cross-machine-architecture.md), [`ADR-0009`](docs/adr/0009-v2-1-zero-knowledge-relay-architecture.md), and [`ADR-0010`](docs/adr/0010-v2-3-3-to-v2-5-roadmap.md))
 
